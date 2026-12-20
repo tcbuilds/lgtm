@@ -82,3 +82,68 @@ jobs:
         run: rustup toolchain install 1.93.0 --profile minimal
       - name: Run macOS test suite
         run: cargo test --locked --all-targets --all-features
+
+  rust-quality:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        # actions/checkout v4.3.1
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.93.0 --profile minimal --component rustfmt --component clippy
+      - name: Check Rust formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  linux-tests:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        # actions/checkout v4.3.1
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.93.0 --profile minimal
+      - name: Run Linux test suite
+        run: cargo test --locked --all-targets --all-features
+      - name: Build Linux binary
+        run: cargo build --locked
+
+  python-shell:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        # actions/checkout v4.3.1
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        # actions/setup-python v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Install pinned Python and shell tools
+        run: |
+          python -m pip install --only-binary=:all: ruff==0.14.11 pytest==9.0.2 shellcheck-py==0.11.0.1
+      - name: Run Ruff lint
+        working-directory: examples/python-service
+        run: ruff check
+      - name: Check Ruff formatting
+        working-directory: examples/python-service
+        run: ruff format --check
+      - name: Run pytest
+        working-directory: examples/python-service
+        run: pytest
+      - name: Run ShellCheck
+        working-directory: scripts
+        run: shellcheck install.sh test-install.sh
