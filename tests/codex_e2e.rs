@@ -102,6 +102,7 @@ fn git(repo: &TempRepo, args: &[&str]) {
 
 fn initialize_git_repo(repo: &TempRepo) {
     git(repo, &["init", "-q"]);
+    git(repo, &["config", "maintenance.auto", "false"]);
     git(
         repo,
         &[

@@ -275,24 +275,34 @@ fn enforcement_requires_passing_results_for_all_required_commands() {
     assert!(!record_succeeds(&wrong_check), "wrong check identity");
 }
 
+// Git 2.56 can detach automatic maintenance even for an empty fixture commit.
+const FIXTURE_COMMIT: &[&str] = &[
+    "git",
+    "-c",
+    "user.name=LGTM tests",
+    "-c",
+    "user.email=lgtm-test@example.invalid",
+    "-c",
+    "maintenance.auto=false",
+    "commit",
+    "--allow-empty",
+    "-qm",
+    "CI policy fixture",
+];
+
 fn commit_fixture(repo: &TempRepo) -> String {
     let mut init = fixture_command(repo, "git");
     init.args(["init", "-q", "--template=", "--object-format=sha1"]);
     assert!(run_bounded(&mut init).success(), "init fixture repository");
 
-    let mut commit = fixture_command(repo, "git");
-    commit.args([
-        "-c",
-        "user.name=LGTM tests",
-        "-c",
-        "user.email=lgtm-test@example.invalid",
-        "commit",
-        "--allow-empty",
-        "-qm",
-        "CI policy fixture",
-    ]);
+    let mut commit = fixture_command(repo, FIXTURE_COMMIT[0]);
+    commit.args(&FIXTURE_COMMIT[1..]);
     assert!(run_bounded(&mut commit).success(), "commit fixture HEAD");
 
+    fixture_head(repo)
+}
+
+fn fixture_head(repo: &TempRepo) -> String {
     let path = ".git/test-head";
     let output = File::create(repo.path().join(path)).expect("HEAD output file should be writable");
     let mut head = fixture_command(repo, "git");
@@ -331,4 +341,49 @@ fn check_binds_ci_evidence_to_git_head_and_leaves_local_commit_null() {
         std::fs::remove_file(repo.path().join(EVIDENCE_PATH))
             .expect("remove evidence between checks");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_check_passes_fixture_commits_without_leaving_git_descendants() {
+    let repo = TempRepo::new();
+    let initial = commit_fixture(&repo);
+    let argv = json!(FIXTURE_COMMIT);
+    repo.write(
+        ".lgtm/config.json",
+        &json!({
+            "version": "2",
+            "profile": "default",
+            "workspaces": [{
+                "id": "tests", "language": "rust", "root": ".",
+                "commands": [{
+                    "argv": argv, "cwd": ".", "timeout_seconds": 4, "tier": "full",
+                    "purpose": "test", "source": "fixture", "confidence": "high"
+                }],
+                "coverage": []
+            }],
+            "disabled_rules": [],
+            "severity_overrides": {}
+        })
+        .to_string(),
+    );
+    let status = run_bounded(
+        fixture_command(&repo, env!("CARGO_BIN_EXE_lgtm")).args(["check", "--tier", "full"]),
+    );
+    let evidence = repo.read(EVIDENCE_PATH);
+    let record: Value = serde_json::from_str(evidence.lines().last().expect("evidence record"))
+        .expect("check evidence should be JSON");
+    let commands = record["commands"].as_array().expect("command list");
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["argv"], argv);
+    let result = record["results"]
+        .as_array()
+        .expect("result list")
+        .iter()
+        .find(|result| result["evidence"]["check"] == "command.required")
+        .expect("required command result");
+    assert_eq!(commands[0]["exit_code"], 0, "{result}");
+    assert_eq!(result["status"], "passed", "{result}");
+    assert_eq!(status.code(), Some(0));
+    assert_ne!(fixture_head(&repo), initial);
 }

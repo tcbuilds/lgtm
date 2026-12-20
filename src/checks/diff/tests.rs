@@ -15,6 +15,7 @@ fn repo() -> std::path::PathBuf {
     ));
     std::fs::create_dir_all(&path).expect("repo directory");
     git(&path, &["init", "-q"]);
+    git(&path, &["config", "maintenance.auto", "false"]);
     git(
         &path,
         &[

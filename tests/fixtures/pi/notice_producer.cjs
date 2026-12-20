@@ -41,7 +41,7 @@ fs.writeFileSync(report,JSON.stringify(rules.map(make)));process.exit(rules.leng
 `, { mode: 0o700 });
   env.PATH = path.join(root, "bin") + path.delimiter + process.env.PATH;
   run("git", ["add", "-A"]);
-  run("git", ["commit", "-qm", "fixture"]);
+  run("git", ["-c", "maintenance.auto=false", "commit", "-qm", "fixture"]);
   process.env.PATH = env.PATH;
   process.env.HOME = root;
   const extensionFile = path.join(root, ".pi/extensions/lgtm.ts");

@@ -155,6 +155,8 @@ fn tracked_repo() -> TempRepo {
             "user.name=test",
             "-c",
             "user.email=test@example.invalid",
+            "-c",
+            "maintenance.auto=false",
             "commit",
             "-qm",
             "initial",
