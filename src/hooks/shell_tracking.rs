@@ -12,6 +12,7 @@ use crate::checks::{EnforcementResult, ResultEvidence, Status};
 use crate::policy::Severity;
 
 mod snapshot;
+pub(super) use snapshot::head_identity;
 
 const STATE_BYTES: u64 = 1024 * 1024;
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);

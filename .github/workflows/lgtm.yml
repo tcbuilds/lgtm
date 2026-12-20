@@ -21,15 +21,41 @@ jobs:
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
-      - name: Install pinned pytest
+      - name: Install policy test and evidence tools
         run: |
-          python -m pip install --only-binary=:all: pytest==9.0.2
+          python -m pip install --only-binary=:all: pytest==9.0.2 jsonschema==4.26.0
       - name: Run full LGTM policy check
         id: lgtm
         continue-on-error: true
         run: |
-          set -o pipefail
+          set -e -o pipefail
+          if ! head_before=$(timeout 5s git rev-parse HEAD) || test "$head_before" != "${GITHUB_SHA:-}"; then
+            echo "Checked-out HEAD does not match GITHUB_SHA"
+            exit 1
+          fi
+          evidence=.lgtm/evidence/evidence.jsonl
+          if test -e "$evidence" || test -L "$evidence"; then
+            echo "LGTM policy evidence already exists before the check"
+            exit 1
+          fi
+
+          start_ms=$(date +%s%3N)
           cargo run --locked -- check --tier full 2>&1 | tee lgtm-check.log
+          end_ms=$(date +%s%3N)
+          if ! head_after=$(timeout 5s git rev-parse HEAD) || test "$head_after" != "$head_before"; then
+            echo "Checked-out HEAD changed or became unreadable during the LGTM check"
+            exit 1
+          fi
+          test -f "$evidence" && test ! -L "$evidence" || exit 1
+          tail -n 1 "$evidence" | python -I -c '
+          import json, sys
+          from jsonschema import Draft202012Validator
+          with open("schemas/evidence.schema.json") as schema:
+              validator = Draft202012Validator(json.load(schema))
+          if not validator.is_valid(json.load(sys.stdin)):
+              sys.exit("Invalid LGTM evidence schema")
+          '
+          printf 'start_ms=%s\nend_ms=%s\n' "$start_ms" "$end_ms" >> "$GITHUB_OUTPUT"
       - name: Annotate failed MUST results
         if: always()
         run: |
@@ -44,29 +70,64 @@ jobs:
           fi
       - name: Enforce unresolved MUST failures only
         if: always()
+        env:
+          START_MS: ${{ steps.lgtm.outputs.start_ms }}
+          END_MS: ${{ steps.lgtm.outputs.end_ms }}
         run: |
+          set -o pipefail
           if test "${{ steps.lgtm.outcome }}" != success; then
-            echo "LGTM check command failed before producing a policy decision"
+            echo "LGTM check command failed"
             exit 1
           fi
-          if ! test -s .lgtm/evidence/evidence.jsonl; then
-            echo "LGTM policy evidence is missing"
+          if [[ ! ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ || ! ${START_MS:-} =~ ^[0-9]{1,15}$ || ! ${END_MS:-} =~ ^[0-9]{1,15}$ ]]; then
+            echo "Missing or invalid expected SHA or LGTM check timestamps"
             exit 1
           fi
-          if ! tail -n 1 .lgtm/evidence/evidence.jsonl | jq -s -e '
+          evidence=.lgtm/evidence/evidence.jsonl
+          if test -L "$evidence" || ! test -f "$evidence" || ! test -s "$evidence"; then
+            echo "LGTM policy evidence must be a nonempty regular file, not a symlink"
+            exit 1
+          fi
+          if ! tail -n 1 "$evidence" | jq -s -e --arg sha "$GITHUB_SHA" \
+            --argjson start_ms "$START_MS" --argjson end_ms "$END_MS" '
+            def required_commands: [
+              ["rust", ".", ["cargo", "test"]],
+              ["rust", ".", ["cargo", "build"]],
+              ["examples-python-service", "examples/python-service", ["pytest"]]
+            ];
+            def milliseconds: type == "number" and . == floor;
             def valid_result:
               type == "object"
               and (.status | IN("passed", "failed", "warning", "skipped", "not_applicable", "unverified", "overridden", "waived"))
               and (.severity | IN("error", "warning", "info"));
-            (if length != 1 then error("Expected exactly one evidence record") else .[0] end)
-            | if type != "object" or (.results | type) != "array" then
-              error("Invalid LGTM evidence")
-            elif any(.results[]; valid_result | not) then
+            if length != 1 or (.[0] | type) != "object" then
+              error("Expected exactly one final LGTM evidence object")
+            else .[0] end
+            | if .commit != $sha or .tier != "full" then
+              error("LGTM evidence must match the expected SHA and full tier")
+            elif $start_ms > $end_ms
+              or (.started_at_ms | milliseconds | not) or (.finished_at_ms | milliseconds | not)
+              or .started_at_ms < $start_ms or .started_at_ms > .finished_at_ms or .finished_at_ms > $end_ms then
+              error("LGTM evidence timestamps are outside the check window or invalid")
+            elif (.results | type) != "array" or any(.results[]; valid_result | not) then
               error("Invalid LGTM enforcement result")
-            else
-              all(.results[]; .status != "failed" or .severity != "error")
-            end' >/dev/null; then
-            echo "LGTM evidence is invalid or contains unresolved error-severity MUST failures"
+            elif any(.results[]; .status == "failed" and .severity == "error") then
+              error("LGTM evidence contains unresolved error-severity MUST failures")
+            else . end
+            | if (.commands | type) != "array"
+                or any(.commands[]; type != "object" or .exit_code != 0)
+                or (.commands | map([.workspace_id, .cwd, .argv]) | sort) != (required_commands | sort) then
+              error("LGTM evidence must show exit code zero for each configured full-tier command")
+            else . end
+            | [.results[] | select(.rule_id == "required-repository-commands")]
+            # The result message is the only result field naming the command.
+            | if any(.[]; .status != "passed" or .evidence.check != "command.required")
+                or (map(.message) | sort) != (required_commands | map(
+                  "Required repository command `\(.[2] | join(" "))` passed."
+                ) | sort) then
+              error("Expected one passing result per required command")
+            else true end' >/dev/null; then
+            echo "LGTM policy evidence did not satisfy the CI contract"
             exit 1
           fi
       - name: Upload bounded LGTM evidence

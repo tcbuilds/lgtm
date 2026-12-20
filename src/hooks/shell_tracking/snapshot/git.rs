@@ -17,7 +17,7 @@ struct GitOutput {
     stdout: Vec<u8>,
 }
 
-pub(super) fn head_identity(root: &Path, deadline: Instant) -> Result<String, String> {
+pub(in crate::hooks) fn head_identity(root: &Path, deadline: Instant) -> Result<String, String> {
     let work_tree = run_git(root, &["rev-parse", "--is-inside-work-tree"], deadline)?;
     if work_tree.code != Some(0) || work_tree.stdout != b"true\n" {
         return Err("path is not a Git work tree".to_string());

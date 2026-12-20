@@ -27,7 +27,8 @@ pub(super) enum Fingerprint {
 }
 
 mod git;
-use git::{collect_dirty_paths, head_identity};
+use git::collect_dirty_paths;
+pub(in crate::hooks) use git::head_identity;
 
 struct ReadBudget {
     bytes_read: u64,
