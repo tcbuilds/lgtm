@@ -147,3 +147,78 @@ jobs:
       - name: Run ShellCheck
         working-directory: scripts
         run: shellcheck install.sh test-install.sh
+
+  jev-coverage:
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      trusted-main-push: ${{ steps.trust.outputs.trusted-main-push }}
+    steps:
+      - name: Verify exact main push ref
+        id: trust
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          PUSH_REF: ${{ github.event.ref }}
+          PUSH_DELETED: ${{ github.event.deleted }}
+        # GitHub expression string comparisons are case-insensitive.
+        run: |
+          if [ "$PUSH_REF" = 'refs/heads/main' ] && [ "$PUSH_DELETED" = 'false' ]; then
+            printf '%s\n' 'trusted-main-push=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check out repository
+        if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
+        # actions/checkout v4.3.1
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Set up Node for measured Jev coverage
+        if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
+        # actions/setup-node v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install pinned Rust toolchain
+        if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
+        run: rustup toolchain install 1.93.0 --profile minimal
+      - name: Measure generated Jev template coverage
+        if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
+        run: node scripts/jev-coverage.cjs
+      - name: Require nonempty Jev coverage report
+        if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
+        run: test -s target/jev-coverage/lcov.info
+      - name: Upload Jev coverage report
+        if: github.event_name == 'push' && steps.trust.outputs.trusted-main-push == 'true'
+        # actions/upload-artifact v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: jev-coverage-lcov
+          path: target/jev-coverage/lcov.info
+          if-no-files-found: error
+
+  sonarqube:
+    name: SonarQube
+    needs: jev-coverage
+    if: github.event_name == 'push' && needs.jev-coverage.result == 'success' && needs.jev-coverage.outputs.trusted-main-push == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository with full history
+        # actions/checkout v4.3.1
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Download Jev coverage report
+        # actions/download-artifact v8.0.1
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: jev-coverage-lcov
+          path: target/jev-coverage
+      - name: SonarQube Scan
+        # SonarSource/sonarqube-scan-action v8.1.0
+        uses: SonarSource/sonarqube-scan-action@7006c4492b2e0ee0f816d36501671557c97f5995
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
