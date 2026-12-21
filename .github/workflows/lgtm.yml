@@ -21,7 +21,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4.2.2
+        # actions/checkout v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.93.0 --profile minimal
       # LGTM only forwards PATH, HOME and CI to its configured commands.
@@ -150,12 +153,14 @@ jobs:
           fi
       - name: Upload bounded LGTM evidence
         if: always()
-        uses: actions/upload-artifact@v4.6.2
+        # actions/upload-artifact v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: lgtm-check-output
           path: |
             lgtm-check.log
             .lgtm/evidence/evidence.jsonl
+          include-hidden-files: true
           retention-days: 14
 
   rust-quality:
@@ -183,6 +188,9 @@ jobs:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      shard_1: ${{ steps.shard-result.outputs.shard_1 }}
+      shard_2: ${{ steps.shard-result.outputs.shard_2 }}
     steps:
       - name: Check out repository
         # actions/checkout v4.3.1
@@ -210,10 +218,35 @@ jobs:
         run: |
           printf '%s\n' CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=0 >> "$GITHUB_ENV"
       - name: Run Linux test partition
+        id: test-partition
         run: cargo nextest run --locked --all-targets --all-features --no-fail-fast --partition hash:${{ matrix.shard }}/2
       - name: Build Linux binary
+        id: build-binary
         if: matrix.shard == 1
         run: cargo build --locked
+      - name: Report successful Linux shard
+        id: shard-result
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_OUTCOME: ${{ steps.test-partition.outcome }}
+          BUILD_OUTCOME: ${{ steps.build-binary.outcome }}
+        run: |
+          if [[ "$TEST_OUTCOME" != success ]]; then
+            echo 'Linux test partition did not succeed' >&2
+            exit 1
+          fi
+          case "$SHARD" in
+            1)
+              if [[ "$BUILD_OUTCOME" != success ]]; then
+                echo 'Linux binary build did not succeed' >&2
+                exit 1
+              fi
+              printf '%s\n' 'shard_1=success' >> "$GITHUB_OUTPUT"
+              ;;
+            2) printf '%s\n' 'shard_2=success' >> "$GITHUB_OUTPUT" ;;
+            *) echo 'Unexpected Linux shard' >&2; exit 1 ;;
+          esac
 
   python-shell:
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
@@ -295,6 +328,36 @@ jobs:
           name: jev-coverage-lcov
           path: target/jev-coverage/lcov.info
           if-no-files-found: error
+
+  ci-gate:
+    name: CI Gate
+    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    needs: [policy, rust-quality, linux-tests, python-shell, jev-coverage]
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require all CI jobs and both Linux shards to succeed
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          timeout 10s jq -e -s '
+            if length != 1 or (.[0] | type) != "object" then
+              error("Expected one CI dependency object")
+            else .[0] end
+            | [
+                ["policy", .policy.result == "success"],
+                ["rust-quality", .["rust-quality"].result == "success"],
+                ["linux-tests", .["linux-tests"].result == "success"],
+                ["python-shell", .["python-shell"].result == "success"],
+                ["jev-coverage", .["jev-coverage"].result == "success"],
+                ["linux-tests.shard_1", .["linux-tests"].outputs.shard_1 == "success"],
+                ["linux-tests.shard_2", .["linux-tests"].outputs.shard_2 == "success"]
+              ]
+            | map(select(.[1] | not) | .[0])
+            | if length == 0 then true else error("Expected success for: " + join(", ")) end
+          ' <<< "$NEEDS" >/dev/null
 
   sonarqube:
     name: SonarQube
