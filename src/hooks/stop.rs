@@ -15,6 +15,7 @@ use crate::checks::{EnforcementResult, Location, ResultEvidence, Status};
 use crate::checks::{commands, gitleaks, ruff, semgrep};
 use crate::policy::Severity;
 
+const CI_HEAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
 const MAX_LEDGER_BYTES: u64 = 5 * 1024 * 1024;
 // Keep this in lockstep with PostToolUse rotation so Stop never parses an
@@ -116,7 +117,7 @@ struct TaskEvidence<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     enforcement: Option<PiEnforcementEvidence>,
     profile: &'a str,
-    commit: Option<String>,
+    commit: Option<&'a str>,
     rules: RuleCounts,
     results: &'a [EnforcementResult],
     commands: &'a [commands::CommandEvidence],
@@ -142,6 +143,7 @@ struct EvidenceMeta<'a> {
     deadline: Option<Instant>,
     session_id: Option<&'a str>,
     profile: &'a str,
+    commit: Option<&'a str>,
     paths: &'a [String],
     reuse_uncertain: bool,
     verified_post_command_digest: Option<&'a str>,
@@ -296,6 +298,11 @@ fn run_inner_with_options(
     let started_at_ms = unix_ms();
     let hook_input = read_input(input)?;
     let root = resolve_root(hook_input.cwd.as_deref())?;
+    let commit = if hook_input.check {
+        capture_ci_commit(&root, total_deadline)
+    } else {
+        None
+    };
     let config_snapshot = commands::load_snapshot(&root);
     let workspace_error = config_snapshot.settings.as_ref().ok().and_then(|settings| {
         settings
@@ -504,6 +511,7 @@ fn run_inner_with_options(
             deadline: total_deadline,
             session_id: hook_input.session_id.as_deref(),
             profile: &profile,
+            commit: commit.as_deref(),
             paths: &paths,
             reuse_uncertain,
             verified_post_command_digest: verified_post_command_digest.as_deref(),
@@ -531,6 +539,7 @@ fn run_inner_with_options(
                 deadline: total_deadline,
                 session_id: hook_input.session_id.as_deref(),
                 profile: &profile,
+                commit: commit.as_deref(),
                 paths: &paths,
                 reuse_uncertain,
                 verified_post_command_digest: verified_post_command_digest.as_deref(),
@@ -560,6 +569,7 @@ fn run_inner_with_options(
                 deadline: total_deadline,
                 session_id: hook_input.session_id.as_deref(),
                 profile: &profile,
+                commit: commit.as_deref(),
                 paths: &paths,
                 reuse_uncertain,
                 verified_post_command_digest: verified_post_command_digest.as_deref(),
@@ -586,6 +596,24 @@ fn run_inner_with_options(
         return Ok(ExitCode::SUCCESS);
     }
     write_check_failure(output, &failures)
+}
+
+fn capture_ci_commit(root: &Path, total_deadline: Option<Instant>) -> Option<String> {
+    if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return None;
+    }
+    let deadline = Instant::now() + CI_HEAD_LOOKUP_TIMEOUT;
+    let deadline = total_deadline.map_or(deadline, |total| deadline.min(total));
+    // Missing Git, lookup failure, or unborn HEAD leaves commit null. The
+    // workflow rejects missing provenance without changing check exit semantics.
+    super::shell_tracking::head_identity(root, deadline)
+        .ok()
+        .filter(|head| {
+            matches!(head.len(), 40 | 64)
+                && head
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 fn deadline_expired(deadline: Option<Instant>) -> bool {
@@ -1875,6 +1903,7 @@ pub fn write_pi_settled_evidence(root: &Path, session_id: &str) -> Result<(), St
             deadline: None,
             session_id: Some(session_id),
             profile: "pi",
+            commit: None,
             paths: &empty_sources,
             reuse_uncertain: verified_post_command_digest.is_none(),
             verified_post_command_digest: verified_post_command_digest.as_deref(),
@@ -1943,7 +1972,7 @@ fn append_task_evidence(
         harness: metadata.adapter.harness_name(),
         enforcement,
         profile: metadata.profile,
-        commit: None,
+        commit: metadata.commit,
         rules: count_results(results),
         results,
         commands: &record_commands,
@@ -4133,6 +4162,7 @@ mod tests {
                     deadline: None,
                     session_id: Some("persistence-digest-mismatch"),
                     profile: "default",
+                    commit: None,
                     paths: std::slice::from_ref(&path),
                     reuse_uncertain: false,
                     verified_post_command_digest: Some(&verified_digest),

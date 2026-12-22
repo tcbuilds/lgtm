@@ -19,6 +19,7 @@ fn git(repo: &TempRepo, args: &[&str]) {
 fn setup() -> TempRepo {
     let repo = TempRepo::new();
     git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "maintenance.auto", "false"]);
     git(&repo, &["config", "user.email", "test@example.invalid"]);
     git(&repo, &["config", "user.name", "Test"]);
     repo.write("README.md", "fixture\n");

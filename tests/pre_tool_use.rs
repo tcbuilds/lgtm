@@ -98,6 +98,8 @@ fn first_session_diff_baseline_is_not_overwritten() {
                 "user.email=test@example.invalid",
                 "-c",
                 "user.name=test",
+                "-c",
+                "maintenance.auto=false",
                 "commit",
                 "-qm",
                 "initial"

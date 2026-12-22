@@ -181,6 +181,8 @@ const PLAN_INITIAL = '- [ ] Ship change\n- [ ] Still pending\n- [ ] Third item\n
 
 async function initRepo() {
   execFileSync('git', ['init', '-q'], { timeout: 5000 });
+  // Detached Git maintenance would escape the supervised test process.
+  execFileSync('git', ['config', 'maintenance.auto', 'false'], { timeout: 5000 });
   execFileSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'initial'], { timeout: 5000 });
   await fs.mkdir('nested', { recursive: true });
 }
@@ -639,6 +641,7 @@ scenarios.set('upstream_and_detached_head', async (h) => {
   await initRepo();
   await fs.writeFile('implementation_plan.md', PLAN_INITIAL);
   execFileSync('git', ['init', '-q', '--bare', 'remote.git'], { timeout: 5000 });
+  execFileSync('git', ['-C', 'remote.git', 'config', 'maintenance.auto', 'false'], { timeout: 5000 });
   git(['remote', 'add', 'origin', 'remote.git']);
   git(['push', '-q', '-u', 'origin', 'HEAD']);
   git(['commit', '--allow-empty', '-qm', 'later local change']);
