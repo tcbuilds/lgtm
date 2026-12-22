@@ -4,9 +4,8 @@ on:
   push:
     branches:
       - main
-    tags:
-      - '**'
   pull_request:
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -44,7 +43,7 @@ jobs:
           python-version: '3.12'
       - name: Install policy test and evidence tools
         run: |
-          python -m pip install --only-binary=:all: pytest==9.0.2 jsonschema==4.26.0
+          python -m pip install --only-binary=:all: pytest==9.0.2 jsonschema==4.26.0 ruff==0.14.11
       - name: Run full LGTM policy check
         id: lgtm
         continue-on-error: true
@@ -81,12 +80,17 @@ jobs:
         if: always()
         run: |
           if test -f .lgtm/evidence/evidence.jsonl; then
+            # Escape workflow-command data so evidence text cannot start a second command.
             tail -n 1 .lgtm/evidence/evidence.jsonl | jq -r '
-              .results[] | select(.status == "failed" and .severity == "error") |
+              def data: tostring | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+              def property: data | gsub(":"; "%3A") | gsub(","; "%2C");
+              .results[] | select(.status == "failed" and .severity == "error") | . as $result |
+              ("LGTM MUST \($result.rule_id)" | property) as $title |
+              ($result.message | data) as $message |
               if (.locations | length) > 0 then
-                .locations[] | "::error file=\(.file),line=\(.line // 1),title=LGTM MUST \(.rule_id)::\(.message)"
+                .locations[] | "::error file=\(.file | property),line=\(.line // 1 | property),title=\($title)::\($message)"
               else
-                "::error title=LGTM MUST \(.rule_id)::\(.message)"
+                "::error title=\($title)::\($message)"
               end' || true
           fi
       - name: Enforce unresolved MUST failures only
@@ -209,7 +213,7 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/nextest"
           cd "$RUNNER_TEMP/nextest"
-          curl --fail --silent --show-error --location --max-time 60 --retry 2 \
+          curl --fail --silent --show-error --location --proto '=https' --max-time 60 --retry 2 \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz -o nextest.tar.gz
           echo '4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  nextest.tar.gz' | sha256sum --check
           tar -xzf nextest.tar.gz cargo-nextest
