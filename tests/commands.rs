@@ -148,6 +148,8 @@ fn run_full_check_with_environment(
     command
         .args(["check", "--tier", "full"])
         .current_dir(repo.path())
+        // Fixtures are not Git repositories, so CI commit capture would write to stderr.
+        .env_remove("GITHUB_ACTIONS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
