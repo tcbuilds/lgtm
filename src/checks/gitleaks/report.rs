@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 pub(super) const MAX_CAPTURE_BYTES: u64 = 256 * 1024;
+pub(super) const MISSING_BINARY_REASON: &str = "gitleaks binary not found";
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Finding {
@@ -19,6 +20,10 @@ pub(super) struct Finding {
 pub(super) enum ScanOutcome {
     Findings(Vec<Finding>),
     Unverified(String),
+    /// There is no gitleaks to start, for this file or any other.
+    MissingBinary,
+    /// Failed attempts had used up their time, so this file was not scanned.
+    Skipped,
     /// The repository config loads no rules, so no scan was run.
     NoRules,
 }
@@ -42,7 +47,12 @@ fn parse_report(report_path: &Path) -> ScanOutcome {
     serde_json::from_str::<Vec<Finding>>(&contents)
         .map(ScanOutcome::Findings)
         .unwrap_or_else(|error| {
-            ScanOutcome::Unverified(format!("could not parse gitleaks report ({error})"))
+            // The parse error itself quotes report values, which reach the agent.
+            ScanOutcome::Unverified(format!(
+                "could not parse gitleaks report (line {}, column {})",
+                error.line(),
+                error.column()
+            ))
         })
 }
 

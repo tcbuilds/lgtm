@@ -212,3 +212,65 @@ fn doctor_warns_when_gitleaks_config_loads_no_rules() {
         "stdout: {clean}"
     );
 }
+
+/// Crashes on the first file and reports a finding in the second.
+#[cfg(unix)]
+const PARTLY_BROKEN_GITLEAKS: &str = r#"#!/bin/sh
+[ "$1" = version ] && { echo 8.0.0; exit 0; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --report-path) report=$2; shift ;;
+    --source) source=$2; shift ;;
+  esac
+  shift
+done
+case "$source" in
+  */a_first.py) exit 1 ;;
+  */b_second.py)
+    printf '[{"RuleID":"fixture-rule","Description":"d","File":"%s","StartLine":1}]' "$source" > "$report"
+    exit 2 ;;
+esac
+"#;
+
+#[cfg(unix)]
+#[test]
+fn check_reports_a_finding_beside_a_file_gitleaks_cannot_scan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempRepo::new();
+    repo.write("a_first.py", "value = 1\n");
+    repo.write("b_second.py", "value = 2\n");
+    repo.write("bin/gitleaks.source", PARTLY_BROKEN_GITLEAKS);
+    let binary = repo.path().join("bin/gitleaks");
+    // A `cp` child writes the executable: a write descriptor held here would be
+    // inherited by concurrent forks and make the exec fail as "Text file busy".
+    let copy = Command::new("cp")
+        .arg(repo.path().join("bin/gitleaks.source"))
+        .arg(&binary)
+        .status()
+        .expect("cp runs");
+    assert!(copy.success());
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
+        .expect("fake gitleaks executable");
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(repo.path().join("bin")).chain(std::env::split_paths(&inherited)),
+    )
+    .expect("PATH joins");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .arg("check")
+        .current_dir(repo.path())
+        .env("PATH", path)
+        .output()
+        .expect("check runs");
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("fixture-rule"), "{text}");
+    assert!(text.contains("could not be scanned"), "{text}");
+}
