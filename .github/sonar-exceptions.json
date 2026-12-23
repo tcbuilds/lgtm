@@ -1,0 +1,51 @@
+[
+  {
+    "rule": "rust:S9334",
+    "file": "src/report.rs",
+    "before": "#[serde(deserialize_with = \"required_nullable\")]",
+    "line": "tool: Option<String>,",
+    "reason": "required_nullable accepts an explicit null and rejects an omitted key as malformed evidence; serde(default) would accept incomplete evidence."
+  },
+  {
+    "rule": "rust:S9334",
+    "file": "src/report.rs",
+    "before": "#[serde(deserialize_with = \"required_nullable\")]",
+    "line": "scope: Option<String>,",
+    "reason": "required_nullable accepts an explicit null and rejects an omitted key as malformed evidence; serde(default) would accept incomplete evidence."
+  },
+  {
+    "rule": "rust:S9334",
+    "file": "src/report.rs",
+    "before": "#[serde(deserialize_with = \"required_nullable\")]",
+    "line": "line_percent: Option<f64>,",
+    "reason": "required_nullable accepts an explicit null and rejects an omitted key as malformed evidence; serde(default) would accept incomplete evidence."
+  },
+  {
+    "rule": "rust:S9334",
+    "file": "src/report.rs",
+    "before": "#[serde(deserialize_with = \"required_nullable\")]",
+    "line": "branch_percent: Option<f64>,",
+    "reason": "required_nullable accepts an explicit null and rejects an omitted key as malformed evidence; serde(default) would accept incomplete evidence."
+  },
+  {
+    "rule": "rust:S9334",
+    "file": "src/report.rs",
+    "before": "#[serde(deserialize_with = \"required_nullable\")]",
+    "line": "measured_at_ms: Option<u128>,",
+    "reason": "required_nullable accepts an explicit null and rejects an omitted key as malformed evidence; serde(default) would accept incomplete evidence."
+  },
+  {
+    "rule": "rust:S2612",
+    "file": "src/update.rs",
+    "before": "use std::os::unix::fs::PermissionsExt;",
+    "line": "fs::set_permissions(&stage, fs::Permissions::from_mode(0o755))",
+    "reason": "This is the installed lgtm program, with the same mode scripts/install.sh sets: everyone can execute it and only its owner can write it."
+  },
+  {
+    "rule": "rust:S2612",
+    "file": "src/init/fs.rs",
+    "before": "Ok(metadata) => metadata.permissions(),",
+    "line": "Err(_) => std::fs::Permissions::from_mode(0o644),",
+    "reason": "Fallback when the existing file's mode cannot be read, normally because the file is new: only the owner can write it, and private files get 0600."
+  }
+]

@@ -597,6 +597,9 @@ fn report_rejects_coverage_rows_missing_required_nullable_fields_and_unknown_pro
             .expect("report runs")
     };
 
+    // The control: the same row with every nullable key present and null is valid.
+    assert!(run_report(base_coverage.clone()).status.success());
+
     for field in [
         "tool",
         "scope",
