@@ -72,7 +72,7 @@ fn planted_secret_emits_nonblocking_feedback_naming_the_rule() {
     // `AKIA...`-shaped token that lgtm's own secret scan (or gitleaks over this
     // repo) would flag.
     let aws_key = format!("{}{}", "AKIA", "Z3ROBME2X7HGKLMN");
-    let generic_key = "a8f5f167f44f4964e6c998dee827110c";
+    let generic_key = format!("{}{}", "a8f5f167f44f4964", "e6c998dee827110c");
     let leak_contents =
         format!("aws_access_key = \"{aws_key}\"\ngeneric = \"api_key = '{generic_key}'\"\n");
     repo.write("leak.py", &leak_contents);
@@ -121,7 +121,7 @@ fn planted_secret_emits_nonblocking_feedback_naming_the_rule() {
         "feedback must redact the credential"
     );
     assert!(
-        !stdout.contains(generic_key),
+        !stdout.contains(&generic_key),
         "feedback must redact the generic key"
     );
 

@@ -409,6 +409,7 @@ fn ci_gate_requires_every_job_and_both_shards_to_succeed() {
         "rust-quality",
         "linux-tests",
         "python-shell",
+        "secret-scan",
         "jev-coverage",
     ];
     let mut needs = json!({});
@@ -454,12 +455,120 @@ fn ci_gate_waits_for_every_job_even_after_failures() {
 
     assert_eq!(
         field("    needs: "),
-        "[policy, rust-quality, linux-tests, python-shell, jev-coverage]"
+        "[policy, rust-quality, linux-tests, python-shell, secret-scan, jev-coverage]"
     );
     assert_eq!(
         field("    if: "),
         "always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
     );
+}
+
+fn secret_scan_job() -> &'static str {
+    let (_, job) = WORKFLOW
+        .split_once("\n  secret-scan:\n")
+        .expect("secret scan job should exist");
+    job.split_once("\n  jev-coverage:\n")
+        .expect("secret scan job should precede Jev coverage")
+        .0
+}
+
+#[test]
+fn secret_scan_runs_exact_commands_unconditionally_after_the_canary() {
+    let job = secret_scan_job();
+    let history = concat!(
+        "          gitleaks git . --config .gitleaks.toml --redact --no-banner --no-color --verbose",
+        r#" --log-opts="--full-history HEAD" 2>&1 | tee "$log""#
+    );
+    let files = "        run: gitleaks dir . --config .gitleaks.toml --redact --no-banner --no-color --verbose";
+    let position = |wanted: &str| {
+        job.lines()
+            .position(|line| line == wanted)
+            .unwrap_or_else(|| panic!("missing line {wanted:?} in {job}"))
+    };
+    let canary = position("      - name: Prove gitleaks detects a planted token");
+    assert!(canary < position(history));
+    assert!(canary < position(files));
+
+    assert!(job.contains("\n          fetch-depth: 0\n"), "{job}");
+    // `shell: bash` supplies pipefail, without which `tee` hides a failed scan.
+    assert!(
+        job.contains("Scan commit history for secrets\n        shell: bash\n"),
+        "{job}"
+    );
+    assert!(!job.contains("continue-on-error"), "{job}");
+    let step_condition = job
+        .lines()
+        .any(|line| line.starts_with("      - if:") || line.starts_with("        if:"));
+    assert!(!step_condition, "{job}");
+}
+
+// Runs a workflow step with `gitleaks` replaced by a shell function, so no executable is written.
+fn run_with_stub_gitleaks(repo: &TempRepo, step_name: &str, output: &str, status: &str) -> bool {
+    let stub = r#"gitleaks() {
+  printf '%s\n' "$*" > stub-args
+  cat > stub-stdin
+  printf '%s\n' "$STUB_OUTPUT"
+  return "$STUB_STATUS"
+}
+"#;
+    let script = format!("{stub}{}", step_script(step_name));
+    run_bounded(
+        strict_shell(repo, &script)
+            .env("RUNNER_TEMP", repo.path())
+            .env("STUB_OUTPUT", output)
+            .env("STUB_STATUS", status),
+    )
+    .success()
+}
+
+#[test]
+fn history_scan_passes_only_when_commits_were_read_without_errors() {
+    let scanned = "5:00AM INF 314 commits scanned.\n5:00AM INF no leaks found";
+    let git_error = format!("5:00AM ERR failed to scan\n{scanned}");
+    for (name, output, status, expected) in [
+        ("commits scanned", scanned, "0", true),
+        ("zero commits", "5:00AM INF 0 commits scanned.", "0", false),
+        ("error line", git_error.as_str(), "0", false),
+        ("no summary", "5:00AM INF no leaks found", "0", false),
+        ("failing scan", scanned, "1", false),
+    ] {
+        let repo = TempRepo::new();
+        let passed =
+            run_with_stub_gitleaks(&repo, "Scan commit history for secrets", output, status);
+        assert_eq!(passed, expected, "{name}");
+    }
+}
+
+// The canary needs GNU `sha256sum`, which the macOS release runner may lack.
+#[cfg(target_os = "linux")]
+#[test]
+fn canary_passes_only_when_the_planted_token_is_reported() {
+    for (status, expected) in [("3", true), ("0", false), ("1", false)] {
+        let repo = TempRepo::new();
+        let passed =
+            run_with_stub_gitleaks(&repo, "Prove gitleaks detects a planted token", "", status);
+        assert_eq!(passed, expected, "gitleaks exit status {status}");
+
+        let args = repo.read("stub-args");
+        assert!(args.starts_with("stdin --config .gitleaks.toml "), "{args}");
+        assert!(args.trim_end().ends_with(" --exit-code 3"), "{args}");
+        let planted = repo.read("stub-stdin");
+        let body = planted
+            .trim_end()
+            .strip_prefix("ghp_")
+            .expect("token prefix");
+        assert_eq!(body.len(), 36);
+        assert!(body.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+}
+
+#[test]
+fn gitleaks_config_only_extends_the_default_rules() {
+    let settings: Vec<_> = include_str!("../.gitleaks.toml")
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect();
+    assert_eq!(settings, ["[extend]", "useDefault = true"]);
 }
 
 #[test]
