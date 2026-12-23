@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fail unless every unfixed SonarQube Cloud finding on the analysed commit has a recorded exception.
+// Fail unless every SonarQube Cloud finding on the analysed commit has a recorded exception.
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -44,14 +44,16 @@ function isText(value) {
 function validException(entry) {
   if (entry === null || typeof entry !== "object") return false;
   const keys = Object.keys(entry).sort((a, b) => a.localeCompare(b)).join(",");
-  return keys === FIELDS && Object.values(entry).every(isText)
+  // "before" is empty for a finding under a blank line or on line 1.
+  return keys === FIELDS && [entry.rule, entry.file, entry.line, entry.reason].every(isText)
+    && typeof entry.before === "string"
     && [entry.before, entry.line].every((text) => text === text.trim());
 }
 
 // The preceding line tells apart identical lines; a pair found twice could cover a copied finding.
 function requireOnce(root, { rule, file, before, line }) {
   const lines = sourceLines(root, file);
-  const count = lines.filter((text, index) => text === line && lines[index - 1] === before).length;
+  const count = lines.filter((text, index) => text === line && (lines[index - 1] ?? "") === before).length;
   if (count === 1) return;
   const problem = count === 0 ? "stale exception, remove it" : "ambiguous exception";
   throw new Error(`${problem}: ${rule} ${file}: ${before} / ${line}`);
@@ -63,7 +65,7 @@ function loadExceptions(root, text) {
   if (!Array.isArray(entries)) throw new Error("exceptions file must be an array");
   const seen = new Set();
   for (const [index, entry] of entries.entries()) {
-    if (!validException(entry)) throw new Error(`exception ${index + 1} needs exactly ${FIELDS}, all non-blank`);
+    if (!validException(entry)) throw new Error(`exception ${index + 1} needs exactly ${FIELDS}, all non-blank except before`);
     const key = JSON.stringify([entry.rule, entry.file, entry.before, entry.line]);
     if (seen.has(key)) throw new Error(`exception ${index + 1} is a duplicate`);
     seen.add(key);
@@ -134,7 +136,7 @@ function linesAt(root, file, line) {
   if (!Number.isInteger(line) || line < 1) return {};
   try {
     const lines = sourceLines(root, file);
-    return { before: lines[line - 2], line: lines[line - 1] };
+    return { before: lines[line - 2] ?? "", line: lines[line - 1] };
   } catch {
     return {};
   }
@@ -177,7 +179,8 @@ function suppressions(io) {
     .map((match) => `suppression comment ${match.split(":", 2).join(":")}`);
 }
 
-// Both searches must describe the expected commit, and only unfixed results are returned.
+// Both searches must describe the expected commit. Every hotspot counts: a reviewer choosing "Fixed"
+// in the UI is not proof that the code changed.
 async function fetchResults(io, target) {
   const scope = target.pullRequest ? { pullRequest: target.pullRequest } : { branch: "main" };
   await retry(io, () => proveAnalysis(io, target));
@@ -188,8 +191,7 @@ async function fetchResults(io, target) {
   await retry(io, () => proveAnalysis(io, target));
   return [
     ...issues.map((issue) => toFinding("issues/search", issue?.rule, issue)),
-    ...hotspots.filter((hotspot) => hotspot?.resolution !== "FIXED")
-      .map((hotspot) => toFinding("hotspots/search", hotspot?.ruleKey, hotspot)),
+    ...hotspots.map((hotspot) => toFinding("hotspots/search", hotspot?.ruleKey, hotspot)),
   ];
 }
 
@@ -212,7 +214,7 @@ async function run(io) {
       io.log(`sonar: ${findings.length} finding(s) without an exception; fix them or justify them in ${EXCEPTIONS}`);
       return 1;
     }
-    io.log(`sonar: ${total} unfixed finding(s), all with a recorded exception`);
+    io.log(`sonar: ${total} finding(s), all with a recorded exception`);
     return 0;
   } catch (error) {
     io.log(`sonar: check failed: ${clean(error.message)}`);
@@ -230,5 +232,9 @@ if (require.main === module) {
     fetch: globalThis.fetch,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     log: console.log,
-  }).then((code) => { process.exitCode = code; });
+  }).then((code) => { process.exitCode = code; })
+    .catch((error) => {
+      console.log(`sonar: check failed: ${clean(error?.message)}`);
+      process.exitCode = 1;
+    });
 }

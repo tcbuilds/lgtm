@@ -97,7 +97,7 @@ function fixture(t, text) {
 test("the checked-in exceptions cover the known issues in the real source tree", async () => {
   const result = await check({ execFile: execFileSync });
   assert.strictEqual(result.code, 0, result.output);
-  assert.match(result.output, /7 unfixed finding/);
+  assert.match(result.output, /: 7 finding/);
 });
 
 test("both searches send exactly the expected query", async () => {
@@ -168,16 +168,15 @@ test("one exception does not cover a second copy of an issue", async () => {
   assert.match(result.output, /1 finding\(s\)/);
 });
 
-test("hotspots need an exception unless they are fixed", async () => {
+test("every hotspot needs an exception, whatever its resolution", async () => {
   const [first] = knownIssues();
   const other = { ...first, rule: "rust:S2", message: "review me" };
-  for (const state of [{}, { status: "REVIEWED", resolution: "SAFE" }, { status: "REVIEWED", resolution: "ACKNOWLEDGED" }]) {
+  for (const state of [{}, { status: "REVIEWED", resolution: "SAFE" }, { status: "REVIEWED", resolution: "ACKNOWLEDGED" },
+    { status: "REVIEWED", resolution: "FIXED" }]) {
     const result = await check(withResults([], [asHotspot(other, state)]));
     assert.strictEqual(result.code, 1, JSON.stringify(state));
     assert.match(result.output, /rust:S2 src\/report\.rs/);
   }
-  const fixed = asHotspot(other, { status: "REVIEWED", resolution: "FIXED" });
-  assert.strictEqual((await check(withResults([], [fixed]))).code, 0);
   assert.strictEqual((await check(withResults([], [asHotspot(first)]))).code, 0);
   assert.strictEqual((await check(withResults([first], [asHotspot(first)]))).code, 1);
 });
@@ -281,6 +280,41 @@ test("a stale exception fails", async (t) => {
     const result = await check({ root: fixture(t, stale) });
     assert.strictEqual(result.code, 1);
     assert.match(result.output, /stale exception/);
+  }
+});
+
+// Writes one source file and excepts each given line as having no text above it.
+function blankBefore(t, source, texts) {
+  const entries = texts.map((line) => ({ rule: "rust:S1", file: "src/x.rs", before: "", line, reason: "why" }));
+  const root = fixture(t, JSON.stringify(entries));
+  fs.writeFileSync(path.join(root, "src/x.rs"), source);
+  return root;
+}
+
+test("an empty before covers line 1 and a line under a blank one", async (t) => {
+  const root = blankBefore(t, "first();\n\nsecond();\n", ["first();", "second();"]);
+  const issues = [1, 3].map((line) => ({ rule: "rust:S1", component: "tcbuilds_lgtm:src/x.rs", line, message: "m" }));
+  const result = await check({ ...withResults(issues), root });
+  assert.strictEqual(result.code, 0, result.output);
+});
+
+test("an empty before must still identify exactly one line", async (t) => {
+  for (const [source, problem] of [["a();\n\na();\n", /ambiguous/], ["x();\na();\n", /stale/]]) {
+    const result = await check({ root: blankBefore(t, source, ["a();"]) });
+    assert.strictEqual(result.code, 1);
+    assert.match(result.output, problem);
+  }
+});
+
+// Each of these would fail later anyway, so the message proves validation rejected it.
+test("a before that is not a trimmed string is rejected", async (t) => {
+  const [good] = exceptions;
+  const { before, ...missing } = good;
+  const bad = [missing, ...[null, 1, ["x"], "  ", ` ${before}`].map((value) => ({ ...good, before: value }))];
+  for (const entry of bad) {
+    const result = await check({ root: fixture(t, JSON.stringify([entry])) });
+    assert.strictEqual(result.code, 1);
+    assert.match(result.output, /needs exactly/, JSON.stringify(entry));
   }
 });
 
