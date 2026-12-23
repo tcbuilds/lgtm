@@ -15,6 +15,12 @@ notes in `doc/releases/`.
 
 ### Security
 
+- A secret scan no longer drops findings when gitleaks fails or times out on
+  another touched file, and the failed result says that its list may be
+  incomplete. Scanning goes on to later files while time allows: failed attempts
+  share a 45-second limit, and the result says when files were skipped because
+  it ran out. After a file scan times out, each later file gets at most
+  5 seconds, so a slow healthy file may be reported as unscanned.
 - A repository `.gitleaks.toml` that loads no detection rules, typically one
   with only an `[allowlist]`, no longer records `no-committed-secrets` as
   passed. Gitleaks found nothing with such a file and exited 0. The check is

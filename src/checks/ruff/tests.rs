@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
@@ -8,10 +7,12 @@ fn fake_ruff(body: &str) -> std::path::PathBuf {
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     let path =
         std::env::temp_dir().join(format!("lgtm-fake-ruff-{}-{sequence}", std::process::id()));
-    std::fs::write(&path, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\n{body}\n"))
-        .expect("fake Ruff writable");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
-        .expect("fake Ruff executable");
+    crate::test_executable::write_executable(
+        &path,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\n{body}\n"
+        ),
+    );
     path
 }
 

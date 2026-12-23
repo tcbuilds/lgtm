@@ -2314,9 +2314,6 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     struct TestTempDir {
         path: PathBuf,
     }
@@ -4618,7 +4615,7 @@ mod tests {
         for (path, body) in [
             (
                 &active,
-                format!("touch {}; exec /bin/sleep 1", active_started.display()),
+                format!("touch {}; exec /bin/sleep 30", active_started.display()),
             ),
             (&later, format!("touch {}; exit 0", later_started.display())),
             (
@@ -4629,9 +4626,7 @@ mod tests {
                 ),
             ),
         ] {
-            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("script");
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                .expect("script permissions");
+            crate::test_executable::write_executable(path, &format!("#!/bin/sh\n{body}\n"));
         }
         std::fs::write(
             root.join(".lgtm/config.json"),
@@ -4686,14 +4681,19 @@ mod tests {
         });
         let mut input = std::io::Cursor::new(payload.to_string());
         let mut output = Vec::new();
+        // The budget must outlast starting a shell on a loaded machine, and the
+        // first command must outlast the budget.
+        let started = Instant::now();
         let code = run_inner_with_budget(
             &mut input,
             &mut output,
             &ClaudeAdapter,
             crate::adapter::HookEvent::Stop,
-            Duration::from_millis(100),
+            Duration::from_secs(3),
         )
         .expect("Stop runs");
+        // The first command sleeps for 30 seconds unless the budget stops it.
+        assert!(started.elapsed() < Duration::from_secs(15));
 
         assert_eq!(code, ExitCode::SUCCESS);
         let summary = String::from_utf8(output).expect("summary UTF-8");
