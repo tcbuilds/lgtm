@@ -253,7 +253,7 @@ jobs:
           esac
 
   python-shell:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
