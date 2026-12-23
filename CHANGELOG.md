@@ -13,6 +13,16 @@ changes that require user action. Do not list planned work as a shipped feature.
 At release time, move these entries into a dated version section and link its
 notes in `doc/releases/`.
 
+### Security
+
+- A repository `.gitleaks.toml` that loads no detection rules, typically one
+  with only an `[allowlist]`, no longer records `no-committed-secrets` as
+  passed. Gitleaks found nothing with such a file and exited 0. The check is
+  now `unverified` without scanning, and `lgtm doctor` warns about the file. If
+  your config is like this, add `[extend]` with `useDefault = true` to
+  `.gitleaks.toml`, then scan the repository and its history again: earlier
+  passes under that config do not show that no secrets were committed.
+
 ### Bug fixes
 
 - `config.md` no longer scopes any `.txt` file whose name contains

@@ -37,6 +37,14 @@ pub(super) fn unverified(reason: String, version: Option<String>) -> Enforcement
     }
 }
 
+pub(super) fn no_rules(version: Option<String>) -> EnforcementResult {
+    let reason = ".gitleaks.toml loads no detection rules".to_string();
+    EnforcementResult {
+        remediation: Some(super::NO_RULES_REMEDIATION.to_string()),
+        ..unverified(reason, version)
+    }
+}
+
 pub(super) fn failed(findings: &[Finding], version: Option<String>) -> EnforcementResult {
     let mut rule_ids: Vec<_> = findings
         .iter()

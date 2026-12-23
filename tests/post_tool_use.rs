@@ -8,6 +8,7 @@
 //! same contract the hook itself honors.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
@@ -18,8 +19,19 @@ use common::TempRepo;
 /// Run `lgtm hook post-tool-use`, piping `stdin`, returning exit code, stdout,
 /// and stderr.
 fn run_hook(stdin: &str) -> (i32, String, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    run_hook_in(Path::new("."), None, stdin)
+}
+
+/// [`run_hook`] from a chosen working directory, which is where the secret scan
+/// looks for repository scanner configuration. `path` replaces `PATH`.
+fn run_hook_in(directory: &Path, path: Option<&Path>, stdin: &str) -> (i32, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lgtm"));
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let mut child = command
         .args(["hook", "post-tool-use"])
+        .current_dir(directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -131,6 +143,77 @@ fn planted_secret_emits_nonblocking_feedback_naming_the_rule() {
     assert_eq!(record["session_id"], json!("sess-block"));
     assert_eq!(record["result"]["status"], json!("failed"));
     assert_eq!(record["result"]["rule_id"], json!("no-committed-secrets"));
+}
+
+/// Run the hook from inside a fresh repository holding `config` and a planted
+/// key, returning the recorded secret-scan result. `path` replaces `PATH`.
+fn scan_planted_key(config: &str, path: Option<&Path>) -> Value {
+    let repo = TempRepo::new();
+    let root = std::fs::canonicalize(repo.path()).expect("canonical repo");
+    repo.write(".gitleaks.toml", config);
+    let aws_key = format!("{}{}", "AKIA", "Z3ROBME2X7HGKLMN");
+    repo.write("leak.py", &format!("aws_access_key = \"{aws_key}\"\n"));
+    let stdin = json!({
+        "session_id": "sess-config",
+        "hook_event_name": "PostToolUse",
+        "cwd": root.to_string_lossy(),
+        "tool_name": "Write",
+        "tool_input": { "file_path": root.join("leak.py").to_string_lossy() },
+    })
+    .to_string();
+
+    let (code, _stdout, _stderr) = run_hook_in(&root, path, &stdin);
+    assert_eq!(code, 0, "post-tool-use must always exit 0");
+
+    let ledger = repo.read(LEDGER);
+    let record: Value = serde_json::from_str(ledger.lines().next().expect("a record was written"))
+        .expect("evidence record must be valid JSON");
+    assert_eq!(record["result"]["rule_id"], json!("no-committed-secrets"));
+    record["result"].clone()
+}
+
+const RULE_FREE_CONFIG: &str = "[allowlist]\npaths = ['''fixtures/''']\n";
+
+#[test]
+fn rule_free_gitleaks_config_never_records_a_pass() {
+    if !gitleaks_available() {
+        eprintln!("skipping: gitleaks not installed");
+        return;
+    }
+    let result = scan_planted_key(RULE_FREE_CONFIG, None);
+    assert_eq!(result["status"], json!("unverified"));
+    assert!(
+        result["message"]
+            .as_str()
+            .is_some_and(|text| text.contains(".gitleaks.toml loads no detection rules"))
+    );
+    assert!(
+        result["remediation"]
+            .as_str()
+            .is_some_and(|text| text.contains("useDefault = true"))
+    );
+}
+
+#[test]
+fn gitleaks_config_with_rules_still_fails_on_a_planted_secret() {
+    if !gitleaks_available() {
+        eprintln!("skipping: gitleaks not installed");
+        return;
+    }
+    let result = scan_planted_key("[extend]\nuseDefault = true\n", None);
+    assert_eq!(result["status"], json!("failed"));
+}
+
+#[test]
+fn missing_binary_is_reported_before_a_rule_free_config() {
+    let empty = TempRepo::new();
+    let result = scan_planted_key(RULE_FREE_CONFIG, Some(empty.path()));
+    assert_eq!(result["status"], json!("unverified"));
+    assert!(
+        result["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("gitleaks binary not found"))
+    );
 }
 
 #[test]
