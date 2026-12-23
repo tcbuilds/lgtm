@@ -316,9 +316,18 @@ jobs:
           fi
       # HEAD limits the scan to this change's own ancestry, so a leak on an unrelated branch cannot block it.
       # Scanning history catches a secret that was added and later removed.
+      # gitleaks exits 0 when git log fails, so require evidence that commits were read.
       - name: Scan commit history for secrets
-        run: gitleaks git . --config .gitleaks.toml --redact --no-banner --no-color --verbose --log-opts="--full-history HEAD"
-      # git log shows no patch for merge commits, so a secret introduced while resolving a merge is only visible in the files.
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/gitleaks-history.log"
+          gitleaks git . --config .gitleaks.toml --redact --no-banner --no-color --verbose --log-opts="--full-history HEAD" 2>&1 | tee "$log"
+          if grep -q ' ERR ' "$log" || ! grep -Eq ' [1-9][0-9]* commits scanned' "$log"; then
+            echo "History scan did not complete" >&2
+            exit 1
+          fi
+      # git log shows no patch for merge commits, so a secret introduced in a merge is caught only while it is still in the files.
+      # One added in a merge and removed later is not detected.
       - name: Scan checked-out files for secrets
         run: gitleaks dir . --config .gitleaks.toml --redact --no-banner --no-color --verbose
 
