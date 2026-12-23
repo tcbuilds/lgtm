@@ -409,6 +409,7 @@ fn ci_gate_requires_every_job_and_both_shards_to_succeed() {
         "rust-quality",
         "linux-tests",
         "python-shell",
+        "secret-scan",
         "jev-coverage",
     ];
     let mut needs = json!({});
@@ -454,11 +455,51 @@ fn ci_gate_waits_for_every_job_even_after_failures() {
 
     assert_eq!(
         field("    needs: "),
-        "[policy, rust-quality, linux-tests, python-shell, jev-coverage]"
+        "[policy, rust-quality, linux-tests, python-shell, secret-scan, jev-coverage]"
     );
     assert_eq!(
         field("    if: "),
         "always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
+    );
+}
+
+#[test]
+fn secret_scan_reads_full_history_and_redacts_without_tolerating_failures() {
+    let (_, job) = WORKFLOW
+        .split_once("\n  secret-scan:\n")
+        .expect("secret scan job should exist");
+    let (job, _) = job
+        .split_once("\n  jev-coverage:\n")
+        .expect("secret scan job should precede Jev coverage");
+
+    assert!(job.contains("\n          fetch-depth: 0\n"), "{job}");
+    let canary = job
+        .find("- name: Prove gitleaks detects a planted token\n")
+        .expect("canary step should exist");
+    for scan in ["gitleaks git . ", "gitleaks dir . "] {
+        let command = job
+            .lines()
+            .find_map(|line| line.strip_prefix("        run: ")?.strip_prefix(scan))
+            .expect(scan);
+        assert!(
+            command.starts_with("--config .gitleaks.toml "),
+            "{scan}{command}"
+        );
+        assert!(
+            command.split_whitespace().any(|arg| arg == "--redact"),
+            "{scan}{command}"
+        );
+        assert!(job.find(scan) > Some(canary), "canary must precede {scan}");
+    }
+    assert!(!job.contains("continue-on-error"), "{job}");
+}
+
+#[test]
+fn gitleaks_config_keeps_the_default_rules() {
+    let config = include_str!("../.gitleaks.toml");
+    assert!(
+        config.contains("\n[extend]\nuseDefault = true\n"),
+        "{config}"
     );
 }
 

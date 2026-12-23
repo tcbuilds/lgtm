@@ -299,7 +299,7 @@ fn post_tool_use_reports_secret_on_stdout_exit_zero() {
     }
     let repo = TempRepo::new();
     let aws_key = format!("{}{}", "AKIA", "Z3ROBME2X7HGKLMN");
-    let generic_key = "a8f5f167f44f4964e6c998dee827110c";
+    let generic_key = format!("{}{}", "a8f5f167f44f4964", "e6c998dee827110c");
     repo.write(
         "leak.py",
         &format!("aws_access_key = \"{aws_key}\"\ngeneric = \"api_key = '{generic_key}'\"\n"),
