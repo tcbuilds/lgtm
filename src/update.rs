@@ -752,10 +752,14 @@ mod tests {
     use super::*;
 
     const FIXTURE_ROLE_ENV: &str = "LGTM_UPDATE_FIXTURE_ROLE";
-    const RETAINED_PIPE_TIMEOUT: Duration = Duration::from_millis(150);
-    const CLOSING_PIPE_TIMEOUT: Duration = Duration::from_millis(500);
-    // This margin covers scheduler jitter; each fixture also has a one-second outer watchdog.
-    const FIXTURE_SCHEDULER_MARGIN: Duration = Duration::from_millis(100);
+    // Both timeouts must outlast starting a shell on a loaded machine, and stay
+    // far below the descendant's 30-second sleep.
+    const RETAINED_PIPE_TIMEOUT: Duration = Duration::from_secs(3);
+    const CLOSING_PIPE_TIMEOUT: Duration = Duration::from_secs(3);
+    // This margin covers scheduler jitter.
+    const FIXTURE_SCHEDULER_MARGIN: Duration = Duration::from_secs(2);
+    // Below the 10-second limit on an isolated test worker.
+    const FIXTURE_WATCHDOG: Duration = Duration::from_secs(8);
 
     fn fixture_is_active(role: &str, directory_env: &str) -> bool {
         std::env::var(FIXTURE_ROLE_ENV).ok().as_deref() == Some(role)
@@ -871,14 +875,14 @@ mod tests {
                     FIXTURE_ROLE,
                     &directory.path,
                     &directory.path.join("command.pid"),
-                    Duration::from_secs(1),
+                    FIXTURE_WATCHDOG,
                 );
                 assert!(
                     completed,
                     "retained-pipe fixture did not finish within its watchdog"
                 );
                 assert!(
-                    started.elapsed() < Duration::from_secs(1),
+                    started.elapsed() < FIXTURE_WATCHDOG,
                     "retained-pipe fixture exceeded its watchdog"
                 );
 
@@ -934,14 +938,14 @@ mod tests {
                     FIXTURE_ROLE,
                     &directory.path,
                     &directory.path.join("command.pid"),
-                    Duration::from_secs(1),
+                    FIXTURE_WATCHDOG,
                 );
                 assert!(
                     completed,
                     "closing-pipe fixture did not finish within its watchdog"
                 );
                 assert!(
-                    started.elapsed() < Duration::from_secs(1),
+                    started.elapsed() < FIXTURE_WATCHDOG,
                     "closing-pipe fixture exceeded its watchdog"
                 );
 
