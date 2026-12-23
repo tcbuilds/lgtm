@@ -3,8 +3,9 @@
 //! Given such a file (typically only an `[allowlist]`), gitleaks finds nothing
 //! and exits 0, which is indistinguishable from a clean scan. This is a
 //! line-based reader rather than a TOML parser, and it errs toward "has rules":
-//! any custom `rules` entry, `useDefault` other than `false`, or `[extend]`
-//! `path` counts. An extended file is not followed; it is assumed to have rules.
+//! any custom `rules` entry, a `useDefault` that is not false, or a non-empty
+//! `[extend]` `path` counts. An extended file is not followed; it is assumed to
+//! have rules.
 
 use std::path::Path;
 
@@ -13,9 +14,13 @@ use crate::fsutil::read_required_bounded;
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
 /// True only when the file was read and certainly defines and extends no rules.
-/// An unreadable, oversized, or symlinked file is unknown and returns `false`.
+/// Symlinks are followed, as gitleaks follows them. A dangling link, or an
+/// unreadable or oversized file, is unknown and returns `false`.
 pub(super) fn file_loads_no_rules(path: &Path) -> bool {
-    read_required_bounded(path, MAX_CONFIG_BYTES).is_some_and(|text| loads_no_rules(&text))
+    std::fs::canonicalize(path)
+        .ok()
+        .and_then(|target| read_required_bounded(&target, MAX_CONFIG_BYTES))
+        .is_some_and(|text| loads_no_rules(&text))
 }
 
 /// Keys are compared lowercased because gitleaks' loader ignores their case.
@@ -35,8 +40,15 @@ fn loads_no_rules(text: &str) -> bool {
                 return false;
             }
         } else if let Some((key, value)) = line.split_once('=') {
-            let path = [table.as_slice(), &key_path(key)].concat();
-            if assignment_loads_rules(&path, value.trim(), lines.peek().copied()) {
+            // A bracketed line inside a multi-line value can pass for a table
+            // header, so the key is also read as a root key.
+            let key = key_path(key);
+            let scoped = [table.as_slice(), &key].concat();
+            let next_line = lines.peek().copied();
+            if [scoped, key]
+                .iter()
+                .any(|path| assignment_loads_rules(path, value.trim(), next_line))
+            {
                 return false;
             }
         }
@@ -47,8 +59,11 @@ fn loads_no_rules(text: &str) -> bool {
 fn assignment_loads_rules(path: &[&str], value: &str, next_line: Option<&str>) -> bool {
     match path {
         ["rules"] => !is_empty_array(value, next_line),
-        ["rules", ..] | ["extend", "path"] => true,
-        ["extend", "usedefault"] => value != "false",
+        ["rules", ..] => true,
+        ["extend", "path"] => !matches!(value, "\"\"" | "''"),
+        ["extend", "usedefault"] => {
+            !matches!(value.trim_matches(['"', '\'']), "false" | "f" | "0" | "")
+        }
         ["extend"] => inline_table_loads_rules(value),
         _ => false,
     }
@@ -120,6 +135,12 @@ mod tests {
             "[extend]\nuseDefault = false\n",
             "[extend]\nuseDefault = false # not true\n",
             "extend.useDefault = false\n",
+            "[extend]\nuseDefault = \"false\"\n",
+            "[extend]\nuseDefault = 'F'\n",
+            "[extend]\nuseDefault = 0\n",
+            "[extend]\nuseDefault = \"\"\n",
+            "[extend]\npath = \"\"\n",
+            "extend = { path = '' }\n",
             "extend = { useDefault = false, disabledRules = [\"a\"] }\n",
             "[allowlist]\nuseDefault = true\npath = \"x\"\npaths = [\"fixtures/\"]\n",
             "rules = []\n",
@@ -135,6 +156,10 @@ mod tests {
     fn recognizes_every_way_of_loading_rules() {
         let cases = [
             "[extend]\nuseDefault = true\n",
+            "[extend]\nuseDefault = \"true\"\n",
+            "title = \"\"\"\n[x]\n\"\"\"\nextend = { useDefault = true }\n",
+            "title = '''\n[x]\n'''\nextend.useDefault = true\n",
+            "title = '''\n[x]\n'''\nrules = [{ id = \"custom\", regex = \"x\" }]\n",
             "\u{feff}[extend]\r\nuseDefault = true\r\n",
             " [ extend ] # base\n  usedefault=true # keep\n",
             "[Extend]\nUSEDEFAULT = true\n",
@@ -162,6 +187,7 @@ mod tests {
     fn unknown_files_are_not_reported_as_rule_free() {
         let directory = std::env::temp_dir().join(format!("lgtm-config-{}", std::process::id()));
         std::fs::create_dir_all(&directory).expect("fixture directory");
+        let directory = std::fs::canonicalize(directory).expect("canonical fixture directory");
         let target = directory.join("empty.toml");
         std::fs::write(&target, "").expect("fixture writable");
         assert!(file_loads_no_rules(&target));
@@ -172,7 +198,11 @@ mod tests {
         {
             let link = directory.join("link.toml");
             std::os::unix::fs::symlink(&target, &link).expect("fixture symlink");
-            assert!(!file_loads_no_rules(&link));
+            assert!(file_loads_no_rules(&link));
+            let dangling = directory.join("dangling.toml");
+            std::os::unix::fs::symlink(directory.join("gone.toml"), &dangling)
+                .expect("fixture symlink");
+            assert!(!file_loads_no_rules(&dangling));
         }
 
         std::fs::write(&target, "#".repeat(MAX_CONFIG_BYTES as usize + 1))
