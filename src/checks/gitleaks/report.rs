@@ -19,6 +19,8 @@ pub(super) struct Finding {
 pub(super) enum ScanOutcome {
     Findings(Vec<Finding>),
     Unverified(String),
+    /// The repository config loads no rules, so no scan was run.
+    NoRules,
 }
 
 pub(super) fn classify_exit(code: Option<i32>, report_path: &Path) -> ScanOutcome {

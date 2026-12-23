@@ -4,6 +4,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "config.rs"]
+mod config;
 #[path = "report.rs"]
 pub(crate) mod report;
 #[path = "result.rs"]
@@ -12,10 +14,17 @@ mod result;
 pub(crate) mod runner;
 
 use report::{ReportDir, ScanOutcome};
-use result::{failed, passed, passed_with_version, unverified};
+use result::{failed, no_rules, passed, passed_with_version, unverified};
 use runner::{run_captured, run_scan_with_deadline};
 
 const GITLEAKS_BIN: &str = "gitleaks";
+const REPOSITORY_CONFIG: &str = ".gitleaks.toml";
+pub const NO_RULES_REMEDIATION: &str = "add `[extend]` with `useDefault = true` to .gitleaks.toml";
+
+/// True when the repository config under `root` would leave gitleaks no rules.
+pub fn repository_config_loads_no_rules(root: &Path) -> bool {
+    config::file_loads_no_rules(&root.join(REPOSITORY_CONFIG))
+}
 
 pub fn scan(files: &[String]) -> crate::checks::EnforcementResult {
     scan_with_binary(GITLEAKS_BIN, files)
@@ -38,6 +47,7 @@ fn scan_with_binary(binary: &str, files: &[String]) -> crate::checks::Enforcemen
     for file in existing {
         match run_gitleaks(binary, file, deadline_after(Duration::from_secs(30))) {
             ScanOutcome::Unverified(reason) => return unverified(reason, version),
+            ScanOutcome::NoRules => return no_rules(version),
             ScanOutcome::Findings(findings) => aggregated.extend(findings),
         }
     }
@@ -75,6 +85,7 @@ fn scan_with_binary_until(
         }
         match run_gitleaks(binary, file, deadline) {
             ScanOutcome::Unverified(reason) => return unverified(reason, version),
+            ScanOutcome::NoRules => return no_rules(version),
             ScanOutcome::Findings(findings) => aggregated.extend(findings),
         }
     }
@@ -126,10 +137,24 @@ fn run_gitleaks(binary: &str, file: &str, deadline: Instant) -> ScanOutcome {
     if repository_file && Path::new(".gitleaksignore").is_file() {
         command.arg("--gitleaks-ignore-path").arg(".gitleaksignore");
     }
-    if repository_file && Path::new(".gitleaks.toml").is_file() {
-        command.arg("--config").arg(".gitleaks.toml");
+    if repository_file && Path::new(REPOSITORY_CONFIG).is_file() {
+        if repository_config_loads_no_rules(Path::new("")) {
+            return refuse_rule_free_scan(binary, deadline);
+        }
+        command.arg("--config").arg(REPOSITORY_CONFIG);
     }
     run_scan_with_deadline(command, &report_path, deadline)
+}
+
+/// Skip a scan that could only come back clean, still reporting a missing
+/// binary first because installing it is then the next step.
+fn refuse_rule_free_scan(binary: &str, deadline: Instant) -> ScanOutcome {
+    let mut command = Command::new(binary);
+    command.arg("version").stdin(Stdio::null());
+    match runner::run_details_with_deadline(command, deadline) {
+        Some(_) => ScanOutcome::NoRules,
+        None => ScanOutcome::Unverified("gitleaks binary not found or did not respond".to_string()),
+    }
 }
 
 fn tool_version_until(binary: &str, deadline: Instant) -> Option<String> {

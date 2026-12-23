@@ -183,3 +183,32 @@ fn compile_validate_prints_summary_and_exits_zero() {
         "summary must report the validated rule count"
     );
 }
+
+#[test]
+fn doctor_warns_when_gitleaks_config_loads_no_rules() {
+    let repo = TempRepo::new();
+    let doctor = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .arg("doctor")
+            .current_dir(repo.path())
+            .output()
+            .expect("doctor executes");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).expect("UTF-8 stdout")
+    };
+
+    repo.write(".gitleaks.toml", "[allowlist]\n");
+    let warned = doctor();
+    assert!(
+        warned.contains("WARNING: .gitleaks.toml loads no detection rules"),
+        "stdout: {warned}"
+    );
+    assert!(warned.contains("useDefault = true"), "stdout: {warned}");
+
+    repo.write(".gitleaks.toml", "[extend]\nuseDefault = true\n");
+    let clean = doctor();
+    assert!(
+        !clean.contains("loads no detection rules"),
+        "stdout: {clean}"
+    );
+}

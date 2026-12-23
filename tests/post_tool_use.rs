@@ -8,6 +8,7 @@
 //! same contract the hook itself honors.
 
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
@@ -18,8 +19,15 @@ use common::TempRepo;
 /// Run `lgtm hook post-tool-use`, piping `stdin`, returning exit code, stdout,
 /// and stderr.
 fn run_hook(stdin: &str) -> (i32, String, String) {
+    run_hook_in(Path::new("."), stdin)
+}
+
+/// [`run_hook`] from a chosen working directory, which is where the secret scan
+/// looks for repository scanner configuration.
+fn run_hook_in(directory: &Path, stdin: &str) -> (i32, String, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "post-tool-use"])
+        .current_dir(directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -131,6 +139,45 @@ fn planted_secret_emits_nonblocking_feedback_naming_the_rule() {
     assert_eq!(record["session_id"], json!("sess-block"));
     assert_eq!(record["result"]["status"], json!("failed"));
     assert_eq!(record["result"]["rule_id"], json!("no-committed-secrets"));
+}
+
+#[test]
+fn rule_free_gitleaks_config_never_records_a_pass() {
+    if !gitleaks_available() {
+        eprintln!("skipping: gitleaks not installed");
+        return;
+    }
+    let repo = TempRepo::new();
+    repo.write(".gitleaks.toml", "[allowlist]\npaths = ['''fixtures/''']\n");
+    let aws_key = format!("{}{}", "AKIA", "Z3ROBME2X7HGKLMN");
+    repo.write("leak.py", &format!("aws_access_key = \"{aws_key}\"\n"));
+    let stdin = json!({
+        "session_id": "sess-no-rules",
+        "hook_event_name": "PostToolUse",
+        "cwd": repo.path().to_string_lossy(),
+        "tool_name": "Write",
+        "tool_input": { "file_path": repo.path().join("leak.py").to_string_lossy() },
+    })
+    .to_string();
+
+    let (code, _stdout, _stderr) = run_hook_in(repo.path(), &stdin);
+    assert_eq!(code, 0, "post-tool-use must always exit 0");
+
+    let ledger = repo.read(LEDGER);
+    let record: Value = serde_json::from_str(ledger.lines().next().expect("a record was written"))
+        .expect("evidence record must be valid JSON");
+    assert_eq!(record["result"]["rule_id"], json!("no-committed-secrets"));
+    assert_eq!(record["result"]["status"], json!("unverified"));
+    assert!(
+        record["result"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains(".gitleaks.toml loads no detection rules"))
+    );
+    assert!(
+        record["result"]["remediation"]
+            .as_str()
+            .is_some_and(|text| text.contains("useDefault = true"))
+    );
 }
 
 #[test]
