@@ -411,6 +411,7 @@ fn ci_gate_requires_every_job_and_both_shards_to_succeed() {
         "python-shell",
         "secret-scan",
         "jev-coverage",
+        "sonarqube",
     ];
     let mut needs = json!({});
     for job in jobs {
@@ -455,12 +456,43 @@ fn ci_gate_waits_for_every_job_even_after_failures() {
 
     assert_eq!(
         field("    needs: "),
-        "[policy, rust-quality, linux-tests, python-shell, secret-scan, jev-coverage]"
+        "[policy, rust-quality, linux-tests, python-shell, secret-scan, jev-coverage, sonarqube]"
     );
     assert_eq!(
         field("    if: "),
         "always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
     );
+}
+
+#[test]
+fn sonarqube_waits_for_the_quality_gate_and_checks_every_finding() {
+    let (_, job) = WORKFLOW
+        .split_once("\n  sonarqube:\n")
+        .expect("SonarQube job should exist");
+
+    assert!(
+        job.contains("args: -Dsonar.qualitygate.wait=true\n"),
+        "{job}"
+    );
+    assert!(
+        job.contains("run: node scripts/sonar-issues.cjs\n"),
+        "{job}"
+    );
+    assert!(
+        job.contains("if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}\n"),
+        "{job}"
+    );
+    assert!(
+        job.contains("github.event_name == 'pull_request' ||"),
+        "{job}"
+    );
+    assert!(!job.contains("continue-on-error"), "{job}");
+    let concurrency = concat!(
+        "    concurrency:\n",
+        "      group: sonarqube-${{ github.event.pull_request.number || 'main' }}\n",
+        "      cancel-in-progress: false\n"
+    );
+    assert!(job.contains(concurrency), "{job}");
 }
 
 fn secret_scan_job() -> &'static str {
