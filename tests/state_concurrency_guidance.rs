@@ -167,6 +167,7 @@ fn init_rules_only(repo: &TempRepo, home: &Path, agent: &str) {
 fn refresh(home: &Path) {
     let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .arg("refresh")
+        .current_dir(home)
         .env("HOME", home)
         .output()
         .expect("refresh runs");

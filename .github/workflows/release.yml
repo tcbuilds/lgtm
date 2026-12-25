@@ -35,6 +35,8 @@ jobs:
         run: |
           expected="v$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
           test "$GITHUB_REF_NAME" = "$expected"
+      - name: Install pinned markdownlint
+        run: npm install --global --ignore-scripts markdownlint-cli@0.50.1
       - name: Test
         run: cargo test --locked --all-targets --all-features
       - name: Build release binary

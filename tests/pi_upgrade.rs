@@ -28,9 +28,27 @@ fn init(repo: &TempRepo, home: &Path, global: bool, dry_run: bool) -> Output {
 fn refresh(home: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .arg("refresh-pi")
+        .current_dir(home)
         .env("HOME", home)
         .output()
         .expect("refresh runs")
+}
+
+// A PATH led by stand-ins for every shipped language server, so that what a
+// refresh writes does not depend on this machine.
+fn path_with_servers(bin: &TempRepo) -> std::ffi::OsString {
+    let shipped: serde_json::Value =
+        serde_json::from_str(include_str!("../templates/pi/pi-lsp.json")).expect("LSP template");
+    for server in shipped["servers"].as_object().expect("servers").values() {
+        let program = server["command"][0].as_str().expect("program");
+        #[cfg(unix)]
+        bin.write_executable(program, "#!/bin/sh\n");
+        #[cfg(not(unix))]
+        bin.write(program, "#!/bin/sh\n");
+    }
+    let host = std::env::var_os("PATH").unwrap_or_default();
+    let paths = std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&host));
+    std::env::join_paths(paths).expect("PATH")
 }
 
 fn make_stale(target: &Path) -> String {
@@ -74,6 +92,7 @@ fn update_current(home: &Path) -> Output {
             "--version",
             concat!("v", env!("CARGO_PKG_VERSION")),
         ])
+        .current_dir(home)
         .env("HOME", home)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::inherit())
@@ -133,6 +152,7 @@ fn global_init_enables_codemode_and_preserves_owner_settings_and_opt_outs() {
         Some(serde_json::json!(["read"])),
         Some(serde_json::json!([])),
         Some(serde_json::json!(["-codemode"])),
+        Some(serde_json::json!(["+codemode"])),
     ] {
         let home = TempRepo::new();
         let mut settings = serde_json::json!({"theme":"dark", "codemode":{"mode":"only"}});
@@ -144,14 +164,25 @@ fn global_init_enables_codemode_and_preserves_owner_settings_and_opt_outs() {
         assert!(init(&home, home.path(), true, false).status.success());
         let actual: serde_json::Value =
             serde_json::from_str(&home.read(".pi/agent/settings.json")).expect("settings");
+        let all = serde_json::json!(["+codemode", "+grep", "+find", "+ls"]);
         let expected = match tools {
-            None => serde_json::json!(["+codemode"]),
+            None => all,
+            Some(ref value) if value == &serde_json::json!(["+codemode"]) => all,
             Some(ref value) if value == &serde_json::json!(["read"]) => {
                 serde_json::json!(["read", "+codemode"])
+            }
+            Some(ref value) if value == &serde_json::json!(["-codemode"]) => {
+                serde_json::json!(["-codemode", "+grep", "+find", "+ls"])
             }
             Some(value) => value,
         };
         assert_eq!(actual["defaultTools"], expected);
+        assert_eq!(
+            actual["packages"],
+            serde_json::json!(["npm:@upstash/context7-pi"]),
+            "global settings must not gain project packages"
+        );
+        assert_eq!(actual.get("subagents"), None);
         assert_eq!(actual["codemode"], settings["codemode"]);
         assert_eq!(actual["theme"], "dark");
         assert!(
@@ -159,6 +190,30 @@ fn global_init_enables_codemode_and_preserves_owner_settings_and_opt_outs() {
                 .starts_with("Owner guidance\n")
         );
     }
+}
+
+#[test]
+fn refresh_upgrades_global_codemode_only_tools_without_project_packages() {
+    let home = TempRepo::new();
+    assert!(init(&home, home.path(), true, false).status.success());
+    home.write(
+        ".pi/agent/settings.json",
+        r#"{"defaultTools":["+codemode"],"packages":["npm:@upstash/context7-pi"]}"#,
+    );
+    assert!(refresh(home.path()).status.success());
+    let settings = home.read_json(".pi/agent/settings.json");
+    assert_eq!(
+        settings["defaultTools"],
+        serde_json::json!(["+codemode", "+grep", "+find", "+ls"])
+    );
+    assert_eq!(
+        settings["packages"],
+        serde_json::json!(["npm:@upstash/context7-pi"])
+    );
+    assert_eq!(settings.get("subagents"), None);
+    let once = home.read(".pi/agent/settings.json");
+    assert!(refresh(home.path()).status.success());
+    assert_eq!(home.read(".pi/agent/settings.json"), once);
 }
 
 #[test]
@@ -415,6 +470,7 @@ fn replacing_binary_refreshes_the_registered_extension_without_reinitializing() 
     append_to_executable(&binary, b"\nLGTM upgrade fixture\n");
     let result = Command::new(&binary)
         .arg("refresh-pi")
+        .current_dir(home.path())
         .env("HOME", home.path())
         .output()
         .expect("new binary refresh runs");
@@ -426,6 +482,75 @@ fn replacing_binary_refreshes_the_registered_extension_without_reinitializing() 
     );
     assert_eq!(
         fs::read_to_string(target.with_file_name("lgtm.ts.bak")).expect("backup"),
+        original
+    );
+}
+
+// The same stale settings in a registered project refreshed manually, and in an
+// unregistered one refreshed from inside by a replaced binary.
+#[cfg(target_os = "linux")]
+#[test]
+fn replaced_binary_adopts_the_current_project_with_the_manual_refresh_values() {
+    use std::io::Write;
+
+    let home = TempRepo::new();
+    let manual = TempRepo::new();
+    assert!(init(&manual, home.path(), false, false).status.success());
+    let adopted_home = TempRepo::new();
+    let adopted = TempRepo::new();
+    let binary = adopted_home.path().join("installed-lgtm");
+    let bin = TempRepo::new();
+    let path = path_with_servers(&bin);
+    fs::copy(env!("CARGO_BIN_EXE_lgtm"), &binary).expect("install executable");
+    let run = |arguments: &[&str]| {
+        let result = Command::new(&binary)
+            .args(arguments)
+            .env("HOME", adopted_home.path())
+            .env("PATH", &path)
+            .current_dir(adopted.path())
+            .output()
+            .expect("installed binary runs");
+        assert!(result.status.success(), "{result:?}");
+    };
+    run(&["init", "--agent", "pi", "--accept-guesses"]);
+    fs::remove_dir_all(
+        adopted_home
+            .path()
+            .join(".local/state/lgtm/pi-installations"),
+    )
+    .expect("forget registration");
+    for project in [&manual, &adopted] {
+        project.write(
+            ".pi/settings.json",
+            r#"{"theme":"dark","packages":["npm:pi-subagents@0.50.0"]}"#,
+        );
+        project.write(".pi/pi-lsp.json", "{}");
+    }
+    let target = adopted.path().join(".pi/extensions/lgtm.ts");
+    let original = fs::read_to_string(&target).expect("original extension");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&binary)
+        .expect("installed binary opens")
+        .write_all(b"\nLGTM upgrade fixture\n")
+        .expect("change installed executable identity");
+
+    run(&["refresh"]);
+    let manual_refresh = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .arg("refresh-pi")
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("PATH", &path)
+        .output()
+        .expect("refresh runs");
+    assert!(manual_refresh.status.success(), "{manual_refresh:?}");
+    assert_ne!(manual.read(".pi/pi-lsp.json"), "{}", "servers were added");
+
+    for relative in [".pi/settings.json", ".pi/pi-lsp.json"] {
+        assert_eq!(adopted.read(relative), manual.read(relative), "{relative}");
+    }
+    assert_ne!(
+        fs::read_to_string(&target).expect("new extension"),
         original
     );
 }

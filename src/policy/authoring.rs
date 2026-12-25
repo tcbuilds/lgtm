@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const MAX_INPUT_BYTES: u64 = 512 * 1024;
 
@@ -145,10 +145,8 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), String> {
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|error| format!("create parent ({error})"))?;
-    let temp = PathBuf::from(format!("{}.tmp-{}", path.display(), std::process::id()));
-    fs::write(&temp, format!("{contents}\n"))
-        .map_err(|error| format!("write staging file ({error})"))?;
-    fs::rename(&temp, path).map_err(|error| format!("publish policy registry ({error})"))
+    crate::fsutil::publish_file(path, format!("{contents}\n").as_bytes())
+        .map_err(|error| format!("publish policy registry ({error})"))
 }
 
 #[cfg(test)]
@@ -168,6 +166,23 @@ mod tests {
         .expect("valid fixture");
         fs::write(root.join("bad.invalid.json"), "{\"nope\":true}").expect("invalid fixture");
         assert_eq!(test_fixtures(&root).expect("fixtures pass"), (2, 2));
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn write_atomic_leaves_a_planted_staging_path_alone() {
+        let root = std::env::temp_dir().join(format!("lgtm-policy-write-{}", std::process::id()));
+        let registry = root.join("nested/rules.json");
+        let planted = root.join(format!("nested/rules.json.tmp-{}", std::process::id()));
+        fs::create_dir_all(root.join("nested")).expect("fixture dir");
+        fs::write(&planted, "sentinel").expect("planted file");
+
+        write_atomic(&registry, "[]").expect("publish registry");
+
+        assert_eq!(fs::read_to_string(&registry).expect("registry"), "[]\n");
+        assert_eq!(fs::read_to_string(&planted).expect("planted"), "sentinel");
+        let error = write_atomic(&root, "[]").expect_err("directory target");
+        assert!(error.starts_with("publish policy registry ("), "{error}");
         fs::remove_dir_all(root).ok();
     }
 }

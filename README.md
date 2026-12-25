@@ -39,7 +39,7 @@ lgtm init
 lgtm doctor
 ```
 
-`lgtm init` adds the project configuration and Claude Code hooks without replacing existing settings. It also merges the official LSP plugin enablement and protected-file permission entries into `.claude/settings.json`; explicit user plugin disablement and unrelated permission rules remain unchanged. `lgtm doctor` shows any optional checking tools you still need to install, including `gitleaks`, `ruff`, and `semgrep`. It also scans the repository's bounded workspace tree and reports advisory, repository-relevant language servers (such as `rust-analyzer`, `gopls`, or `clangd`). These recommendations never run a server or install anything; missing servers do not affect the doctor's successful exit. JVM projects receive a coarse Java/JVM recommendation and may need a separate Kotlin language server.
+`lgtm init` adds the project configuration and Claude Code hooks without replacing existing settings. It also merges the official LSP plugin enablement and protected-file permission entries into `.claude/settings.json`; explicit user plugin disablement and unrelated permission rules remain unchanged. `lgtm doctor` shows any optional checking tools you still need to install, including `gitleaks`, `ruff`, and `semgrep`. It also scans the repository's bounded workspace tree and reports advisory, repository-relevant language servers (such as `rust-analyzer`, `gopls`, or `clangd`). These recommendations never run a server or install anything; missing servers do not affect the doctor's successful exit. Doctor also reports whether the commands Pi relies on and each server in `.pi/pi-lsp.json` can be found; it cannot verify what a running session is able to call. JVM projects receive a coarse Java/JVM recommendation and may need a separate Kotlin language server.
 
 Init keeps an empty `.lgtm/execpolicy.json` compatibility marker. Existing files
 are preserved, but LGTM no longer uses their command or path lists to deny work.
@@ -58,9 +58,9 @@ For Pi, run:
 lgtm init --agent pi
 ```
 
-Pi init writes the LGTM extension under `.pi/extensions/`, merges unpinned Pi package defaults into `.pi/settings.json`, and merges the configured language-server routes into `.pi/pi-lsp.json`. The defaults include web search, GitHub PR status, and goal support. Init and refresh remove only the exact old version pins shipped by LGTM; other package versions, package filters, settings, timeouts, and named server routes are preserved. Run `pi update --extensions` to download newer packages; `lgtm update` changes declarations, not installed npm packages. After the project is trusted, Pi loads the extension and installs missing configured packages through its normal package flow. Language-server executables are not installed by LGTM or pi-lsp; use `/lsp` and `lgtm doctor` to identify missing commands.
+Pi init writes the LGTM extension under `.pi/extensions/`, merges unpinned Pi package defaults into `.pi/settings.json`, and merges language-server routes into `.pi/pi-lsp.json` for the shipped servers whose commands are on `PATH` (run `lgtm refresh` inside the project after installing one). The defaults include web search, GitHub PR status, and goal support. Init and refresh remove only the exact old version pins shipped by LGTM; other package versions, package filters, settings, timeouts, and named server routes are preserved. Run `pi update --extensions` to download newer packages; `lgtm update` changes declarations, not installed npm packages. After the project is trusted, Pi loads the extension and installs missing configured packages through its normal package flow. Language-server executables are not installed by LGTM or pi-lsp; use `/lsp` and `lgtm doctor` to identify missing commands.
 
-The binary also embeds the global Jev auto router and its gates helper. Init, update, and refresh install the pair under `~/.pi/agent/extensions/jev-auto/`; no source checkout or manual copy is required. Reload Pi after installation. Routing can use the configured classifier; CLI installation itself makes no model call. See [Jev auto setup and ownership](doc/jev-auto.md#install-and-verify).
+The automatic JEV Auto router that earlier releases installed is retired. Init, update, and refresh no longer install it; they back up and remove the copies LGTM shipped. The manual `lgtm_jev_*` advisory tools are unchanged. See [JEV Auto retirement](doc/jev-auto.md).
 
 Pi packages and project extensions execute with the user's permissions. Review the generated files before trusting the project. Roll back by removing only LGTM's extension and generated package/server entries; do not delete either JSON file when it also contains user configuration.
 
@@ -116,6 +116,24 @@ Actual error-level failed checks return exit 2. Operational errors return nonzer
 Unavailable checks remain `unverified`, not passed; an exit-0 result alone does
 not prove every check ran. Host permissions and optional owner-configured CI or
 Git hooks can impose their own requirements.
+
+### Markdown lint
+
+An explicit full check (`lgtm check`, or `lgtm check --tier full`) also runs
+[markdownlint-cli](https://github.com/igorshubovych/markdownlint-cli) over the
+repository's `.md` and `.markdown` files. Fast and targeted checks and the agent
+hooks never run it. Install it with `npm install -g markdownlint-cli`.
+
+Findings are warnings: they do not change the exit status, and no file is edited.
+Files that Git ignores, symlinks, and the directories the other checks exclude
+are left out, and `--workspace` limits the files to that workspace's root. The
+repository's markdownlint configuration and `.markdownlintignore` apply.
+markdownlint silently ignores a malformed configuration file and uses its default
+rules. When the ignore file excludes every selected file, the result is
+`not_applicable`. Submodules and nested Git repositories are not covered. A
+directory that is not a Git repository, a missing command, a timeout, or any
+other incomplete run is reported as `unverified`, not passed. To turn the check
+off, add `"markdown-lint"` to `disabled_rules` in `.lgtm/config.json`.
 
 ### A concrete prompt
 
@@ -254,21 +272,30 @@ wiring, retirement of LGTM-owned Codex command rules, Pi extensions, and install
 configuration. It covers registered project and global installations regardless
 of the directory where you run the update. Rules-only installs are tracked too.
 
+It also adopts the Pi installation of the project in the current directory, even
+when that project is not registered. To upgrade such a repository, run
+`lgtm update`, then `lgtm refresh` inside it, then reload Pi. See [upgrade an
+existing repository](doc/adapters/pi.md#user-guide-upgrade-an-existing-repository)
+for the ownership checks, skip reasons, and recovery.
+
 Repository policy and command configuration are not redetected or rewritten.
 Unrelated settings, custom files, customized Pi extensions, and edited Codex
 files are preserved. Edited shipped rule files are backed up before replacement.
 Removed files and hook events stay disabled; refresh does not add missing
-previously installed hooks. The global Jev auto pair is installed on first refresh
-even without registered projects. Once managed, a removed component stays removed
-on refresh; explicit init can restore recognized files. Reload or restart running
-agent sessions afterward.
+previously installed hooks. The one exception is that the current project's
+absent `.pi/settings.json` and `.pi/pi-lsp.json` are created. Refresh also
+retires the old automatic
+[JEV Auto router](doc/jev-auto.md). Reload or restart running agent sessions
+afterward.
 
 **One-time migration from v0.12.1 or earlier:** after upgrading, run your original
 init command once for each existing installation (`lgtm init`,
 `lgtm init --agent codex`, `lgtm init --agent pi`, or `lgtm init -g` for global).
 Those versions did not track installations. New init and verified Pi session
 starts register installations automatically. LGTM does not search your disk for
-unregistered repositories. Future upgrades need no per-repo reinitialization.
+unregistered repositories. A Pi project with an owned extension can be adopted by
+running `lgtm refresh` inside it instead. Future upgrades need no per-repo
+reinitialization.
 
 ## Common Commands
 

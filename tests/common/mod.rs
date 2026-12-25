@@ -12,9 +12,43 @@
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+/// Run `lgtm update` pinned to the running version. It takes the no-download
+/// branch, which still re-executes this binary's `refresh` from `cwd`.
+pub fn update_current(home: &Path, cwd: &Path) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args([
+            "update",
+            "--version",
+            concat!("v", env!("CARGO_PKG_VERSION")),
+        ])
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("update starts");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = child.try_wait().expect("update status") {
+            assert!(status.success(), "update failed: {status:?}");
+            return;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("terminate stalled update");
+            child.wait().expect("reap stalled update");
+            panic!("update exceeded its sixty-second deadline");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 /// Monotonic counter making concurrent temp directory names unique.
 static COUNTER: AtomicU32 = AtomicU32::new(0);

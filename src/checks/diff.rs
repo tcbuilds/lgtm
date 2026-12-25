@@ -7,6 +7,7 @@ use crate::policy::Severity;
 
 mod association;
 mod changes;
+mod deferral;
 #[cfg(test)]
 mod drift_tests;
 mod inline_tests;
@@ -15,7 +16,9 @@ use association::{
     association_evidence, behavior_association_message, bug_association_message,
     classify_changes_with_patch,
 };
-use changes::{parse_name_status, parse_paths};
+use changes::{head_patch, parse_name_status, parse_paths};
+use deferral::defer_slice_completion;
+pub use deferral::{defer_missing_association, skip_foreign_baseline};
 
 struct ChangeSet {
     files: BTreeSet<String>,
@@ -51,33 +54,30 @@ pub fn evaluate_at(
     intent: Option<&str>,
     stage: Stage,
 ) -> Vec<EnforcementResult> {
-    let mut results = evaluate(root, touched, baseline, intent);
+    // One edit is judged on its own paths; the baseline would pull earlier
+    // edits of the session into every later result.
+    let association_baseline = baseline.filter(|_| stage == Stage::Stop);
+    let mut results = evaluate_with(root, touched, baseline, association_baseline, intent);
     if stage == Stage::PostToolUse {
         defer_slice_completion(&mut results);
     }
     results
 }
 
-fn defer_slice_completion(results: &mut [EnforcementResult]) {
-    for result in results {
-        if result.status == Status::Failed
-            && matches!(
-                result.rule_id.as_str(),
-                "regression-test-required" | "new-behavior-tests-required"
-            )
-        {
-            result.status = Status::Warning;
-            result
-                .message
-                .push_str(" Deferred until the Stop slice-completion gate.");
-        }
-    }
-}
-
 pub fn evaluate(
     root: &Path,
     touched: &BTreeSet<String>,
     baseline: Option<&BTreeSet<String>>,
+    intent: Option<&str>,
+) -> Vec<EnforcementResult> {
+    evaluate_with(root, touched, baseline, baseline, intent)
+}
+
+fn evaluate_with(
+    root: &Path,
+    touched: &BTreeSet<String>,
+    baseline: Option<&BTreeSet<String>>,
+    association_baseline: Option<&BTreeSet<String>>,
     intent: Option<&str>,
 ) -> Vec<EnforcementResult> {
     let changes = match collect(root) {
@@ -97,7 +97,7 @@ pub fn evaluate(
                 .collect();
         }
     };
-    let association_files: BTreeSet<String> = baseline.map_or_else(
+    let association_files: BTreeSet<String> = association_baseline.map_or_else(
         || touched.clone(),
         |baseline| {
             changes
@@ -335,16 +335,7 @@ fn collect(root: &Path) -> Result<ChangeSet, String> {
         return Err("git untracked-file collection failed".to_string());
     }
     parse_paths(&bytes, &mut files, &mut test_evidence_excluded)?;
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(root)
-        .args(["diff", "--no-ext-diff", "--unified=0", "HEAD"]);
-    let (code, patch) = crate::checks::gitleaks::runner::run_captured(command)
-        .ok_or("git patch unavailable or timed out")?;
-    if !matches!(code, Some(0)) {
-        return Err("git patch failed or repository is unavailable".to_string());
-    }
+    let patch = head_patch(root)?;
     Ok(ChangeSet {
         files,
         test_evidence_excluded,

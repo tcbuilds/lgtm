@@ -246,15 +246,12 @@ fn gitleaks_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// A repository whose `sub` directory holds a rule-free scanner config and a
-/// clean file, so `lgtm check` run there applies that config to `sub` only.
-fn repo_with_rule_free_subdirectory() -> TempRepo {
+/// A repository with a clean file in `sub` and a rule-free scanner config at
+/// `config`, relative to the repository root.
+fn repo_with_rule_free_config(config: &str) -> TempRepo {
     let repo = TempRepo::new();
     repo.write(".git/HEAD", "ref: refs/heads/main\n");
-    repo.write(
-        "sub/.gitleaks.toml",
-        "[allowlist]\npaths = ['''fixtures/''']\n",
-    );
+    repo.write(config, "[allowlist]\npaths = ['''fixtures/''']\n");
     repo.write("sub/clean.py", "value = 1\n");
     repo
 }
@@ -284,7 +281,7 @@ fn explicit_check_never_passes_a_rule_free_gitleaks_config() {
         eprintln!("skipping: gitleaks not installed");
         return;
     }
-    let repo = repo_with_rule_free_subdirectory();
+    let repo = repo_with_rule_free_config(".gitleaks.toml");
 
     let (_output, secrets) = run_check_in_subdirectory(&repo);
 
@@ -297,20 +294,19 @@ fn explicit_check_never_passes_a_rule_free_gitleaks_config() {
 }
 
 #[test]
-fn explicit_check_keeps_findings_beside_a_rule_free_gitleaks_config() {
+fn a_rule_free_config_in_a_subdirectory_never_governs_the_check() {
     if !gitleaks_available() {
         eprintln!("skipping: gitleaks not installed");
         return;
     }
     let aws_key = format!("{}{}", "AKIA", "Z3ROBME2X7HGKLMN");
-    // Paths are scanned in sorted order: one name sorts before `sub`, one after.
-    for outside in ["a.py", "z.py"] {
-        let repo = repo_with_rule_free_subdirectory();
-        repo.write(outside, &format!("aws_access_key = \"{aws_key}\"\n"));
+    for planted in ["a.py", "z.py", "sub/leak.py"] {
+        let repo = repo_with_rule_free_config("sub/.gitleaks.toml");
+        repo.write(planted, &format!("aws_access_key = \"{aws_key}\"\n"));
 
         let (output, secrets) = run_check_in_subdirectory(&repo);
 
-        assert_eq!(output.status.code(), Some(2), "{outside}: {output:?}");
-        assert_eq!(secrets["status"], "failed", "{outside}: {secrets}");
+        assert_eq!(output.status.code(), Some(2), "{planted}: {output:?}");
+        assert_eq!(secrets["status"], "failed", "{planted}: {secrets}");
     }
 }

@@ -81,7 +81,7 @@ fn the_first_reason_is_reported_without_control_characters() {
 /// A scanner that crashes on `crash` files and reports a finding on any other.
 #[cfg(unix)]
 #[test]
-fn both_scan_loops_continue_past_a_crashing_file() {
+fn the_scan_continues_past_a_crashing_file() {
     let root = std::env::temp_dir().join(format!("lgtm-scan-loop-{}", std::process::id()));
     std::fs::create_dir_all(&root).expect("fixture directory");
     let binary = root.join("gitleaks");
@@ -93,11 +93,8 @@ fn both_scan_loops_continue_past_a_crashing_file() {
         })
         .to_vec();
     let binary = binary.to_string_lossy();
-    let deadline = deadline_after(Duration::from_secs(60));
-    for result in [
-        scan_with_binary(&binary, &files),
-        scan_with_binary_until(&binary, &files, deadline),
-    ] {
+    for deadline in [None, Some(deadline_after(Duration::from_secs(60)))] {
+        let result = scan_files(&binary, &root, &files, ScanBudget::new(deadline));
         assert_eq!(result.status, Status::Failed, "{}", result.message);
         assert!(result.message.contains(CRASH), "{}", result.message);
     }
@@ -237,7 +234,8 @@ fn a_missing_binary_is_not_retried_for_later_files() {
 
     let missing = format!("/lgtm-missing-gitleaks-{}", std::process::id());
     let deadline = deadline_after(Duration::from_secs(5));
-    let outcome = run_gitleaks(&missing, "/a.py", deadline);
+    let repository = Repository::resolve(&std::env::temp_dir()).expect("temp dir resolves");
+    let outcome = run_gitleaks(&missing, &repository, "/a.py", deadline);
     assert!(matches!(outcome, ScanOutcome::MissingBinary));
 }
 

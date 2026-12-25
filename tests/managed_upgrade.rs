@@ -7,7 +7,7 @@ use std::process::Command;
 use serde_json::{Value, json};
 
 mod common;
-use common::TempRepo;
+use common::{TempRepo, update_current};
 
 fn init(repo: &TempRepo, home: &Path, agent: &str, rules_only: bool) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lgtm"));
@@ -19,6 +19,8 @@ fn init(repo: &TempRepo, home: &Path, agent: &str, rules_only: bool) {
     }
     let output = command
         .env("HOME", home)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
         .current_dir(repo.path())
         .output()
         .expect("init runs");
@@ -28,7 +30,10 @@ fn init(repo: &TempRepo, home: &Path, agent: &str, rules_only: bool) {
 fn refresh(home: &Path) {
     let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .arg("refresh")
+        .current_dir(home)
         .env("HOME", home)
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
         .output()
         .expect("refresh runs");
     assert!(output.status.success(), "{output:?}");
@@ -355,6 +360,8 @@ fn pi_package_migration_unpins_shipped_versions_and_preserves_owner_choices() {
             json!("npm:@narumitw/pi-github-pr"),
             json!("npm:@narumitw/pi-goal"),
             json!("npm:@upstash/context7-pi"),
+            json!("npm:pi-intercom"),
+            json!("npm:pi-execution-time"),
         ]);
         assert_eq!(actual["packages"], packages, "{operation}");
         assert_eq!(actual["theme"], "dark");
@@ -378,8 +385,179 @@ fn pi_package_refresh_keeps_custom_versions_and_filters() {
     let settings = repo.read_json(".pi/settings.json");
     let packages = settings["packages"].as_array().expect("packages");
     assert_eq!(packages[0], owner_package);
-    assert_eq!(packages.len(), 9);
+    assert_eq!(packages.len(), 11);
     assert!(packages.contains(&json!("npm:pi-web-search")));
+}
+
+// A PATH holding nothing but, optionally, an executable `marksman`, so the
+// result does not depend on what this machine has installed.
+#[cfg(unix)]
+fn install_marksman(bin: &TempRepo) {
+    bin.write_executable("marksman", "#!/bin/sh\n");
+}
+
+#[cfg(unix)]
+fn refresh_with_path(home: &Path, bin: &TempRepo) {
+    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .arg("refresh")
+        .current_dir(home)
+        .env("HOME", home)
+        .env("PATH", bin.path())
+        .output()
+        .expect("refresh runs");
+    assert!(output.status.success(), "{output:?}");
+}
+
+// A Pi project set up before Marksman routing: no `marksman` entry.
+#[cfg(unix)]
+fn pi_project_without_marksman(repo: &TempRepo, home: &Path) -> Value {
+    init(repo, home, "pi", false);
+    // Written outright, so the servers on this machine do not matter.
+    let lsp = json!({
+        "servers": {"pyright": {"command": ["pyright-langserver", "--stdio"], "extensions": [".py"]}},
+        "timeout": 30000
+    });
+    repo.write(".pi/pi-lsp.json", &lsp.to_string());
+    lsp
+}
+
+#[cfg(unix)]
+#[test]
+fn registered_refresh_adds_the_marksman_route_once_it_is_installed() {
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    let bin = TempRepo::new();
+    pi_project_without_marksman(&repo, home.path());
+    let without = repo.read(".pi/pi-lsp.json");
+
+    refresh_with_path(home.path(), &bin);
+    assert_eq!(repo.read(".pi/pi-lsp.json"), without);
+
+    install_marksman(&bin);
+    refresh_with_path(home.path(), &bin);
+
+    assert_eq!(
+        repo.read_json(".pi/pi-lsp.json")["servers"]["marksman"],
+        json!({
+            "command": ["marksman", "server"],
+            "extensions": [".md", ".markdown"],
+            "pushDiagnosticsGraceMs": 3000
+        })
+    );
+    let once = repo.read(".pi/pi-lsp.json");
+    refresh_with_path(home.path(), &bin);
+    assert_eq!(repo.read(".pi/pi-lsp.json"), once);
+}
+
+#[cfg(unix)]
+#[test]
+fn registered_refresh_keeps_an_owner_markdown_route_alone() {
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    let bin = TempRepo::new();
+    install_marksman(&bin);
+    let mut lsp = pi_project_without_marksman(&repo, home.path());
+    lsp["servers"]["owner-markdown"] =
+        json!({"command":["owner-markdown-lsp"],"extensions":[".md"]});
+    let owned = lsp.to_string();
+    repo.write(".pi/pi-lsp.json", &owned);
+
+    refresh_with_path(home.path(), &bin);
+
+    assert_eq!(repo.read(".pi/pi-lsp.json"), owned);
+}
+
+#[test]
+fn registered_refresh_adds_new_default_packages_and_tools_once() {
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    init(&repo, home.path(), "pi", false);
+    repo.write(
+        ".pi/settings.json",
+        &json!({"defaultTools":["+codemode"], "packages":["npm:pi-subagents"]}).to_string(),
+    );
+    refresh(home.path());
+    let settings = repo.read_json(".pi/settings.json");
+    let packages = settings["packages"].as_array().expect("packages");
+    for name in ["pi-intercom", "pi-execution-time"] {
+        let added = json!(format!("npm:{name}"));
+        assert_eq!(
+            packages.iter().filter(|entry| **entry == added).count(),
+            1,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        settings["defaultTools"],
+        json!(["+codemode", "+grep", "+find", "+ls"])
+    );
+    assert_eq!(
+        settings["subagents"],
+        json!({"agentOverrides":{"worker":{"tools":"inherit"}}})
+    );
+    let once = repo.read(".pi/settings.json");
+    refresh(home.path());
+    assert_eq!(repo.read(".pi/settings.json"), once);
+}
+
+#[test]
+fn registered_refresh_honors_global_tool_exclusions() {
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    init(&repo, home.path(), "pi", false);
+    let global = json!({"defaultTools":["-ls"]}).to_string();
+    home.write(".pi/agent/settings.json", &global);
+    repo.write(
+        ".pi/settings.json",
+        &json!({"defaultTools":["+codemode"]}).to_string(),
+    );
+    refresh(home.path());
+    assert_eq!(
+        repo.read_json(".pi/settings.json")["defaultTools"],
+        json!(["+codemode", "+grep", "+find"])
+    );
+    assert_eq!(home.read(".pi/agent/settings.json"), global);
+}
+
+#[test]
+fn registered_refresh_leaves_a_custom_worker_alone() {
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    init(&repo, home.path(), "pi", false);
+    repo.write(".pi/settings.json", "{}");
+    home.write(".agents/worker.md", "");
+    refresh(home.path());
+    assert_eq!(repo.read_json(".pi/settings.json").get("subagents"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn registered_refresh_honors_linked_global_settings() {
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    init(&repo, home.path(), "pi", false);
+    repo.write(".pi/settings.json", "{}");
+    let global = r#"{"defaultTools":["-grep"],"packages":["npm:pi-intercom@0.1.0"]}"#;
+    home.write("dotfiles/settings.json", global);
+    let link = home.path().join(".pi/agent/settings.json");
+    fs::create_dir_all(link.parent().expect("parent")).expect("agent directory");
+    std::os::unix::fs::symlink(home.path().join("dotfiles/settings.json"), &link).expect("link");
+
+    refresh(home.path());
+    let settings = repo.read_json(".pi/settings.json");
+    assert_eq!(
+        settings["defaultTools"],
+        json!(["+codemode", "+find", "+ls"])
+    );
+    assert_eq!(settings.get("subagents"), None);
+    let packages = settings["packages"].as_array().expect("packages");
+    assert!(!packages.contains(&json!("npm:pi-intercom")));
+    assert!(fs::symlink_metadata(&link).expect("link").is_symlink());
+    assert_eq!(home.read("dotfiles/settings.json"), global);
+
+    let once = repo.read(".pi/settings.json");
+    refresh(home.path());
+    assert_eq!(repo.read(".pi/settings.json"), once);
 }
 
 #[test]
@@ -432,38 +610,6 @@ fn project_refresh_retires_legacy_write_denies_and_keeps_owner_rules() {
             "Write(secrets/**)"
         ])
     );
-}
-
-// Pinning the running version takes the updater's no-download branch, which
-// still re-executes this binary's `refresh` for every registered installation.
-fn update_current(home: &Path) {
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .args([
-            "update",
-            "--version",
-            concat!("v", env!("CARGO_PKG_VERSION")),
-        ])
-        .env("HOME", home)
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("update starts");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = child.try_wait().expect("update status") {
-            assert!(status.success(), "update failed: {status:?}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().expect("terminate stalled update");
-            child.wait().expect("reap stalled update");
-            panic!("update exceeded its sixty-second deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 const LEGACY_WRITE_DENIES: [&str; 4] = [
@@ -538,7 +684,7 @@ fn update_retires_legacy_write_denies_in_registered_project_and_global_settings(
     let project_deny = plant_legacy_write_denies(&project);
     let global_deny = plant_legacy_write_denies(&global);
 
-    update_current(home.path());
+    update_current(home.path(), home.path());
 
     assert_legacy_write_denies_retired(&project, &project_deny);
     assert_legacy_write_denies_retired(&global, &global_deny);

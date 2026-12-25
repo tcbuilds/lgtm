@@ -111,6 +111,17 @@
         ".lua"
       ]
     },
+    "marksman": {
+      "command": [
+        "marksman",
+        "server"
+      ],
+      "extensions": [
+        ".md",
+        ".markdown"
+      ],
+      "pushDiagnosticsGraceMs": 3000
+    },
     "pyright": {
       "command": [
         "pyright-langserver",

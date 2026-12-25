@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -287,6 +288,54 @@ fn project_init_preserves_user_extension_and_dry_run_is_side_effect_free() {
     assert!(!dry_repo.exists(".lgtm"));
 }
 
+// Pi installs project packages under `.pi/npm`, which is not a workspace.
+#[test]
+fn reinit_with_installed_pi_packages_keeps_a_valid_unchanged_config() {
+    let repo = TempRepo::new();
+    repo.write(".pi/npm/package.json", r#"{"dependencies":{}}"#);
+
+    assert!(run_init(&repo, None, false).status.success());
+    let config = repo.read(".lgtm/config.json");
+    let output = run_init(&repo, None, false);
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(repo.read(".lgtm/config.json"), config);
+    assert!(!config.contains(".pi"), "{config}");
+}
+
+// The note and dry-run list name the server file only when it will exist. The
+// PATH holds nothing, then only a stand-in server.
+#[cfg(unix)]
+#[test]
+fn init_names_the_lsp_file_only_when_it_writes_or_finds_it() {
+    let (repo, bin) = (TempRepo::new(), TempRepo::new());
+    let init = |dry_run: bool| {
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(["init", "--agent", "pi", "--accept-guesses"])
+            .args(dry_run.then_some("--dry-run"))
+            .current_dir(repo.path())
+            .env("HOME", repo.path())
+            .env("PATH", bin.path())
+            .output()
+            .expect("init runs");
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).expect("UTF-8 output")
+    };
+    let assert_named = |named: bool| {
+        for dry_run in [true, false] {
+            let output = init(dry_run);
+            assert_eq!(output.contains("pi-lsp.json"), named, "{dry_run}: {output}");
+        }
+    };
+
+    assert_named(false);
+    assert!(!repo.exists(".pi/pi-lsp.json"));
+    bin.write_executable("ruff", "#!/bin/sh\n");
+    assert_named(true);
+    fs::remove_file(bin.path().join("ruff")).expect("uninstall");
+    assert_named(true);
+}
+
 #[test]
 fn known_project_extension_upgrade_makes_one_collision_safe_backup() {
     let repo = TempRepo::new();
@@ -306,6 +355,66 @@ fn known_project_extension_upgrade_makes_one_collision_safe_backup() {
             .success()
     );
     assert_eq!(repo.read(".pi/extensions/lgtm.ts.bak"), backup);
+}
+
+// Released and pre-release templates, stored as successive patches over the
+// frozen v0.13.0 one.
+fn patched_template(scratch: &TempRepo, patches: &[&str]) -> String {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let extension = include_str!("fixtures/pi-v0130-extension.txt");
+    scratch.write("extension.ts", extension);
+    // `-p1` strips the `a/` and `b/` directories the patch was generated between.
+    for patch in patches {
+        let patched = Command::new("git")
+            .args(["apply", "-p1"])
+            .arg(fixtures.join(patch))
+            .current_dir(scratch.path())
+            .status()
+            .expect("git apply runs");
+        assert!(patched.success(), "{patch} applies: {patched}");
+    }
+    scratch.read("extension.ts")
+}
+
+#[test]
+fn earlier_project_and_global_extensions_are_upgraded() {
+    let patches = [
+        "pi-v0160-extension.patch",
+        "pi-pre-attestation-extension.patch",
+    ];
+    for applied in 1..=patches.len() {
+        assert_upgraded(&patched_template(&TempRepo::new(), &patches[..applied]));
+    }
+}
+
+fn assert_upgraded(template: &str) {
+    for (args, extension, scope) in [
+        (
+            &["init", "--agent", "pi", "--accept-guesses"][..],
+            ".pi/extensions/lgtm.ts",
+            "project",
+        ),
+        (
+            &["init", "--global"],
+            ".pi/agent/extensions/lgtm.ts",
+            "global",
+        ),
+    ] {
+        let repo = TempRepo::new();
+        let old = template
+            .replace("__LGTM_SCOPE__", scope)
+            .replace("__LGTM_BINARY__", "\"/opt/lgtm/v0160\"");
+        repo.write(extension, &old);
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(args)
+            .env("HOME", repo.path())
+            .current_dir(repo.path())
+            .output()
+            .expect("init runs");
+        assert!(output.status.success(), "{scope}: {output:?}");
+        assert_ne!(repo.read(extension), old, "{scope}: not upgraded");
+        assert_eq!(repo.read(&format!("{extension}.bak")), old, "{scope}");
+    }
 }
 
 #[test]
@@ -387,6 +496,7 @@ fn generated_session_marker_produces_active_runtime_state() {
     fs::remove_dir_all(&registry)
         .expect("remove init registration to model an existing installation");
     let session = repo.path().join("pi-session.jsonl");
+    fs::write(&session, "").expect("existing session file");
     let harness = repo.path().join("run-extension.cjs");
     fs::write(
         &harness,
@@ -450,6 +560,7 @@ handlers.session_start({}, {
     );
 
     let drift_session = repo.path().join("pi-drift-session.jsonl");
+    fs::write(&drift_session, "").expect("existing session file");
     let output = Command::new("node")
         .arg(&harness)
         .arg(repo.path().join(".pi/extensions/lgtm.ts"))
@@ -660,9 +771,11 @@ Promise.resolve(handlers.tool_call(toolCall, ctx))
 fn generated_bash_timeout_and_cancellation_kill_child_without_vetoing_tools() {
     let repo = TempRepo::new();
     let fake = repo.path().join("slow-lgtm.cjs");
+    // The child can be killed at any instant, so publish its pid by rename: a
+    // plain write can leave an empty file, which reads as pid 0.
     common::write_executable(
         &fake,
-        "#!/usr/bin/env node\nrequire('node:fs').writeFileSync('hook.pid', String(process.pid));\nsetTimeout(() => {}, 60_000);\n",
+        "#!/usr/bin/env node\nconst fs = require('node:fs');\nfs.writeFileSync('hook.pid.tmp', String(process.pid));\nfs.renameSync('hook.pid.tmp', 'hook.pid');\nsetTimeout(() => {}, 60_000);\n",
     );
     assert!(
         run_init(&repo, Some(fake.to_str().expect("fake path")), false)
@@ -677,10 +790,31 @@ const assert = require("node:assert/strict");
 const mode = process.env.CANCEL_CASE;
 const deadline = setTimeout(() => process.exit(20), 5_000);
 fs.rmSync("hook.pid", { force: true });
+// A short timeout can kill the child before it writes hook.pid, so take the pid
+// from the spawn call itself.
+const spawnedPids = [];
+const recordingSpawn = (...args) => {
+  const child = require("node:child_process").spawn(...args);
+  spawnedPids.push(child.pid);
+  return child;
+};
+// SIGKILL is delivered asynchronously and the pid stays visible until reaped.
+async function assertExited(pid) {
+  assert.ok(Number.isInteger(pid) && pid > 0, "invalid child pid: " + pid);
+  const giveUpAt = Date.now() + 1_000;
+  for (;;) {
+    try { process.kill(pid, 0); } catch (error) {
+      assert.equal(error.code, "ESRCH");
+      return;
+    }
+    assert.ok(Date.now() < giveUpAt, mode + ": child " + pid + " survived cancellation");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
 const source = fs.readFileSync(process.argv[2], "utf8")
   .replace('import { dirname, join, resolve } from "node:path";', 'const { dirname, join, resolve } = require("node:path");')
   .replace('import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";', 'const { existsSync, lstatSync, readFileSync, statSync } = require("node:fs");')
-  .replace('import { spawn } from "node:child_process";', 'const { spawn } = require("node:child_process");')
+  .replace('import { spawn } from "node:child_process";', 'const spawn = recordingSpawn;')
   .replace('import { createHash, randomUUID } from "node:crypto";', 'const { createHash, randomUUID } = require("node:crypto");')
   .replace('new URL(import.meta.url)', 'process.argv[2]')
   .replace('const NORMAL_TIMEOUT_MS = 10_000;', `const NORMAL_TIMEOUT_MS = ${mode === "timeout" ? 25 : 4_000};`)
@@ -710,11 +844,9 @@ globalThis.__lgtm(pi);
   assert.equal(failures[0].data.reason, mode === "timeout" ? "timeout" : "aborted");
   assert.equal(result, undefined, mode + ": cancellation must not veto the tool");
   assert.equal(process.listenerCount("exit"), originalExitListeners);
+  assert.equal(spawnedPids.length, mode === "pre-aborted" ? 0 : 1);
   if (mode === "pre-aborted") assert.equal(fs.existsSync("hook.pid"), false);
-  if (fs.existsSync("hook.pid")) {
-    const pid = Number(fs.readFileSync("hook.pid", "utf8"));
-    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
-  }
+  for (const pid of spawnedPids) await assertExited(pid);
   clearTimeout(deadline);
 })().catch(error => { console.error(error); process.exit(3); });
 "#,
@@ -810,14 +942,8 @@ fn generated_notices_never_prompt_or_revalidate_automatic_tools() {
         "rpc",
         "no-ui",
         "no-signal",
-        "cancel",
-        "session",
-        "shutdown",
-        "mutate-template",
-        "mutate-binary",
         "refresh-failed",
         "capacity",
-        "cancel-retry",
         "cancel-after-delivery",
     ] {
         let repo = TempRepo::new();
@@ -875,19 +1001,11 @@ const pi = {
  appendEntry(customType,data) {
    const entry={type:"custom",id:"e"+entries.length,customType,data};
    entries.push(entry); fs.appendFileSync(sessionFile,JSON.stringify(entry)+"\n");
+   if(customType!=="lgtm-heuristic-notices") return;
+   deliveries++;
+   if(which==="cancel-after-delivery") controller.abort();
  },
  getAllTools() {return definitions.map((d)=>({name:d.name,sourceInfo:{source:"builtin",path:"builtin:"+d.name},parameters:{type:"object",required:d.required,properties:d.properties}}));},
- events:{emit(_name, request) {
-   request.handled=true;
-   deliveries++;
-   if(which==="cancel" || (which==="cancel-retry" && deliveries===1)) { controller.abort(); request.done(false); return; }
-   if(which==="cancel-after-delivery" && deliveries===1) { request.done(true); controller.abort(); return; }
-   if(which==="session") {session="changed"; void handlers.session_start({},ctx);}
-   if(which==="shutdown") handlers.session_shutdown();
-   if(which==="mutate-template") fs.appendFileSync(file,"\n// mutation");
-   if(which==="mutate-binary") fs.appendFileSync(binary,"\n// mutation");
-   request.done();
- }},
 };
 const ctx = {cwd:process.cwd(),mode:which==="rpc"?"rpc":"tui",hasUI:which!=="no-ui",
  signal:which==="no-signal"?undefined:controller.signal,isProjectTrusted:()=>true,
@@ -910,10 +1028,10 @@ install(pi);
    for(let i=0;i<256;i++) assert.equal(await handlers.tool_call({toolName:"bash",input:{command:"git commit -m test"}},ctx),undefined);
    assert.equal(deliveries,257,"capacity silently dropped a new notice");
  }
- if(which==="cancel-retry" || which==="cancel-after-delivery") {
+ if(which==="notice" || which==="cancel-after-delivery") {
    ctx.signal=new AbortController().signal;
    assert.equal(await handlers.tool_call({toolName:"bash",input:{command:"git commit -m test"}},ctx),undefined);
-   assert.equal(deliveries,which==="cancel-retry"?2:1,"incorrect presentation reservation after cancellation");
+   assert.equal(deliveries,1,"a notice was not shown directly exactly once");
  }
 })().catch(error=>{console.error(error);process.exitCode=1;});
 "##).expect("notice harness writes");

@@ -663,3 +663,225 @@ fn symlinked_attestation_or_extension_never_becomes_active() {
         PiEnforcementState::InstalledUnloadable
     );
 }
+
+// Runs the generated extension against a session manager that, like Pi, writes
+// the session file only once a conversation exists.
+const ATTESTATION_HARNESS: &str = r#"const fs = require("node:fs"), assert = require("node:assert/strict");
+const [extension, mode, binary] = process.argv.slice(2);
+const source = fs.readFileSync(extension, "utf8")
+  .replace(/^import \{([^\n]+)\} from "([^"]+)";$/gm, 'const {$1} = require("$2");')
+  .replaceAll("new URL(import.meta.url)", JSON.stringify(extension))
+  .replace("export default function lgtm", "function lgtm");
+const install = new Function("require", "process", source + "\nreturn lgtm;")(require, process);
+const handlers = {}, entries = [], warnings = [];
+const sessionFile = process.cwd() + "/session-" + mode + ".jsonl";
+const attestation = ".lgtm/evidence/pi-attestation.json";
+const write = (entry) => fs.appendFileSync(sessionFile, JSON.stringify(entry) + "\n");
+const startConversation = () => [{ type: "session" }, ...entries, { type: "message" }].forEach(write);
+const definitions = [
+  { name: "read", required: ["path"], properties: { path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } } },
+  { name: "bash", required: ["command"], properties: { command: { type: "string" }, timeout: { type: "number" } } },
+  { name: "write", required: ["path", "content"], properties: { path: { type: "string" }, content: { type: "string" } } },
+  { name: "edit", required: ["path", "edits"], properties: { path: { type: "string" }, edits: { type: "array", items: { type: "object", required: ["oldText", "newText"], properties: { oldText: { type: "string" }, newText: { type: "string" } } } } } },
+];
+install({
+  on: (name, handler) => { handlers[name] = handler; },
+  appendEntry: (customType, data) => {
+    const entry = { type: "custom", id: "e" + entries.length, customType, data };
+    entries.push(entry);
+    if (fs.existsSync(sessionFile)) write(entry);
+  },
+  getAllTools: () => definitions.map((tool) => ({ name: tool.name, sourceInfo: { source: "builtin", path: "builtin:" + tool.name }, parameters: { type: "object", required: tool.required, properties: tool.properties } })),
+});
+const ctx = { cwd: process.cwd(), isProjectTrusted: () => true, ui: { notify: (message) => warnings.push(message) },
+  sessionManager: { getSessionId: () => mode, getSessionFile: () => mode === "no-session" ? undefined : sessionFile, getEntries: () => entries } };
+const emit = (name) => handlers[name]({ toolName: "read", input: { path: "harness.cjs" }, toolCallId: "call", content: [], isError: false }, ctx);
+// A bash call whose hook answers with junk, so it then runs unchecked.
+const failingBash = async () => {
+  process.env.FAIL_HOOK = "pre-tool-use";
+  const pending = handlers.tool_call({ toolName: "bash", input: { command: "true" }, toolCallId: "bash" }, ctx);
+  delete process.env.FAIL_HOOK;
+  await pending;
+};
+const reasons = () => warnings.map((message) => /\(([a-z_]+)\)/.exec(message)?.[1] ?? message);
+const attested = () => JSON.parse(fs.readFileSync(attestation, "utf8")).session_id;
+const otherSessionAttests = () => {
+  const other = require("node:child_process").spawnSync(process.execPath, [__filename, extension, "other", binary], { encoding: "utf8" });
+  assert.equal(other.status, 0, other.stderr);
+  assert.equal(attested(), "other");
+};
+const markers = () => entries.filter((entry) => entry.customType === "lgtm-runtime").length;
+const failures = () => entries.filter((entry) => entry.customType === "lgtm").map((entry) => entry.data.reason);
+(async () => {
+  if (mode === "resume") startConversation();
+  await emit("session_start");
+  if (mode === "no-session") {
+    assert.deepEqual(reasons(), ["nonzero"], "a session without a file warns at start");
+    await emit("agent_settled");
+    assert.deepEqual(reasons(), ["nonzero"]);
+    return;
+  }
+  assert.deepEqual([warnings, failures()], [[], []], "startup must be quiet");
+  if (mode === "resume") {
+    assert.ok(fs.existsSync(attestation), "an existing session file attests at once");
+    return;
+  }
+  assert.equal(markers(), 0, "no marker while pending");
+  if (mode !== "other") assert.ok(!fs.existsSync(attestation), "a pending session is never recorded");
+  if (mode === "failed-while-pending" || mode === "failed-with-file") {
+    if (mode === "failed-with-file") startConversation();
+    await failingBash();
+    if (mode === "failed-while-pending") startConversation();
+    await emit("tool_result");
+    await emit("agent_settled");
+    await emit("agent_settled");
+    assert.deepEqual([reasons(), failures()], [["malformed_output"], ["malformed_output"]]);
+    if (mode === "failed-while-pending") {
+      assert.equal(markers(), 0, "a failure before attesting is never forgiven");
+    } else {
+      assert.deepEqual(entries.filter((entry) => entry.customType.startsWith("lgtm")).map((entry) => entry.customType),
+        ["lgtm-runtime", "lgtm"], "the failure lands after the marker");
+    }
+    assert.ok(!fs.existsSync(attestation), "no evidence is written");
+    return;
+  }
+  if (mode === "shared" || mode === "shared-failed") {
+    startConversation();
+    await emit("tool_result");
+    await emit("agent_settled");
+    if (mode === "shared-failed") await failingBash();
+    otherSessionAttests();
+    await emit("agent_settled");
+    if (mode === "shared") {
+      assert.deepEqual([reasons(), failures()], [[], []]);
+      assert.equal(attested(), mode, "the settling session attests again");
+      assert.equal(markers(), 2);
+    } else {
+      assert.deepEqual(reasons(), ["malformed_output", "nonzero"]);
+      assert.equal(attested(), "other", "a failed session is not attested again");
+      assert.equal(markers(), 1);
+    }
+    return;
+  }
+  if (mode === "other") {
+    startConversation();
+    await emit("tool_result");
+    await emit("agent_settled");
+    assert.deepEqual(reasons(), []);
+    return;
+  }
+  if (mode === "never-written") {
+    assert.equal(await emit("tool_call"), undefined);
+    assert.deepEqual(warnings, [], "a tool call does not give up on the file");
+    await emit("agent_settled");
+    await emit("agent_settled");
+    assert.deepEqual([reasons(), failures()], [["session_evidence_unavailable"], ["session_evidence_unavailable"]]);
+    assert.equal(markers(), 0);
+    assert.ok(!fs.existsSync(attestation));
+    return;
+  }
+  if (mode === "changed") fs.appendFileSync(binary, '# changed\n');
+  startConversation();
+  const position = fs.statSync(sessionFile).size;
+  const result = await emit(mode === "changed" ? "tool_call" : mode);
+  if (mode !== "tool_result") assert.equal(result, undefined, "the tool event result is unchanged");
+  assert.equal(markers(), 1, "the first event with a session file attests");
+  await emit("tool_result");
+  await emit("agent_settled");
+  await emit("agent_settled");
+  assert.equal(markers(), 1, "the attestation is sent once");
+  if (mode === "changed") {
+    assert.deepEqual(reasons(), ["nonzero"]);
+    assert.ok(!fs.existsSync(attestation), "changed evidence is never recorded");
+    return;
+  }
+  assert.deepEqual([warnings, failures()], [[], []]);
+  assert.equal(JSON.parse(fs.readFileSync(attestation, "utf8")).runtime_marker_position, position);
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+"#;
+
+#[cfg(unix)]
+fn run_attestation_case(mode: &str) -> (TempRepo, PiEnforcementState) {
+    let repo = TempRepo::new();
+    let binary = repo.path().join("hook-binary");
+    // A small stand-in keeps the repeated executable digests fast.
+    // `FAIL_HOOK` breaks one hook and delays the attestation, so that the
+    // failure is always recorded while the attestation is in flight.
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         if [ -n \"$FAIL_HOOK\" ]; then\n\
+         [ \"$2\" = \"$FAIL_HOOK\" ] && cat >/dev/null && echo junk && exit 0\n\
+         [ \"$2\" = session-start ] && sleep 1\n\
+         fi\n\
+         exec '{}' \"$@\"\n",
+        env!("CARGO_BIN_EXE_lgtm")
+    );
+    common::write_executable(&binary, &wrapper);
+    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args(["init", "--agent", "pi", "--accept-guesses"])
+        .current_dir(repo.path())
+        .env("LGTM_HOOK_BINARY", &binary)
+        .env("HOME", repo.path())
+        .output()
+        .expect("Pi init runs");
+    assert!(output.status.success(), "Pi init failed: {output:?}");
+    repo.write("harness.cjs", ATTESTATION_HARNESS);
+    let output = Command::new("node")
+        .arg("harness.cjs")
+        .arg(repo.path().join(".pi/extensions/lgtm.ts"))
+        .args([mode.as_ref(), binary.as_os_str()])
+        .current_dir(repo.path())
+        .env("HOME", repo.path())
+        .output()
+        .expect("attestation harness runs");
+    assert!(
+        output.status.success(),
+        "{mode}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state = assess_at(repo.path(), None, now_ms()).state;
+    (repo, state)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fresh_session_attests_quietly_once_its_session_file_exists() {
+    for first_event in ["tool_call", "tool_result", "agent_settled"] {
+        let (_repo, state) = run_attestation_case(first_event);
+        assert_eq!(state, PiEnforcementState::Active, "{first_event}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_existing_session_file_attests_at_session_start() {
+    assert_eq!(run_attestation_case("resume").1, PiEnforcementState::Active);
+}
+
+#[cfg(unix)]
+#[test]
+fn missing_or_changed_evidence_warns_once_and_stays_unverified() {
+    for mode in ["never-written", "no-session", "changed"] {
+        let (_repo, state) = run_attestation_case(mode);
+        assert_eq!(state, PiEnforcementState::StaleUnverified, "{mode}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_hook_is_never_forgiven_by_a_later_or_concurrent_attestation() {
+    for mode in ["failed-while-pending", "failed-with-file"] {
+        let (_repo, state) = run_attestation_case(mode);
+        assert_eq!(state, PiEnforcementState::StaleUnverified, "{mode}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_attests_again_after_another_one_unless_it_had_a_failure() {
+    // Both end active: for `shared-failed` the file still names the other session.
+    for mode in ["shared", "shared-failed"] {
+        let (_repo, state) = run_attestation_case(mode);
+        assert_eq!(state, PiEnforcementState::Active, "{mode}");
+    }
+}

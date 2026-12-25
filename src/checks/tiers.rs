@@ -21,6 +21,7 @@ pub enum Check {
     Semgrep,
     RepositoryCommands,
     NativeLanguages,
+    Markdown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,13 +37,14 @@ const FAST: [Check; 4] = [
     Check::NativeLanguages,
 ];
 const TARGETED: [Check; 3] = [Check::RelatedTests, Check::Mypy, Check::Semgrep];
-const FULL: [Check; 6] = [
+const FULL: [Check; 7] = [
     Check::Secrets,
     Check::Diff,
     Check::Ruff,
     Check::Semgrep,
     Check::RepositoryCommands,
     Check::NativeLanguages,
+    Check::Markdown,
 ];
 
 pub fn checks(tier: Tier) -> &'static [Check] {
@@ -95,7 +97,8 @@ mod tests {
                 Check::Ruff,
                 Check::Semgrep,
                 Check::RepositoryCommands,
-                Check::NativeLanguages
+                Check::NativeLanguages,
+                Check::Markdown
             ]
         );
     }

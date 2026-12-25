@@ -187,3 +187,230 @@ fn operational_lgtm_claim_does_not_block_stop() {
     let output = run_stop(&repo, "`lgtm doctor` passed; the hook probe succeeded.");
     assert!(output.status.success());
 }
+
+/// `lgtm check` uses its process directory as the payload cwd, so these run the
+/// real binary from the root and from a nested directory (issues #87 and #118).
+#[cfg(unix)]
+mod repository_config {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    use serde_json::{Value, json};
+
+    use super::{TEST_PROCESS_TIMEOUT, TempRepo, run_bounded_process};
+
+    const EVIDENCE: &str = ".lgtm/evidence/evidence.jsonl";
+    const SENTINEL: &str = "LGTMFAKESENTINEL_DO_NOT_ECHO";
+
+    // Logs one line per `detect`. Exits 1 when `<binary>.fail` exists, otherwise
+    // reports `sub/c.py` only when handed the repository root's config.
+    const FAKE_GITLEAKS: &str = r#"#!/bin/sh
+[ "$1" = version ] && { echo test-1.0; exit 0; }
+{ printf '%s|' "$(pwd -P)" "$@"; echo; } >> "$0.log"
+report=''; source=''; config=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --report-path) report=$2 ;;
+    --source) source=$2 ;;
+    --config) config=$2 ;;
+  esac
+  shift
+done
+echo LGTMFAKESENTINEL_DO_NOT_ECHO
+echo LGTMFAKESENTINEL_DO_NOT_ECHO >&2
+[ -e "$0.fail" ] && exit 1
+if [ "$source" = sub/c.py ] && [ -n "$config" ] && grep -q ROOT_CONFIG "$config"; then
+  printf '[{"RuleID":"marker","Description":"test finding","File":"%s","StartLine":1,"Secret":"LGTMFAKESENTINEL_DO_NOT_ECHO","Match":"LGTMFAKESENTINEL_DO_NOT_ECHO"}]' "$source" > "$report"
+  exit 2
+fi
+printf '[]' > "$report"
+"#;
+
+    struct Fixture {
+        repo: TempRepo,
+        tools: TempRepo,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let repo = TempRepo::new();
+            repo.write(".git/HEAD", "ref: refs/heads/main\n");
+            repo.write(
+                ".lgtm/config.json",
+                r#"{"version":"2","profile":"default","workspaces":[{"id":"verify","language":"shell","root":".","commands":[{"argv":["true"],"cwd":".","timeout_seconds":30,"tier":"full","purpose":"verify","source":"test","confidence":"high"}],"coverage":[]}],"disabled_rules":[],"severity_overrides":{}}"#,
+            );
+            repo.write("sub/c.py", "value = 1\n");
+            repo.write("nested/n.py", "value = 2\n");
+            let tools = TempRepo::new();
+            tools.write_executable("gitleaks", FAKE_GITLEAKS);
+            Self { repo, tools }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.repo.path().canonicalize().expect("canonical root")
+        }
+
+        fn check(&self, directory: &Path) -> Output {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_lgtm"));
+            command
+                .args(["check", "--tier", "full"])
+                .current_dir(directory)
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.tools.path().display()),
+                );
+            run_bounded_process(&self.repo, command, None, TEST_PROCESS_TIMEOUT)
+        }
+
+        /// Scans since the last call, without the per-run report directory.
+        fn scans(&self) -> BTreeSet<Vec<(String, String)>> {
+            let log = self.tools.path().join("gitleaks.log");
+            let lines = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(log);
+            lines
+                .lines()
+                .map(|line| {
+                    let arguments: Vec<_> = line.split('|').collect();
+                    assert!(arguments.contains(&"--redact"), "{line}");
+                    let value = |flag| {
+                        let index = arguments.iter().position(|argument| *argument == flag);
+                        index.map_or("", |index| arguments[index + 1])
+                    };
+                    let mut scan = vec![("cwd".to_string(), arguments[0].to_string())];
+                    for flag in ["--source", "--config", "--gitleaks-ignore-path"] {
+                        scan.push((flag.to_string(), value(flag).to_string()));
+                    }
+                    scan
+                })
+                .collect()
+        }
+
+        fn secret_record(&self) -> (Value, String) {
+            let ledger = self.repo.read(EVIDENCE);
+            let run: Value = serde_json::from_str(ledger.lines().last().expect("a run record"))
+                .expect("record is JSON");
+            let result = run["results"]
+                .as_array()
+                .expect("results")
+                .iter()
+                .find(|result| result["rule_id"] == json!("no-committed-secrets"))
+                .expect("a secret-scan result")
+                .clone();
+            (result, ledger)
+        }
+    }
+
+    #[test]
+    fn root_and_nested_checks_use_the_same_repository_files() {
+        let fixture = Fixture::new();
+        fixture.repo.write(
+            ".gitleaks.toml",
+            "[extend]\nuseDefault = true\n# ROOT_CONFIG\n",
+        );
+        fixture.repo.write(".gitleaksignore", "");
+        let root = fixture.root();
+        let text = |path: PathBuf| path.to_str().expect("utf-8").to_string();
+        let mut observed = Vec::new();
+
+        for directory in [root.clone(), root.join("nested")] {
+            let output = fixture.check(&directory);
+            let scans = fixture.scans();
+            let (result, ledger) = fixture.secret_record();
+            let label = directory.display();
+
+            for scan in &scans {
+                assert_eq!(scan[0].1, text(root.clone()), "{label}");
+                assert_eq!(scan[2].1, text(root.join(".gitleaks.toml")), "{label}");
+                assert_eq!(scan[3].1, text(root.join(".gitleaksignore")), "{label}");
+                assert!(Path::new(&scan[1].1).is_relative(), "{label}");
+            }
+            assert_eq!(output.status.code(), Some(2), "{label}");
+            assert_eq!(result["status"], json!("failed"), "{label}");
+            assert_eq!(result["locations"][0]["file"], json!(root.join("sub/c.py")));
+            for text in [
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+                ledger,
+            ] {
+                assert!(!text.contains(SENTINEL), "{label}: {text}");
+            }
+            observed.push(scans);
+        }
+        assert!(!observed[0].is_empty());
+        assert_eq!(observed[0], observed[1]);
+        assert!(!fixture.repo.exists("nested/.lgtm"));
+    }
+
+    #[test]
+    fn failed_or_incomplete_scan_is_reported_unverified() {
+        type Arrange = fn(&Fixture, &Path) -> bool;
+        let cases: [(&str, Arrange); 6] = [
+            ("no rules", |_, config| std::fs::write(config, "").is_ok()),
+            ("unreadable file", |fixture, _| {
+                let git = |arguments: &[&str]| {
+                    Command::new("git")
+                        .args(arguments)
+                        .current_dir(fixture.repo.path())
+                        .output()
+                        .is_ok_and(|output| output.status.success())
+                };
+                let tracked = git(&["init", "-q"]) && git(&["add", "sub/c.py"]);
+                std::fs::set_permissions(
+                    fixture.repo.path().join("sub/c.py"),
+                    std::fs::Permissions::from_mode(0o000),
+                )
+                .expect("mode set");
+                tracked
+            }),
+            ("scanner exits 1", |fixture, _| {
+                fixture.tools.write("gitleaks.fail", "");
+                true
+            }),
+            ("directory", |_, config| std::fs::create_dir(config).is_ok()),
+            ("fifo", |_, config| {
+                Command::new("mkfifo")
+                    .arg(config)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            }),
+            ("unreadable", |_, config| {
+                std::fs::write(config, "# ROOT_CONFIG\n").expect("config written");
+                std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o000))
+                    .expect("mode set");
+                true
+            }),
+        ];
+        for (label, arrange) in cases {
+            let fixture = Fixture::new();
+            let root = fixture.root();
+            let config = root.join(".gitleaks.toml");
+            assert!(arrange(&fixture, &config), "{label}: fixture");
+            let locked = if label == "unreadable file" {
+                root.join("sub/c.py")
+            } else {
+                config.clone()
+            };
+            if label.starts_with("unreadable") && std::fs::File::open(locked).is_ok() {
+                eprintln!("skipping unreadable case: this user can read any file");
+                continue;
+            }
+            for directory in [root.clone(), root.join("nested")] {
+                let output = fixture.check(&directory);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let (result, _) = fixture.secret_record();
+
+                assert_eq!(result["status"], json!("unverified"), "{label}");
+                assert!(
+                    stdout.contains("UNVERIFIED no-committed-secrets:"),
+                    "{label}: {stdout}"
+                );
+                assert!(!stdout.contains("lgtm: passed"), "{label}: {stdout}");
+                // Files that can be scanned still are when another cannot.
+                let scanned = matches!(label, "scanner exits 1" | "unreadable file");
+                assert_eq!(!fixture.scans().is_empty(), scanned, "{label}");
+            }
+        }
+    }
+}

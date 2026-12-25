@@ -8,20 +8,22 @@ use std::time::{Duration, Instant};
 mod config;
 #[path = "report.rs"]
 pub(crate) mod report;
+#[path = "repository.rs"]
+mod repository;
 #[path = "result.rs"]
 mod result;
 #[path = "runner.rs"]
 pub(crate) mod runner;
 
 use report::{MISSING_BINARY_REASON, ReportDir, ScanOutcome};
+use repository::{Repository, readable_files};
 use result::{
     NO_RULES_REASON, SPENT_REASON, failed, mark_incomplete, mark_skipped, no_rules, passed,
     passed_with_version, unverified,
 };
-use runner::{run_captured, run_scan_with_deadline};
+use runner::run_scan_with_deadline;
 
 const GITLEAKS_BIN: &str = "gitleaks";
-const REPOSITORY_CONFIG: &str = ".gitleaks.toml";
 const FILE_TIMEOUT: Duration = Duration::from_secs(30);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const TIMEOUT_AFTER_A_HANG: Duration = Duration::from_secs(5);
@@ -31,57 +33,61 @@ const TIMEOUT_AFTER_A_HANG: Duration = Duration::from_secs(5);
 const FAILED_SCAN_ALLOWANCE: Duration = Duration::from_secs(45);
 pub const NO_RULES_REMEDIATION: &str = "add `[extend]` with `useDefault = true` to .gitleaks.toml";
 
-/// True when the repository config under `root` would leave gitleaks no rules.
-pub fn repository_config_loads_no_rules(root: &Path) -> bool {
-    config::file_loads_no_rules(&root.join(REPOSITORY_CONFIG))
+/// True when the config that scans started in `directory` use would leave
+/// gitleaks no rules. A root or config that cannot be resolved returns `false`.
+pub fn repository_config_loads_no_rules(directory: &Path) -> bool {
+    directory
+        .to_str()
+        .and_then(|cwd| crate::hooks::root::resolve(Some(cwd)).ok())
+        .and_then(|root| Repository::resolve(&root).ok())
+        .is_some_and(|repository| repository.is_rule_free())
 }
 
-pub fn scan(files: &[String]) -> crate::checks::EnforcementResult {
-    scan_with_binary(GITLEAKS_BIN, files)
+/// Scan `files` using the `.gitleaks.toml` and `.gitleaksignore` of `root`.
+///
+/// A `root` without its own config inside a Git repository uses the files of the
+/// Git root instead. Files inside that directory are matched against allowlist
+/// paths and ignore entries relative to it; files outside it are scanned without
+/// either. A config that loads no rules leaves the files inside unscanned. An
+/// unusable root or config makes the whole result unverified.
+///
+/// A file that cannot be scanned never hides findings in the others, and makes
+/// an otherwise clean result unverified. Each file is limited to 30 seconds, or
+/// 5 after one has timed out, and failed attempts share 45 seconds, after which
+/// the remaining files are skipped. `deadline` also bounds the whole scan.
+pub fn scan_in_root(
+    root: &Path,
+    files: &[String],
+    deadline: Option<Instant>,
+) -> crate::checks::EnforcementResult {
+    scan_files(GITLEAKS_BIN, root, files, ScanBudget::new(deadline))
 }
 
 pub fn installed_version() -> Option<String> {
-    tool_version(GITLEAKS_BIN)
+    tool_version_until(GITLEAKS_BIN, deadline_after(VERSION_TIMEOUT))
 }
 
-fn scan_with_binary(binary: &str, files: &[String]) -> crate::checks::EnforcementResult {
-    let existing: Vec<_> = files
-        .iter()
-        .filter(|file| Path::new(file).exists())
-        .collect();
-    if existing.is_empty() {
-        return passed();
-    }
-    let mut budget = ScanBudget::new(None);
-    let version = budget.probe_version(binary);
-    let outcomes = existing
-        .into_iter()
-        .map(|file| budget.run(|deadline| run_gitleaks(binary, file, deadline)));
-    conclude(outcomes, version)
-}
-
-pub fn scan_with_deadline(files: &[String], deadline: Instant) -> crate::checks::EnforcementResult {
-    scan_with_binary_until(GITLEAKS_BIN, files, deadline)
-}
-
-fn scan_with_binary_until(
+fn scan_files(
     binary: &str,
+    root: &Path,
     files: &[String],
-    deadline: Instant,
+    mut budget: ScanBudget,
 ) -> crate::checks::EnforcementResult {
-    let existing: Vec<_> = files
-        .iter()
-        .filter(|file| Path::new(file).exists())
-        .collect();
+    let (existing, refusal) = readable_files(files);
     if existing.is_empty() {
-        return passed();
+        return refusal.map_or_else(passed, |reason| unverified(reason, None));
     }
-    let mut budget = ScanBudget::new(Some(deadline));
     let version = budget.probe_version(binary);
-    let outcomes = existing
+    let repository = match Repository::resolve(root) {
+        Ok(repository) => repository,
+        Err(reason) => return unverified(reason, version),
+    };
+    let scans = existing
         .into_iter()
-        .map(|file| budget.run(|deadline| run_gitleaks(binary, file, deadline)));
-    conclude(outcomes, version)
+        .map(|file| budget.run(|deadline| run_gitleaks(binary, &repository, file, deadline)));
+    // A refused file leads, so that it is reported like any other unscanned one.
+    let refused = refusal.map(ScanOutcome::Unverified);
+    conclude(refused.into_iter().chain(scans), version)
 }
 
 /// Time limits shared by the version probe and the files of one scan.
@@ -208,31 +214,26 @@ fn conclude(
     result
 }
 
-fn tool_version(binary: &str) -> Option<String> {
-    let mut command = Command::new(binary);
-    command.arg("version").stdin(Stdio::null());
-    let (code, stdout) = run_captured(command)?;
-    if code != Some(0) {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&stdout);
-    let version = raw.trim();
-    (!version.is_empty()).then(|| format!("gitleaks {version}"))
-}
-
-fn run_gitleaks(binary: &str, file: &str, deadline: Instant) -> ScanOutcome {
-    let repository_file = std::env::current_dir()
-        .ok()
-        .is_some_and(|root| Path::new(file).starts_with(root));
-    let repository_config = repository_file && Path::new(REPOSITORY_CONFIG).is_file();
-    if repository_config && repository_config_loads_no_rules(Path::new("")) {
+fn run_gitleaks(
+    binary: &str,
+    repository: &Repository,
+    file: &str,
+    deadline: Instant,
+) -> ScanOutcome {
+    if repository.leaves_without_rules(file) {
         return ScanOutcome::NoRules;
     }
     let report_dir = match ReportDir::create() {
         Ok(directory) => directory,
         Err(reason) => return ScanOutcome::Unverified(reason),
     };
-    let report_path = report_dir.report_path();
+    // Absolute because the child may run in a different directory.
+    let report_path = match std::path::absolute(report_dir.report_path()) {
+        Ok(path) => path,
+        Err(error) => {
+            return ScanOutcome::Unverified(format!("could not resolve the report path ({error})"));
+        }
+    };
     let mut command = Command::new(binary);
     command
         .arg("detect")
@@ -245,18 +246,19 @@ fn run_gitleaks(binary: &str, file: &str, deadline: Instant) -> ScanOutcome {
         .arg("2")
         .arg("--redact")
         .arg("--no-banner")
-        .arg("--source")
-        .arg(file)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if repository_file && Path::new(".gitleaksignore").is_file() {
-        command.arg("--gitleaks-ignore-path").arg(".gitleaksignore");
+    let no_ignore_file = report_path.with_file_name("no-gitleaksignore");
+    repository.target(&mut command, file, &no_ignore_file);
+    let mut outcome = run_scan_with_deadline(command, &report_path, deadline);
+    if let ScanOutcome::Findings(findings) = &mut outcome {
+        // Callers know the file by the path they passed, not the relative source.
+        for finding in findings {
+            finding.file = file.to_string();
+        }
     }
-    if repository_config {
-        command.arg("--config").arg(REPOSITORY_CONFIG);
-    }
-    run_scan_with_deadline(command, &report_path, deadline)
+    outcome
 }
 
 fn tool_version_until(binary: &str, deadline: Instant) -> Option<String> {
@@ -277,103 +279,9 @@ fn deadline_after(duration: Duration) -> Instant {
         .unwrap_or_else(Instant::now)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::checks::Status;
-
-    fn outcomes(rule_free_first: bool) -> Vec<ScanOutcome> {
-        let finding = serde_json::from_str(
-            r#"[{"RuleID":"r","Description":"d","File":"/a.py","StartLine":1}]"#,
-        )
-        .expect("representative report parses");
-        let mut outcomes = vec![ScanOutcome::Findings(finding), ScanOutcome::NoRules];
-        if rule_free_first {
-            outcomes.reverse();
-        }
-        outcomes
-    }
-
-    #[test]
-    fn findings_outrank_a_rule_free_config_in_either_order() {
-        for rule_free_first in [false, true] {
-            let version = Some("gitleaks test".to_string());
-            let result = conclude(outcomes(rule_free_first).into_iter(), version);
-            assert_eq!(result.status, Status::Failed, "{rule_free_first}");
-        }
-    }
-
-    /// Runs in a child test process whose working directory holds a rule-free
-    /// config, because the scan resolves repository config from there.
-    fn assert_both_loops(outside: &str) {
-        let inside = std::env::current_dir().expect("cwd").join("clean.py");
-        let inside = inside.to_string_lossy().into_owned();
-        let outside = outside.to_string();
-        for (files, expected) in [
-            (vec![inside.clone()], Status::Unverified),
-            (vec![inside.clone(), outside.clone()], Status::Failed),
-            (vec![outside, inside], Status::Failed),
-        ] {
-            let deadline = deadline_after(Duration::from_secs(30));
-            assert_eq!(scan(&files).status, expected, "{files:?}");
-            let bounded = scan_with_deadline(&files, deadline);
-            assert_eq!(bounded.status, expected, "{files:?}");
-        }
-    }
-
-    #[test]
-    fn both_scan_loops_handle_a_rule_free_config() {
-        const OUTSIDE: &str = "LGTM_TEST_OUTSIDE_FILE";
-        if let Ok(outside) = std::env::var(OUTSIDE) {
-            return assert_both_loops(&outside);
-        }
-        if installed_version().is_none() {
-            eprintln!("skipping: gitleaks not installed");
-            return;
-        }
-        let root = std::env::temp_dir().join(format!("lgtm-loops-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("repo")).expect("fixture directory");
-        let root = std::fs::canonicalize(root).expect("canonical fixture directory");
-        let aws_key = format!("{}{}", "AKIA", "Z3ROBME2X7HGKLMN");
-        let outside = root.join("leak.py");
-        std::fs::write(&outside, format!("aws_access_key = \"{aws_key}\"\n"))
-            .expect("fixture writable");
-        std::fs::write(root.join("repo/.gitleaks.toml"), "[allowlist]\n")
-            .expect("fixture writable");
-        std::fs::write(root.join("repo/clean.py"), "value = 1\n").expect("fixture writable");
-        let output = Command::new(std::env::current_exe().expect("test binary"))
-            .args(["--exact", "--nocapture"])
-            .arg("checks::gitleaks::tests::both_scan_loops_handle_a_rule_free_config")
-            .env(OUTSIDE, &outside)
-            .current_dir(root.join("repo"))
-            .output()
-            .expect("child test runs");
-        std::fs::remove_dir_all(root).ok();
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-    }
-
-    #[test]
-    fn no_existing_files_passes() {
-        let result = scan(&["/nonexistent/lgtm/does/not/exist.py".to_string()]);
-        assert_eq!(result.status, Status::Passed);
-    }
-
-    #[test]
-    fn absent_binary_reports_unverified_with_remediation() {
-        let binary = format!("/lgtm-missing-gitleaks-{}", std::process::id());
-        let path = std::env::temp_dir().join(format!("lgtm-gitleaks-{}.py", std::process::id()));
-        std::fs::write(&path, "api_key = 'x'\n").expect("fixture writable");
-        let result = scan_with_binary(&binary, &[path.to_string_lossy().to_string()]);
-        std::fs::remove_file(path).ok();
-        assert_eq!(result.status, Status::Unverified);
-        assert!(
-            result
-                .remediation
-                .is_some_and(|text| text.contains("gitleaks"))
-        );
-    }
-}
+#[cfg(all(test, unix))]
+#[path = "api_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "scan_tests.rs"]

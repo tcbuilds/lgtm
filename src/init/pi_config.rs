@@ -55,14 +55,48 @@ pub(super) fn validate_lsp(path: &Path) -> Result<ValidatedPiObject, InitError> 
     Ok(object)
 }
 
-pub(super) fn render_settings(existing: ValidatedPiObject) -> Option<Vec<u8>> {
+pub(super) fn render_settings(
+    existing: ValidatedPiObject,
+    root: &Path,
+    home: Option<&Path>,
+) -> Option<Vec<u8>> {
+    render_settings_with(existing, root, home, pi_worker::agents_relocated())
+}
+
+// Takes the environment's answer as a value so that tests do not depend on it.
+pub(super) fn render_settings_with(
+    existing: ValidatedPiObject,
+    root: &Path,
+    home: Option<&Path>,
+    agents_relocated: bool,
+) -> Option<Vec<u8>> {
     let original = existing.unwrap_or_default();
     let mut merged = original.clone();
     let required = template_object(PI_SETTINGS_TEMPLATE);
+    let home = home.filter(|home| home.is_absolute());
+    let global = home.and_then(global_settings);
+    let unknown = Map::new();
+    let preferences = global.as_ref().unwrap_or(&unknown);
+    add_packages(&mut merged, &required, preferences);
+    migrate_documentation_packages(&mut merged, preferences);
+    add_default_tools(&mut merged, preferences);
+    // The worker default needs positive knowledge of the owner's global settings.
+    if let (Some(home), Some(global), false) = (home, &global, agents_relocated) {
+        let worker = &required["subagents"]["agentOverrides"]["worker"];
+        pi_worker::add_default(&mut merged, global, root, home, worker);
+    }
+    render_changed(original, merged)
+}
+
+fn add_packages(
+    settings: &mut Map<String, Value>,
+    required: &Map<String, Value>,
+    global: &Map<String, Value>,
+) {
     let required_packages = required["packages"]
         .as_array()
         .expect("Pi settings template packages are an array");
-    let packages = merged
+    let packages = settings
         .entry("packages")
         .or_insert_with(|| Value::Array(Vec::new()))
         .as_array_mut()
@@ -78,26 +112,64 @@ pub(super) fn render_settings(existing: ValidatedPiObject) -> Option<Vec<u8>> {
             package_source(entry)
                 .is_some_and(|source| package_identity(source) == required_identity)
         });
-        if !already_present {
+        if !already_present && !global_customizes(global, &required_identity) {
             packages.push(package.clone());
         }
     }
-    migrate_documentation_packages(&mut merged);
-    enable_codemode(&mut merged);
-    render_changed(original, merged)
+}
+
+// A project entry replaces the global one for the same package, so adding a plain
+// default would undo an owner's global version pin or resource filters.
+fn global_customizes(global: &Map<String, Value>, identity: &str) -> bool {
+    global
+        .get("packages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            package_source(entry).is_some_and(|source| {
+                package_identity(source) == identity
+                    && (source.starts_with("npm:") && source != identity
+                        || entry.as_object().is_some_and(|object| object.len() > 1))
+            })
+        })
+}
+
+// Reads the owner's global settings as Pi does: through links and past a BOM. A
+// missing file is empty. `None` means something is there that cannot be
+// inspected, which is not this project's error and must not fail its setup.
+fn global_settings(home: &Path) -> Option<Map<String, Value>> {
+    let path = home.join(".pi/agent/settings.json");
+    let target = match std::fs::canonicalize(&path) {
+        Ok(target) => target,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let dangling = path.ancestors().take(3).any(|part| {
+                std::fs::symlink_metadata(part).is_ok_and(|found| found.is_symlink())
+                    && !part.exists()
+            });
+            return (!dangling).then(Map::new);
+        }
+        Err(_) => return None,
+    };
+    let contents = read_if_exists(&target).ok()??;
+    let contents = contents.trim_start_matches('\u{feff}');
+    if contents.trim().is_empty() {
+        return Some(Map::new());
+    }
+    serde_json::from_str(contents).ok()
 }
 
 pub(super) fn render_codemode_settings(existing: ValidatedPiObject) -> Option<Vec<u8>> {
     let original = existing.unwrap_or_default();
     let mut merged = original.clone();
-    migrate_documentation_packages(&mut merged);
-    enable_codemode(&mut merged);
+    migrate_documentation_packages(&mut merged, &Map::new());
+    add_default_tools(&mut merged, &Map::new());
     render_changed(original, merged)
 }
 
 // Built-in MCP replaces the bridge; Context7 replaces RTFD. Preserve all other
 // packages and any existing Context7 version or resource filters.
-fn migrate_documentation_packages(settings: &mut Map<String, Value>) {
+fn migrate_documentation_packages(settings: &mut Map<String, Value>, global: &Map<String, Value>) {
     let packages = settings
         .entry("packages")
         .or_insert_with(|| Value::Array(Vec::new()))
@@ -112,17 +184,89 @@ fn migrate_documentation_packages(settings: &mut Map<String, Value>) {
                 )
         })
     });
-    if !packages.iter().any(|package| {
+    let declared = packages.iter().any(|package| {
         package_source(package).is_some_and(|source| {
             source.starts_with("npm:") && package_identity(source) == "npm:@upstash/context7-pi"
         })
-    }) {
+    });
+    if !declared && !global_customizes(global, "npm:@upstash/context7-pi") {
         packages.push(Value::String("npm:@upstash/context7-pi".to_string()));
     }
 }
 
-fn enable_codemode(settings: &mut Map<String, Value>) {
-    if settings
+// Adds the template's `+name` defaults that neither the settings nor the owner's
+// global settings have decided against. An empty list is an opt-out, and a list
+// with a plain name is custom: it only gains codemode. A disabled built-in
+// codemode extension suppresses only codemode. Existing entries always stay.
+fn add_default_tools(settings: &mut Map<String, Value>, global: &Map<String, Value>) {
+    let own = tool_list(settings);
+    let inherited = tool_list(global);
+    if [&own, &inherited]
+        .iter()
+        .any(|list| list.as_ref().is_some_and(Vec::is_empty))
+    {
+        return;
+    }
+    let own = own.unwrap_or_default();
+    let inherited = inherited.unwrap_or_default();
+    let codemode_disabled = [&*settings, global].into_iter().any(disables_codemode);
+    let custom = own
+        .iter()
+        .chain(&inherited)
+        .any(|tool| !tool.starts_with(['+', '-']));
+    let additions = tool_additions(&own, &inherited, codemode_disabled, custom);
+    // Never create an empty list: Pi reads it as disabling every built-in tool.
+    if additions.is_empty() {
+        return;
+    }
+    settings
+        .entry("defaultTools")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .expect("validated defaultTools array")
+        .extend(additions);
+}
+
+fn tool_additions(
+    own: &[&str],
+    inherited: &[&str],
+    codemode_disabled: bool,
+    custom: bool,
+) -> Vec<Value> {
+    let required = template_object(PI_SETTINGS_TEMPLATE);
+    required["defaultTools"]
+        .as_array()
+        .expect("Pi settings template defaultTools are an array")
+        .iter()
+        .filter(|default| {
+            let name = default
+                .as_str()
+                .and_then(|tool| tool.strip_prefix('+'))
+                .expect("Pi settings template tools are additions");
+            let suppressed = if name == "codemode" {
+                codemode_disabled
+            } else {
+                custom
+            };
+            let decided = own
+                .iter()
+                .any(|tool| tool.strip_prefix(['+', '-']).unwrap_or(tool) == name)
+                || inherited
+                    .iter()
+                    .any(|tool| tool.strip_prefix('-') == Some(name));
+            !suppressed && !decided
+        })
+        .cloned()
+        .collect()
+}
+
+fn tool_list(settings: &Map<String, Value>) -> Option<Vec<&str>> {
+    let tools = settings.get("defaultTools")?.as_array()?;
+    tools.iter().map(Value::as_str).collect()
+}
+
+fn disables_codemode(settings: &Map<String, Value>) -> bool {
+    settings
         .get("extensions")
         .and_then(Value::as_array)
         .is_some_and(|items| {
@@ -130,25 +274,19 @@ fn enable_codemode(settings: &mut Map<String, Value>) {
                 .iter()
                 .any(|item| item.as_str() == Some("-builtin:codemode"))
         })
-    {
-        return;
-    }
-    let tools = settings
-        .entry("defaultTools")
-        .or_insert_with(|| serde_json::json!(["+codemode"]));
-    let tools = tools.as_array_mut().expect("validated defaultTools array");
-    // Empty selections and explicit removals are owner opt-outs.
-    if tools.is_empty()
-        || tools
-            .iter()
-            .any(|tool| matches!(tool.as_str(), Some("codemode" | "+codemode" | "-codemode")))
-    {
-        return;
-    }
-    tools.push(Value::String("+codemode".to_string()));
 }
 
+// pi-lsp fails a whole diagnostics call when a configured command is missing,
+// so a shipped server is only added once its command is installed.
 pub(super) fn render_lsp(existing: ValidatedPiObject) -> Option<Vec<u8>> {
+    render_lsp_with(existing, installed_on_path)
+}
+
+// Takes the PATH answer as a value so that tests do not depend on the host.
+pub(super) fn render_lsp_with(
+    existing: ValidatedPiObject,
+    installed: impl Fn(&str) -> bool,
+) -> Option<Vec<u8>> {
     let original = existing.unwrap_or_default();
     let mut merged = if original.is_empty() || original.contains_key("servers") {
         original.clone()
@@ -158,24 +296,67 @@ pub(super) fn render_lsp(existing: ValidatedPiObject) -> Option<Vec<u8>> {
         wrapper
     };
     let required = template_object(PI_LSP_TEMPLATE);
-    let required_servers = required["servers"]
-        .as_object()
-        .expect("Pi LSP template servers are an object");
     let servers = merged
         .entry("servers")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .expect("validated Pi LSP servers are an object");
-
-    for (name, server) in required_servers {
-        servers
-            .entry(name.clone())
-            .or_insert_with(|| server.clone());
+    add_servers(servers, &required, installed);
+    // An empty project file would hide pi-lsp's defaults and the owner's global
+    // servers, so nothing is written until there is a server to route.
+    if servers.is_empty() {
+        return None;
     }
     if !merged.contains_key("timeout") {
         merged.insert("timeout".to_string(), required["timeout"].clone());
     }
     render_changed(original, merged)
+}
+
+fn add_servers(
+    servers: &mut Map<String, Value>,
+    required: &Map<String, Value>,
+    installed: impl Fn(&str) -> bool,
+) {
+    let markdown_routed = routes_markdown(servers);
+    let shipped = required["servers"]
+        .as_object()
+        .expect("Pi LSP template servers are an object");
+    for (name, server) in shipped {
+        if servers.contains_key(name) || (name == "marksman" && markdown_routed) {
+            continue;
+        }
+        let program = server["command"][0]
+            .as_str()
+            .expect("Pi LSP template commands are strings");
+        if installed(program) {
+            servers.insert(name.clone(), server.clone());
+        }
+    }
+}
+
+fn installed_on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        let pathext = std::env::var_os("PATHEXT").unwrap_or_default();
+        crate::doctor::executable_on_path(program, &path, cfg!(windows), &pathext).is_some()
+    })
+}
+
+// pi-lsp runs every route matching a file, and `lsp_fix` fails when two match
+// and no server is named. A second Markdown route would break the owner's one.
+fn routes_markdown(servers: &Map<String, Value>) -> bool {
+    servers
+        .values()
+        .filter_map(|server| server.get("extensions").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        // pi-lsp accepts extensions with or without the leading dot.
+        .any(|extension| {
+            matches!(
+                extension.strip_prefix('.').unwrap_or(extension),
+                "md" | "markdown"
+            )
+        })
 }
 
 fn read_object(path: &Path) -> Result<ValidatedPiObject, InitError> {

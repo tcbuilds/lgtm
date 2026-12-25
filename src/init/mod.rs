@@ -28,6 +28,7 @@ use crate::fsutil::open_regular_file;
 pub mod checkpoint;
 mod codex;
 mod config;
+mod current_project;
 pub(crate) mod execpolicy;
 mod fs;
 mod gitignore;
@@ -37,6 +38,7 @@ mod managed_refresh;
 pub(crate) mod pi;
 mod pi_config;
 pub mod pi_installations;
+mod pi_worker;
 mod rules;
 mod runner;
 mod settings;
@@ -280,6 +282,16 @@ pub enum InitError {
         path: PathBuf,
         /// The field whose JSON type is wrong.
         field: String,
+    },
+    /// A batch of writes failed and some committed files could not be restored.
+    #[error(
+        "write failed and was only partly undone: {cause}; not restored: {paths}; run `lgtm refresh` again to finish the update"
+    )]
+    PartialWrite {
+        /// The write failure that started the rollback.
+        cause: String,
+        /// Each file that still holds newer content, with the reason.
+        paths: String,
     },
     /// A destination path that must be written is a symlink; init refuses to
     /// follow it so a write can never land outside the repo.

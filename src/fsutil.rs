@@ -5,8 +5,10 @@
 //! being tied to a single module.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
 use std::ffi::{CStr, CString};
@@ -18,6 +20,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 
 pub const MAX_DIRECTORY_COMPONENTS: usize = 128;
+
+const STAGING_ATTEMPTS: usize = 16;
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically open `path` for reading, requiring it to be a regular file.
 ///
@@ -388,6 +393,187 @@ pub(crate) fn path_contains_symlink(path: &Path) -> bool {
     false
 }
 
+/// A private scratch directory beside a publication target, on the same
+/// filesystem as the target so its entries can be renamed into place.
+///
+/// Stage output in entries *inside* this directory, then publish one with
+/// [`rename_no_replace`] or [`exchange_paths`]. Publishing the staging directory
+/// itself would give the target its `0700` mode. Dropping the value removes the
+/// directory and everything left in it, including a tree swapped out of the
+/// target.
+#[derive(Debug)]
+pub struct StagingDirectory {
+    path: PathBuf,
+}
+
+impl StagingDirectory {
+    /// Exclusively create a new directory in `target`'s parent, which must
+    /// already exist. On Unix it is created with mode `0700`. Existing entries
+    /// are never opened, followed, reused, altered or removed.
+    pub fn create_beside(target: &Path) -> io::Result<Self> {
+        let parent = match target.parent() {
+            Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+            Some(parent) => parent,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "staging target has no parent directory",
+                ));
+            }
+        };
+        Self::create_from_names(
+            parent,
+            std::iter::repeat_with(staging_name).take(STAGING_ATTEMPTS),
+        )
+    }
+
+    fn create_from_names(
+        parent: &Path,
+        names: impl IntoIterator<Item = String>,
+    ) -> io::Result<Self> {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        for name in names {
+            let path = parent.join(name);
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "no unused staging directory name found",
+        ))
+    }
+
+    /// Location of the staging directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDirectory {
+    fn drop(&mut self) {
+        // Cleanup is best effort: Drop cannot report failure, publication has
+        // already succeeded or failed, and residue stays in a private directory.
+        // remove_dir_all removes symlinks inside the tree without following them.
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn staging_name() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let counter = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".lgtm-staging-{}-{nanos}-{counter}", std::process::id())
+}
+
+/// Create `path`, which must not exist (not even as a dangling symlink), then
+/// write `contents` and sync them to disk.
+pub fn write_new_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut file = File::options().write(true).create_new(true).open(path)?;
+    file.write_all(contents)?;
+    file.sync_all()
+}
+
+/// Atomically replace `target` with a file holding `contents`, staged through a
+/// [`StagingDirectory`]. The parent of `target` must already exist.
+///
+/// On Unix an existing regular target keeps its mode; a new one gets the umask
+/// default. A symlink target is itself replaced and its destination is left
+/// untouched. A directory target is an error.
+pub fn publish_file(target: &Path, contents: &[u8]) -> io::Result<()> {
+    let staging = StagingDirectory::create_beside(target)?;
+    let staged = staging.path().join("staged");
+    write_new_file(&staged, contents)?;
+    #[cfg(unix)]
+    match std::fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.is_file() => {
+            std::fs::set_permissions(&staged, metadata.permissions())?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    std::fs::rename(&staged, target)
+}
+
+/// Atomically rename `from` to `to`, failing if `to` exists in any form,
+/// including as a dangling symlink. Both paths must be on the same filesystem.
+///
+/// Fails with [`io::ErrorKind::Unsupported`] outside Linux and macOS. A kernel or
+/// filesystem lacking the operation returns its OS error; there is no
+/// non-atomic fallback.
+pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    publish(from, to, Publication::NoReplace)
+}
+
+/// Atomically swap two existing entries on the same filesystem. On failure
+/// neither path changes. Platform support matches [`rename_no_replace`].
+pub fn exchange_paths(a: &Path, b: &Path) -> io::Result<()> {
+    publish(a, b, Publication::Exchange)
+}
+
+#[derive(Clone, Copy)]
+enum Publication {
+    NoReplace,
+    Exchange,
+}
+
+#[cfg(target_os = "linux")]
+fn publish(from: &Path, to: &Path, publication: Publication) -> io::Result<()> {
+    let flags = match publication {
+        Publication::NoReplace => libc::RENAME_NOREPLACE,
+        Publication::Exchange => libc::RENAME_EXCHANGE,
+    };
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // The raw syscall is used because libc exposes no renameat2 wrapper for musl.
+    // SAFETY: both strings are NUL-terminated and outlive the call, the argument
+    // types match renameat2(2), and the kernel does not retain the pointers.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            flags,
+        )
+    };
+    (result == 0)
+        .then_some(())
+        .ok_or_else(io::Error::last_os_error)
+}
+
+#[cfg(target_os = "macos")]
+fn publish(from: &Path, to: &Path, publication: Publication) -> io::Result<()> {
+    let flags = match publication {
+        Publication::NoReplace => libc::RENAME_EXCL,
+        Publication::Exchange => libc::RENAME_SWAP,
+    };
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both strings are NUL-terminated and outlive the call, and
+    // renamex_np does not retain the pointers.
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), flags) };
+    (result == 0)
+        .then_some(())
+        .ok_or_else(io::Error::last_os_error)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn publish(_from: &Path, _to: &Path, _publication: Publication) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "atomic publication is unavailable on this platform",
+    ))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -568,6 +754,207 @@ mod tests {
             read_required_bounded(path, 256 * 1024).is_none(),
             "a read error from a regular proc path is uncertain"
         );
+    }
+
+    fn scratch() -> StagingDirectory {
+        StagingDirectory::create_beside(&std::env::temp_dir().join("lgtm-fsutil"))
+            .expect("scratch directory")
+    }
+
+    fn tree(path: &Path, contents: &str) {
+        std::fs::create_dir(path).expect("tree directory");
+        std::fs::write(path.join("sentinel"), contents).expect("tree sentinel");
+    }
+
+    fn sentinel(path: &Path) -> String {
+        std::fs::read_to_string(path.join("sentinel")).expect("sentinel contents")
+    }
+
+    #[test]
+    fn staging_skips_planted_entries_without_touching_them() {
+        let root = scratch();
+        let root = root.path();
+        std::fs::write(root.join("file"), "file").expect("planted file");
+        tree(&root.join("directory"), "directory");
+        tree(&root.join("outside"), "outside");
+        std::os::unix::fs::symlink("outside", root.join("link")).expect("planted link");
+        std::os::unix::fs::symlink("missing", root.join("dangling")).expect("dangling link");
+        let planted = ["file", "directory", "link", "dangling"].map(String::from);
+
+        let exhausted = StagingDirectory::create_from_names(root, planted.clone())
+            .expect_err("every candidate is taken");
+        assert_eq!(exhausted.kind(), io::ErrorKind::AlreadyExists);
+        let names = planted.into_iter().chain(["fresh".to_string()]);
+        let staging = StagingDirectory::create_from_names(root, names).expect("free name");
+        assert_eq!(staging.path(), root.join("fresh"));
+        drop(staging);
+
+        assert_eq!(std::fs::read_to_string(root.join("file")).unwrap(), "file");
+        assert_eq!(sentinel(&root.join("directory")), "directory");
+        assert_eq!(sentinel(&root.join("link")), "outside");
+        assert!(root.join("link").is_symlink() && root.join("dangling").is_symlink());
+        assert!(!root.join("missing").exists() && !root.join("fresh").exists());
+    }
+
+    #[test]
+    fn staging_is_private_and_drop_removes_only_its_own_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch();
+        tree(&root.path().join("outside"), "outside");
+        let target = root.path().join("target");
+        let staging = StagingDirectory::create_beside(&target).expect("staging");
+        let sibling = StagingDirectory::create_beside(&target).expect("second staging");
+        assert_ne!(staging.path(), sibling.path());
+        assert_eq!(staging.path().parent(), Some(root.path()));
+        let mode = std::fs::metadata(staging.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o700);
+        std::os::unix::fs::symlink(root.path().join("outside"), staging.path().join("link"))
+            .expect("link inside staging");
+        let removed = staging.path().to_path_buf();
+        drop(staging);
+
+        assert!(!removed.exists());
+        assert!(sibling.path().is_dir());
+        assert_eq!(sentinel(&root.path().join("outside")), "outside");
+    }
+
+    #[test]
+    fn write_new_file_refuses_existing_entries() {
+        let root = scratch();
+        let path = root.path().join("file");
+        write_new_file(&path, b"first").expect("new file");
+        let link = root.path().join("dangling");
+        std::os::unix::fs::symlink("missing", &link).expect("dangling link");
+
+        for taken in [&path, &link] {
+            let error = write_new_file(taken, b"second").expect_err("taken path");
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        assert!(!root.path().join("missing").exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn rename_no_replace_publishes_only_to_a_free_path() {
+        let root = scratch();
+        let root = root.path();
+        let from = root.join("from");
+        tree(&from, "new");
+        std::fs::write(root.join("file"), "file").expect("existing file");
+        tree(&root.join("directory"), "old");
+        std::fs::create_dir(root.join("empty")).expect("empty directory");
+        std::os::unix::fs::symlink("missing", root.join("dangling")).expect("dangling link");
+
+        for taken in ["file", "directory", "empty", "dangling"] {
+            let error = rename_no_replace(&from, &root.join(taken)).expect_err("taken path");
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+            assert_eq!(sentinel(&from), "new");
+        }
+        assert_eq!(std::fs::read_to_string(root.join("file")).unwrap(), "file");
+        assert_eq!(sentinel(&root.join("directory")), "old");
+        assert!(
+            std::fs::read_dir(root.join("empty"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::read_link(root.join("dangling")).unwrap(),
+            Path::new("missing")
+        );
+
+        rename_no_replace(&from, &root.join("free")).expect("free path");
+        assert_eq!(sentinel(&root.join("free")), "new");
+        assert!(!from.exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn exchange_swaps_trees_or_changes_nothing() {
+        let root = scratch();
+        let (new, old) = (root.path().join("new"), root.path().join("old"));
+        tree(&new, "new");
+        tree(&old, "old");
+
+        exchange_paths(&new, &old).expect("swap non-empty directories");
+        assert_eq!(
+            (sentinel(&new), sentinel(&old)),
+            ("old".into(), "new".into())
+        );
+
+        let missing = root.path().join("missing");
+        for (a, b) in [(&new, &missing), (&missing, &new)] {
+            let error = exchange_paths(a, b).expect_err("missing side");
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        }
+        assert_eq!(sentinel(&new), "old");
+        assert!(!missing.exists());
+
+        let nul = exchange_paths(Path::new("a\0b"), &old).expect_err("interior NUL");
+        assert_eq!(nul.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn publish_file_replaces_contents_and_keeps_the_target_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = scratch();
+        let target = root.path().join("target");
+        publish_file(&target, b"first").expect("new target");
+        let reference = root.path().join("reference");
+        std::fs::write(&reference, "").expect("umask reference");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode();
+        assert_eq!(mode(&target), mode(&reference));
+        std::fs::remove_file(reference).expect("remove reference");
+
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640))
+            .expect("target mode");
+        publish_file(&target, b"second").expect("existing target");
+        assert_eq!(std::fs::read(&target).unwrap(), b"second");
+        assert_eq!(mode(&target) & 0o7777, 0o640);
+        assert_eq!(entries(root.path()), ["target"]);
+    }
+
+    #[test]
+    fn publish_file_replaces_a_link_without_touching_its_destination() {
+        let root = scratch();
+        let (destination, target) = (root.path().join("destination"), root.path().join("target"));
+        std::fs::write(&destination, "sentinel").expect("destination");
+        std::os::unix::fs::symlink("destination", &target).expect("target link");
+
+        publish_file(&target, b"new").expect("replace link");
+
+        assert!(!target.is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read(&destination).unwrap(), b"sentinel");
+        assert_eq!(entries(root.path()), ["destination", "target"]);
+    }
+
+    #[test]
+    fn publish_file_refuses_a_directory_target() {
+        let root = scratch();
+        let target = root.path().join("target");
+        tree(&target, "kept");
+
+        publish_file(&target, b"new").expect_err("directory target");
+
+        assert_eq!(sentinel(&target), "kept");
+        assert_eq!(entries(&target), ["sentinel"]);
+        assert_eq!(entries(root.path()), ["target"]);
+    }
+
+    fn entries(path: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(path)
+            .expect("list directory")
+            .map(|entry| entry.expect("directory entry").file_name())
+            .collect();
+        names.sort();
+        names
     }
 }
 

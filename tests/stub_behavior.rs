@@ -225,10 +225,11 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$source" in
-  */a_first.py) exit 1 ;;
-  */b_second.py)
+  *a_first.py) exit 1 ;;
+  *b_second.py)
     printf '[{"RuleID":"fixture-rule","Description":"d","File":"%s","StartLine":1}]' "$source" > "$report"
     exit 2 ;;
+  *) exit 9 ;;
 esac
 "#;
 

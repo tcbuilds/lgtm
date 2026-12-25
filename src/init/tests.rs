@@ -177,7 +177,8 @@ fn pi_settings_merge_preserves_package_identity_and_is_idempotent() {
     .as_object()
     .expect("object")
     .clone();
-    let rendered = pi_config::render_settings(Some(existing)).expect("settings change");
+    let rendered = pi_config::render_settings(Some(existing), Path::new("/nonexistent"), None)
+        .expect("settings change");
     let merged: Value = serde_json::from_slice(&rendered).expect("valid JSON");
     let packages = merged["packages"].as_array().expect("packages");
 
@@ -192,7 +193,65 @@ fn pi_settings_merge_preserves_package_identity_and_is_idempotent() {
     );
     assert!(packages.contains(&json!("npm:pi-subagents")));
     let object = merged.as_object().expect("object").clone();
-    assert!(pi_config::render_settings(Some(object)).is_none());
+    assert!(pi_config::render_settings(Some(object), Path::new("/nonexistent"), None).is_none());
+}
+
+#[test]
+fn pi_worker_default_needs_an_absolute_home() {
+    let root = Path::new("/nonexistent");
+    for (home, added) in [
+        (None, false),
+        (Some(Path::new("relative")), false),
+        (Some(root), true),
+    ] {
+        let rendered =
+            pi_config::render_settings_with(None, root, home, false).expect("settings change");
+        let merged: Value = serde_json::from_slice(&rendered).expect("valid JSON");
+        assert_eq!(merged.get("subagents").is_some(), added, "{home:?}");
+
+        let object = merged.as_object().expect("object").clone();
+        assert!(pi_config::render_settings_with(Some(object), root, home, false).is_none());
+    }
+}
+
+// Init refuses a linked Pi directory before settings are rendered, so the
+// reader's handling of one is covered here.
+#[cfg(unix)]
+#[test]
+fn pi_worker_default_follows_or_distrusts_a_linked_global_directory() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!("lgtm-pi-links-{}", std::process::id()));
+    let limit = r#"{"subagents":{"disableBuiltins":true}}"#;
+    // (case, linked path under HOME, contents of the linked settings, added)
+    let cases = [
+        ("linked agent", ".pi/agent", Some(Some(limit)), false),
+        ("linked root", ".pi", Some(Some(limit)), false),
+        ("linked without settings", ".pi/agent", Some(None), true),
+        ("dangling agent", ".pi/agent", None, false),
+        ("dangling root", ".pi", None, false),
+    ];
+    for (case, link, target, added) in cases {
+        let home = base.join(case.replace(' ', "-"));
+        let elsewhere = home.join("elsewhere");
+        let path = home.join(link);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+        if let Some(contents) = target {
+            let below = ".pi/agent".trim_start_matches(link).trim_start_matches('/');
+            let directory = elsewhere.join(below);
+            std::fs::create_dir_all(&directory).expect("target");
+            if let Some(contents) = contents {
+                std::fs::write(directory.join("settings.json"), contents).expect("settings");
+            }
+        }
+        symlink(&elsewhere, &path).expect("link");
+
+        let rendered =
+            pi_config::render_settings_with(None, &base, Some(&home), false).expect("change");
+        let merged: Value = serde_json::from_slice(&rendered).expect("valid JSON");
+        assert_eq!(merged.get("subagents").is_some(), added, "{case}");
+    }
+    std::fs::remove_dir_all(&base).expect("cleanup");
 }
 
 #[test]
@@ -213,7 +272,7 @@ fn pi_lsp_merge_preserves_custom_routes_and_is_idempotent() {
     .as_object()
     .expect("object")
     .clone();
-    let rendered = pi_config::render_lsp(Some(existing)).expect("LSP change");
+    let rendered = pi_config::render_lsp_with(Some(existing), |_| true).expect("LSP change");
     let merged: Value = serde_json::from_slice(&rendered).expect("valid JSON");
 
     assert_eq!(merged["timeout"], json!(12345));
@@ -227,7 +286,7 @@ fn pi_lsp_merge_preserves_custom_routes_and_is_idempotent() {
     );
     assert!(merged["servers"]["pyright"].is_object());
     let object = merged.as_object().expect("object").clone();
-    assert!(pi_config::render_lsp(Some(object)).is_none());
+    assert!(pi_config::render_lsp_with(Some(object), |_| true).is_none());
 }
 
 #[test]

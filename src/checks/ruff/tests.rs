@@ -54,5 +54,8 @@ fn successful_parent_cleans_up_process_group() {
     std::fs::remove_file(binary).expect("fake Ruff removable");
 
     assert!(started.elapsed() < DRAIN_TIMEOUT + Duration::from_secs(1));
-    assert!(results.iter().all(|result| result.status == Status::Passed));
+    assert!(
+        results.iter().all(|result| result.status == Status::Passed),
+        "{results:?}"
+    );
 }

@@ -491,3 +491,38 @@ fn behavior_test_review_flags_only_trivial_assertions() {
         "+ fn test_value() { assert_eq!(value(), 2); }"
     ));
 }
+
+#[test]
+fn post_tool_stage_defers_changes_outside_the_edited_file() {
+    let root = repo();
+    let baseline = changed_files(&root).expect("baseline collected");
+    std::fs::write(root.join("first.txt"), "one\n").expect("earlier edit");
+    std::fs::write(root.join("second.txt"), "two\n").expect("current edit");
+    let touched = BTreeSet::from(["second.txt".to_string()]);
+    let results = evaluate_at(&root, &touched, Some(&baseline), None, Stage::PostToolUse);
+    assert_eq!(results[2].status, Status::Skipped);
+    assert!(results[2].message.contains("first.txt"));
+    assert!(results[2].remediation.is_none());
+    assert!(results[2].message.ends_with("Not judged on a single edit."));
+    std::fs::remove_dir_all(root).expect("repo removable");
+}
+
+#[test]
+fn only_a_missing_association_is_deferred() {
+    let root = repo();
+    std::fs::write(root.join("lib.rs"), "pub fn value() -> u8 { 1 }\n").expect("source");
+    let touched = BTreeSet::from(["lib.rs".to_string()]);
+    let mut results = evaluate(&root, &touched, None, None);
+    defer_missing_association(&mut results);
+    assert_eq!(results[1].status, Status::Skipped);
+    assert_eq!(results[2].status, Status::Unverified);
+
+    let mut unclassified = evaluate(&root, &touched, None, None);
+    unclassified[1]
+        .evidence
+        .finding_descriptions
+        .push("unverified_paths=other.rs".to_string());
+    defer_missing_association(&mut unclassified);
+    assert_eq!(unclassified[1].status, Status::Unverified);
+    std::fs::remove_dir_all(root).expect("repo removable");
+}
