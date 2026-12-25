@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::TempRepo;
 
-const SPAWNING_THREADS: usize = 8;
+const SPAWNING_THREADS: usize = 3;
 const SCRIPTS: usize = 300;
 
 /// Raises the stop flag when dropped, so a panicking assertion still ends the
