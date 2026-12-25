@@ -49,7 +49,8 @@ pub fn repository_config_loads_no_rules(directory: &Path) -> bool {
 /// Git root instead. Files inside that directory are matched against allowlist
 /// paths and ignore entries relative to it; files outside it are scanned without
 /// either. A config that loads no rules leaves the files inside unscanned. An
-/// unusable root or config makes the whole result unverified.
+/// unusable root or config makes the whole result unverified. The
+/// `GITLEAKS_CONFIG` and `GITLEAKS_CONFIG_TOML` variables are ignored.
 ///
 /// A file that cannot be scanned never hides findings in the others, and makes
 /// an otherwise clean result unverified. Each file is limited to 30 seconds, or
@@ -246,6 +247,10 @@ fn run_gitleaks(
         .arg("2")
         .arg("--redact")
         .arg("--no-banner")
+        // Without `--config`, gitleaks prefers these to its default rules, so
+        // an inherited rule-free config would pass a file that holds secrets.
+        .env_remove("GITLEAKS_CONFIG")
+        .env_remove("GITLEAKS_CONFIG_TOML")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

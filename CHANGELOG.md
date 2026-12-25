@@ -31,6 +31,11 @@ notes in `doc/releases/`.
   directory.
 - `lgtm policy export` publishes by atomic rename. Some network and FUSE file
   systems do not support it, and export now refuses there.
+- Secret scans now ignore `GITLEAKS_CONFIG` and `GITLEAKS_CONFIG_TOML`. Custom
+  rules and allowlists supplied through them stop applying with no warning:
+  secrets that only those rules detect pass, and findings those allowlists hid
+  now fail, until you move the config to the repository's `.gitleaks.toml`. An
+  allowlist-only config also needs `[extend]` with `useDefault = true`.
 
 ### Improvements
 
@@ -98,6 +103,11 @@ notes in `doc/releases/`.
   your config is like this, add `[extend]` with `useDefault = true` to
   `.gitleaks.toml`, then scan the repository and its history again: earlier
   passes under that config do not show that no secrets were committed.
+- Secret scans now ignore the `GITLEAKS_CONFIG` and `GITLEAKS_CONFIG_TOML`
+  environment variables. With no repository config, or in earlier releases when
+  LGTM ran from a subdirectory, an inherited config with no detection rules made
+  gitleaks find nothing, and `no-committed-secrets` was recorded as passed. See
+  Breaking changes above for migration.
 
 ### Bug fixes
 
