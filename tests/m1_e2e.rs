@@ -246,12 +246,14 @@ fn gitleaks_available() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+const RULE_FREE_CONFIG: &str = "[allowlist]\npaths = ['''fixtures/''']\n";
+
 /// A repository with a clean file in `sub` and a rule-free scanner config at
 /// `config`, relative to the repository root.
 fn repo_with_rule_free_config(config: &str) -> TempRepo {
     let repo = TempRepo::new();
     repo.write(".git/HEAD", "ref: refs/heads/main\n");
-    repo.write(config, "[allowlist]\npaths = ['''fixtures/''']\n");
+    repo.write(config, RULE_FREE_CONFIG);
     repo.write("sub/clean.py", "value = 1\n");
     repo
 }
@@ -262,17 +264,20 @@ fn run_check_in_subdirectory(repo: &TempRepo) -> (Output, Value) {
         .current_dir(repo.path().join("sub"))
         .output()
         .expect("explicit check completes");
+    (output, secrets_result(repo))
+}
+
+fn secrets_result(repo: &TempRepo) -> Value {
     let evidence = repo.read(".lgtm/evidence/evidence.jsonl");
     let record: Value = serde_json::from_str(evidence.lines().last().expect("evidence line"))
         .expect("evidence JSON");
-    let secrets = record["results"]
+    record["results"]
         .as_array()
         .expect("results")
         .iter()
         .find(|result| result["rule_id"] == "no-committed-secrets")
         .expect("secret result")
-        .clone();
-    (output, secrets)
+        .clone()
 }
 
 #[test]
@@ -309,4 +314,77 @@ fn a_rule_free_config_in_a_subdirectory_never_governs_the_check() {
         assert_eq!(output.status.code(), Some(2), "{planted}: {output:?}");
         assert_eq!(secrets["status"], "failed", "{planted}: {secrets}");
     }
+}
+
+#[test]
+fn inherited_gitleaks_config_variables_never_hide_a_finding() {
+    if !gitleaks_available() {
+        eprintln!("skipping: gitleaks not installed");
+        return;
+    }
+    let outside = TempRepo::new();
+    outside.write("rule-free.toml", RULE_FREE_CONFIG);
+    let config_path = outside.path().join("rule-free.toml");
+    let aws_key = format!("{}{}", "AKIA", "Z3ROBME2X7HGKLMN");
+    for (variable, value) in [
+        ("GITLEAKS_CONFIG", config_path.as_os_str()),
+        ("GITLEAKS_CONFIG_TOML", RULE_FREE_CONFIG.as_ref()),
+    ] {
+        let repo = TempRepo::new();
+        repo.write(".git/HEAD", "ref: refs/heads/main\n");
+        repo.write("leak.py", &format!("aws_access_key = \"{aws_key}\"\n"));
+
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(["check", "--tier", "full"])
+            .current_dir(repo.path())
+            .env_remove("GITLEAKS_CONFIG")
+            .env_remove("GITLEAKS_CONFIG_TOML")
+            .env(variable, value)
+            .output()
+            .expect("explicit check completes");
+        let secrets = secrets_result(&repo);
+
+        assert_eq!(output.status.code(), Some(2), "{variable}: {output:?}");
+        assert_eq!(secrets["status"], "failed", "{variable}: {secrets}");
+    }
+}
+
+#[test]
+fn the_scanner_process_does_not_inherit_gitleaks_config_variables() {
+    let repo = TempRepo::new();
+    repo.write_executable(
+        "bin/gitleaks",
+        r#"#!/bin/sh
+if [ "$1" = "version" ]; then echo "test-1.0"; exit 0; fi
+report=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --report-path) report="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -z "${GITLEAKS_CONFIG+set}${GITLEAKS_CONFIG_TOML+set}" ]; then
+  printf '[{"RuleID":"test-secret","Description":"test finding","File":"leak.py","StartLine":1}]' > "$report"
+  exit 2
+fi
+printf '[]' > "$report"
+"#,
+    );
+    repo.write("leak.py", "value = 1\n");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args(["check", "--tier", "full"])
+        .current_dir(repo.path())
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", repo.path().join("bin").display()),
+        )
+        .env("GITLEAKS_CONFIG", "rule-free.toml")
+        .env("GITLEAKS_CONFIG_TOML", RULE_FREE_CONFIG)
+        .output()
+        .expect("explicit check completes");
+    let secrets = secrets_result(&repo);
+
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(secrets["status"], "failed", "{secrets}");
 }
