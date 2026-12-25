@@ -699,14 +699,15 @@ fn feedback_text(post: &std::process::Output) -> String {
 #[test]
 fn pi_post_tool_sends_an_error_severity_warning_as_feedback() {
     let repo = committed_pi_repo();
+    // No external tool checks a shell file after an edit, so none has to be installed.
     let content = "# TODO later\n";
-    pi_pre_edit(&repo, "g.py", content);
-    let post = pi_post_edit(&repo, "g.py", content);
+    pi_pre_edit(&repo, "g.sh", content);
+    let post = pi_post_edit(&repo, "g.sh", content);
     assert!(post.status.success(), "{post:?}");
     assert!(post.stderr.is_empty(), "{post:?}");
     let text = feedback_text(&post);
     assert!(text.contains("justification-metadata"), "{text}");
-    assert!(text.contains("g.py:1"), "{text}");
+    assert!(text.contains("g.sh:1"), "{text}");
     assert!(text.contains("missing owner"), "{text}");
 }
 
