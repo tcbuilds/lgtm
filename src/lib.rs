@@ -23,6 +23,8 @@ pub mod report;
 pub mod select;
 pub mod stats;
 pub mod structure;
+#[cfg(all(test, unix))]
+mod test_executable;
 #[cfg(test)]
 mod test_support;
 pub mod update;

@@ -69,13 +69,7 @@ fi
 printf '[]' > "$report"
 exit 0
 "#;
-    repo.write("bin/gitleaks", script);
-    let path = repo.path().join("bin/gitleaks");
-    let mut permissions = std::fs::metadata(&path)
-        .expect("fake metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).expect("fake executable");
+    repo.write_executable("bin/gitleaks", script);
 }
 
 #[test]
@@ -243,4 +237,76 @@ fn missing_scanners_remain_unverified_in_explicit_check() {
         .count();
     assert_eq!(record["rules"]["unverified"], unverified as u64);
     assert_eq!(record["rules"]["failed"], 0);
+}
+
+fn gitleaks_available() -> bool {
+    Command::new("gitleaks")
+        .arg("version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// A repository with a clean file in `sub` and a rule-free scanner config at
+/// `config`, relative to the repository root.
+fn repo_with_rule_free_config(config: &str) -> TempRepo {
+    let repo = TempRepo::new();
+    repo.write(".git/HEAD", "ref: refs/heads/main\n");
+    repo.write(config, "[allowlist]\npaths = ['''fixtures/''']\n");
+    repo.write("sub/clean.py", "value = 1\n");
+    repo
+}
+
+fn run_check_in_subdirectory(repo: &TempRepo) -> (Output, Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args(["check", "--tier", "full"])
+        .current_dir(repo.path().join("sub"))
+        .output()
+        .expect("explicit check completes");
+    let evidence = repo.read(".lgtm/evidence/evidence.jsonl");
+    let record: Value = serde_json::from_str(evidence.lines().last().expect("evidence line"))
+        .expect("evidence JSON");
+    let secrets = record["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .find(|result| result["rule_id"] == "no-committed-secrets")
+        .expect("secret result")
+        .clone();
+    (output, secrets)
+}
+
+#[test]
+fn explicit_check_never_passes_a_rule_free_gitleaks_config() {
+    if !gitleaks_available() {
+        eprintln!("skipping: gitleaks not installed");
+        return;
+    }
+    let repo = repo_with_rule_free_config(".gitleaks.toml");
+
+    let (_output, secrets) = run_check_in_subdirectory(&repo);
+
+    assert_eq!(secrets["status"], "unverified", "{secrets}");
+    assert!(
+        secrets["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("loads no detection rules"))
+    );
+}
+
+#[test]
+fn a_rule_free_config_in_a_subdirectory_never_governs_the_check() {
+    if !gitleaks_available() {
+        eprintln!("skipping: gitleaks not installed");
+        return;
+    }
+    let aws_key = format!("{}{}", "AKIA", "Z3ROBME2X7HGKLMN");
+    for planted in ["a.py", "z.py", "sub/leak.py"] {
+        let repo = repo_with_rule_free_config("sub/.gitleaks.toml");
+        repo.write(planted, &format!("aws_access_key = \"{aws_key}\"\n"));
+
+        let (output, secrets) = run_check_in_subdirectory(&repo);
+
+        assert_eq!(output.status.code(), Some(2), "{planted}: {output:?}");
+        assert_eq!(secrets["status"], "failed", "{planted}: {secrets}");
+    }
 }

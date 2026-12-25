@@ -7,6 +7,7 @@ const RULE_ID: &str = "no-committed-secrets";
 const CHECK_ID: &str = "gitleaks.detect";
 const INSTALL_REMEDIATION: &str = "install gitleaks (see https://github.com/gitleaks/gitleaks) or fix the reported problem (for example an invalid .gitleaks.toml or .gitleaksignore), then rerun; `lgtm doctor` checks the installation";
 const MAX_RULE_ID_LEN: usize = 64;
+pub(super) const NO_RULES_REASON: &str = ".gitleaks.toml loads no detection rules";
 
 pub(super) fn passed() -> EnforcementResult {
     passed_with_version(None)
@@ -29,11 +30,35 @@ pub(super) fn unverified(reason: String, version: Option<String>) -> Enforcement
         rule_id: RULE_ID.to_string(),
         status: Status::Unverified,
         severity: Severity::Error,
-        message: format!("Secret scan could not run ({reason})."),
+        message: format!("Secret scan could not run ({}).", sanitize(&reason)),
         locations: Vec::new(),
         remediation: Some(INSTALL_REMEDIATION.to_string()),
         evidence: evidence(version, Vec::new()),
     }
+}
+
+pub(super) fn no_rules(version: Option<String>) -> EnforcementResult {
+    EnforcementResult {
+        remediation: Some(super::NO_RULES_REMEDIATION.to_string()),
+        ..unverified(NO_RULES_REASON.to_string(), version)
+    }
+}
+
+pub(super) const SPENT_REASON: &str = "failed gitleaks scans used up their time limit";
+
+/// Say that files were left out altogether, whatever the first failure was.
+pub(super) fn mark_skipped(result: &mut EnforcementResult) {
+    result.message.push_str(&format!(
+        " Remaining files were skipped because {SPENT_REASON}."
+    ));
+}
+
+/// Say that a findings result does not cover every touched file.
+pub(super) fn mark_incomplete(result: &mut EnforcementResult, reason: &str) {
+    result.message.push_str(&format!(
+        " Some files could not be scanned ({}), so this list may be incomplete.",
+        sanitize(reason)
+    ));
 }
 
 pub(super) fn failed(findings: &[Finding], version: Option<String>) -> EnforcementResult {

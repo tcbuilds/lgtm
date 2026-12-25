@@ -30,13 +30,10 @@ fn stand_ins() -> TempRepo {
 }
 
 fn install(bin: &TempRepo, program: &str) {
-    bin.write(program, "#!/bin/sh\n");
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let executable = fs::Permissions::from_mode(0o755);
-        fs::set_permissions(bin.path().join(program), executable).expect("chmod");
-    }
+    bin.write_executable(program, "#!/bin/sh\n");
+    #[cfg(not(unix))]
+    bin.write(program, "#!/bin/sh\n");
 }
 
 fn lgtm(args: &[&str], home: &Path, cwd: &Path) -> Output {

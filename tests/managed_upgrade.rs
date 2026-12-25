@@ -393,11 +393,7 @@ fn pi_package_refresh_keeps_custom_versions_and_filters() {
 // result does not depend on what this machine has installed.
 #[cfg(unix)]
 fn install_marksman(bin: &TempRepo) {
-    use std::os::unix::fs::PermissionsExt;
-
-    bin.write("marksman", "#!/bin/sh\n");
-    let executable = std::fs::Permissions::from_mode(0o755);
-    fs::set_permissions(bin.path().join("marksman"), executable).expect("chmod");
+    bin.write_executable("marksman", "#!/bin/sh\n");
 }
 
 #[cfg(unix)]

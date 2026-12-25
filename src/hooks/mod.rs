@@ -13,7 +13,7 @@ mod diff_baseline;
 mod evidence_lock;
 pub mod post_tool_use;
 pub mod pre_tool_use;
-mod root;
+pub(crate) mod root;
 pub mod session_start;
 mod shell_tracking;
 pub mod stop;

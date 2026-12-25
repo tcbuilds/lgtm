@@ -4,7 +4,6 @@
 //! when it is absent, as the gitleaks tests do. Failure modes use stand-ins.
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -57,10 +56,7 @@ impl Fixture {
                  echo run >> '{}'\n{body}\n",
                 log.display()
             );
-            fixture.home.write("bin/markdownlint", &script);
-            let tool = bin.join("markdownlint");
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700))
-                .expect("stand-in executable");
+            fixture.home.write_executable("bin/markdownlint", &script);
         }
         fixture.path = bin.to_str().expect("UTF-8 path").to_string();
         fixture

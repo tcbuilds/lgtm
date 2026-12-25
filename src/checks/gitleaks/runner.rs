@@ -87,7 +87,7 @@ pub(super) fn run_scan_with_deadline(
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return ScanOutcome::Unverified("gitleaks binary not found".to_string());
+            return ScanOutcome::MissingBinary;
         }
         Err(error) => {
             return ScanOutcome::Unverified(format!("could not start gitleaks ({error})"));

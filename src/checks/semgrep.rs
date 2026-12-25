@@ -255,7 +255,6 @@ fn sanitize(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Fixture {
@@ -278,12 +277,7 @@ mod tests {
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 1.2.3; exit 0; fi\n[ \"$1\" = scan ] || exit 9\n[ \"$2\" = --config ] || exit 9\n[ \"$4\" = --json ] || exit 9\n[ \"$5\" = --error ] || exit 9\n[ \"$6\" = --metrics ] || exit 9\n[ \"$7\" = off ] || exit 9\nprintf '%s' '{}'\nexit {exit}\n",
                 output.replace('\'', "'\\''")
             );
-            std::fs::write(&binary_path, script).expect("fake tool");
-            let mut permissions = std::fs::metadata(&binary_path)
-                .expect("metadata")
-                .permissions();
-            permissions.set_mode(0o700);
-            std::fs::set_permissions(&binary_path, permissions).expect("executable");
+            crate::test_executable::write_executable(&binary_path, &script);
             let source_path = directory.join("sample.py");
             std::fs::write(&source_path, "print('safe')\n").expect("source");
             Self {

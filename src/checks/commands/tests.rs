@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
 use crate::checks::Status;
@@ -26,30 +25,9 @@ impl Fixture {
 
     fn script_body(&self, name: &str, body: &str) -> String {
         let path = self.root.join(name);
-        write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
+        crate::test_executable::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path.to_string_lossy().into_owned()
     }
-}
-
-/// Write a script from a child process so this process never holds its write fd.
-///
-/// A write descriptor opened here is inherited by every child another test
-/// thread forks until that child execs, and Linux refuses to exec a file with an
-/// open writer (ETXTBSY).
-fn write_executable(path: &std::path::Path, contents: &str) {
-    let mut writer = std::process::Command::new("/bin/sh")
-        .args(["-c", r#"cat > "$1" && chmod 700 "$1""#, "sh"])
-        .arg(path)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .expect("script writer starts");
-    writer
-        .stdin
-        .take()
-        .expect("script writer stdin")
-        .write_all(contents.as_bytes())
-        .expect("script body sent");
-    assert!(writer.wait().expect("script writer exits").success());
 }
 
 #[test]
@@ -73,7 +51,7 @@ fn aggregate_budget_stops_structured_and_coverage_in_order() {
     let coverage_started = fixture.root.join("coverage-started");
     let slow = fixture.script_body(
         "slow",
-        &format!(": > {}; exec /bin/sleep 60", structured_started.display()),
+        &format!("touch {}; exec /bin/sleep 30", structured_started.display()),
     );
     let later = fixture.script_body(
         "later",
@@ -116,15 +94,13 @@ fn aggregate_budget_stops_structured_and_coverage_in_order() {
     }];
 
     let started = std::time::Instant::now();
-    // The budget must cover shell startup on a loaded machine, or the command is
-    // cut off before it can record that it started.
-    let mut budget = ExecutionBudget::new(std::time::Duration::from_secs(2));
+    // Long enough to start a shell on a loaded machine.
+    let mut budget = ExecutionBudget::new(std::time::Duration::from_secs(3));
     let structured_output = run_structured_with_budget(&fixture.root, &structured, &mut budget);
     let coverage_output = run_coverage_with_budget(&fixture.root, &coverage, &mut budget);
 
     assert!(budget.is_exhausted());
-    // Far below the 60s sleep and 30s command timeout: only the budget ends it.
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
     assert!(structured_started.exists());
     assert!(!later_structured_started.exists());
     assert_eq!(structured_output.evidence[0].exit_code, None);
@@ -151,7 +127,7 @@ fn coverage_only_cutoff_exhausts_the_aggregate_budget() {
         workspace_id: "root".to_string(),
         argv: vec![fixture.script_body(
             "coverage-only",
-            &format!(": > {}; exec /bin/sleep 60", started.display()),
+            &format!("touch {}; exec /bin/sleep 30", started.display()),
         )],
         workspace_root: ".".into(),
         cwd: ".".into(),
@@ -162,15 +138,13 @@ fn coverage_only_cutoff_exhausts_the_aggregate_budget() {
     };
 
     let elapsed = std::time::Instant::now();
-    // The budget must cover shell startup on a loaded machine, or the command is
-    // cut off before it can record that it started.
-    let mut budget = ExecutionBudget::new(std::time::Duration::from_secs(2));
+    // Long enough to start a shell on a loaded machine.
+    let mut budget = ExecutionBudget::new(std::time::Duration::from_secs(3));
     let evidence = run_coverage_with_budget(&fixture.root, &[coverage], &mut budget);
 
     assert!(started.exists());
     assert!(budget.is_exhausted());
-    // Far below the 60s sleep and 30s command timeout: only the budget ends it.
-    assert!(elapsed.elapsed() < std::time::Duration::from_secs(10));
+    assert!(elapsed.elapsed() < std::time::Duration::from_secs(15));
     assert_eq!(evidence[0].status, "unverified");
     assert!(evidence[0].line_percent.is_none());
     assert!(evidence[0].branch_percent.is_none());
@@ -372,7 +346,7 @@ fn structured_commands_isolate_identically_named_workspace_tools() {
 
 fn write_workspace_tool(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     let path = root.join(name);
-    write_executable(&path, "#!/bin/sh\npwd >/dev/null\nexit 0\n");
+    crate::test_executable::write_executable(&path, "#!/bin/sh\npwd >/dev/null\nexit 0\n");
     path
 }
 

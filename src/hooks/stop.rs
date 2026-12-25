@@ -15,7 +15,8 @@ use crate::checks::{EnforcementResult, Location, ResultEvidence, Status};
 use crate::checks::{commands, gitleaks, markdown, ruff, semgrep};
 use crate::policy::Severity;
 
-const CI_HEAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
+// Shared by the three Git spawns of one HEAD lookup on a loaded CI runner.
+const CI_HEAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PAYLOAD_BYTES: u64 = 1024 * 1024;
 const MAX_LEDGER_BYTES: u64 = 5 * 1024 * 1024;
 // Keep this in lockstep with PostToolUse rotation so Stop never parses an
@@ -625,14 +626,38 @@ fn capture_ci_commit(root: &Path, total_deadline: Option<Instant>) -> Option<Str
     let deadline = total_deadline.map_or(deadline, |total| deadline.min(total));
     // Missing Git, lookup failure, or unborn HEAD leaves commit null. The
     // workflow rejects missing provenance without changing check exit semantics.
-    super::shell_tracking::head_identity(root, deadline)
-        .ok()
-        .filter(|head| {
-            matches!(head.len(), 40 | 64)
-                && head
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
+    match lookup_ci_commit(root, deadline) {
+        Ok(commit) => Some(commit),
+        Err(reason) => {
+            // A failed diagnostic write must not change the check outcome.
+            let _ = writeln!(
+                std::io::stderr(),
+                "ci commit capture failed: entity=git_head reason={reason}"
+            );
+            None
+        }
+    }
+}
+
+/// Resolve HEAD to a commit id, or explain why none is available.
+fn lookup_ci_commit(root: &Path, deadline: Instant) -> Result<String, String> {
+    super::shell_tracking::head_identity(root, deadline).and_then(require_commit_id)
+}
+
+/// Accept only a full SHA-1 or SHA-256 id, without echoing a rejected value.
+fn require_commit_id(identity: String) -> Result<String, String> {
+    if identity.starts_with("unborn:") {
+        return Err("HEAD is unborn".to_string());
+    }
+    let is_full_id = matches!(identity.len(), 40 | 64)
+        && identity
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if is_full_id {
+        Ok(identity)
+    } else {
+        Err("HEAD is not a 40 or 64 character lowercase hex id".to_string())
+    }
 }
 
 fn deadline_expired(deadline: Option<Instant>) -> bool {
@@ -2343,6 +2368,48 @@ mod tests {
     impl Drop for TestTempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn ci_commit_lookup_explains_missing_commit() {
+        let root = TestTempDir::new("ci-commit");
+        let deadline = Instant::now() + CI_HEAD_LOOKUP_TIMEOUT;
+
+        assert_eq!(
+            lookup_ci_commit(&root.path, deadline),
+            Err("path is not a Git work tree".to_string())
+        );
+
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&root.path)
+            // Inherited Git locations would point init at a real repository.
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_COMMON_DIR")
+            .status()
+            .expect("git init runs");
+        assert!(status.success());
+
+        assert_eq!(
+            lookup_ci_commit(&root.path, deadline),
+            Err("HEAD is unborn".to_string())
+        );
+    }
+
+    #[test]
+    fn ci_commit_rejects_malformed_ids() {
+        for length in [40, 64] {
+            let id = "a".repeat(length);
+            assert_eq!(require_commit_id(id.clone()), Ok(id));
+        }
+        for malformed in ["a".repeat(41), "A".repeat(40), "g".repeat(40)] {
+            assert_eq!(
+                require_commit_id(malformed),
+                Err("HEAD is not a 40 or 64 character lowercase hex id".to_string())
+            );
         }
     }
 
@@ -4580,9 +4647,7 @@ mod tests {
         for (path, body) in [
             (
                 &active,
-                // A redirect marks the start without forking `touch`; the sleep
-                // outlasts the budget so the cutoff always lands on this command.
-                format!(": > {}; exec /bin/sleep 60", active_started.display()),
+                format!("touch {}; exec /bin/sleep 30", active_started.display()),
             ),
             (&later, format!("touch {}; exit 0", later_started.display())),
             (
@@ -4593,10 +4658,8 @@ mod tests {
                 ),
             ),
         ] {
-            std::fs::write(path, format!("{body}\n")).expect("script");
+            crate::test_executable::write_executable(path, &format!("#!/bin/sh\n{body}\n"));
         }
-        // The scripts run as `/bin/sh <path>`: executing a file this process just
-        // wrote can fail with ETXTBSY while another test thread is forking.
         std::fs::write(
             root.join(".lgtm/config.json"),
             serde_json::json!({
@@ -4608,7 +4671,7 @@ mod tests {
                     "root": ".",
                     "commands": [
                         {
-                            "argv": ["/bin/sh", active.to_string_lossy()],
+                            "argv": [active.to_string_lossy()],
                             "cwd": ".",
                             "timeout_seconds": 30,
                             "tier": "full",
@@ -4617,7 +4680,7 @@ mod tests {
                             "confidence": "high"
                         },
                         {
-                            "argv": ["/bin/sh", later.to_string_lossy()],
+                            "argv": [later.to_string_lossy()],
                             "cwd": ".",
                             "timeout_seconds": 30,
                             "tier": "full",
@@ -4627,7 +4690,7 @@ mod tests {
                         }
                     ],
                     "coverage": [{
-                        "argv": ["/bin/sh", coverage.to_string_lossy()],
+                        "argv": [coverage.to_string_lossy()],
                         "cwd": ".",
                         "timeout_seconds": 30,
                         "scope": "unit",
@@ -4650,17 +4713,19 @@ mod tests {
         });
         let mut input = std::io::Cursor::new(payload.to_string());
         let mut output = Vec::new();
-        // The budget clock starts before the first command is spawned, so it must
-        // cover shell startup on a loaded machine. At 100 ms the command was cut
-        // off before it could record that it had started.
+        // The budget must outlast starting a shell on a loaded machine, and the
+        // first command must outlast the budget.
+        let started = Instant::now();
         let code = run_inner_with_budget(
             &mut input,
             &mut output,
             &ClaudeAdapter,
             crate::adapter::HookEvent::Stop,
-            Duration::from_secs(5),
+            Duration::from_secs(3),
         )
         .expect("Stop runs");
+        // The first command sleeps for 30 seconds unless the budget stops it.
+        assert!(started.elapsed() < Duration::from_secs(15));
 
         assert_eq!(code, ExitCode::SUCCESS);
         let summary = String::from_utf8(output).expect("summary UTF-8");

@@ -32,13 +32,11 @@ fn encode_supervisor_bytes(bytes: &[u8]) -> String {
 }
 
 fn write_coverage_fixture(repo: &TempRepo, report: &str, line_threshold: u8, branch_threshold: u8) {
-    repo.write(
+    repo.write_executable(
         "bin/coverage",
         &format!("#!/bin/sh\nprintf '%s\n' '{report}'\n"),
     );
     let executable = repo.path().join("bin/coverage");
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-        .expect("coverage fixture executable");
     repo.write(
         ".lgtm/config.json",
         &json!({
@@ -66,10 +64,8 @@ fn write_coverage_fixture(repo: &TempRepo, report: &str, line_threshold: u8, bra
 }
 
 fn write_coverage_executable(repo: &TempRepo, relative: &str, report: &str) -> String {
-    repo.write(relative, &format!("#!/bin/sh\nprintf '%s\\n' '{report}'\n"));
+    repo.write_executable(relative, &format!("#!/bin/sh\nprintf '%s\\n' '{report}'\n"));
     let executable = repo.path().join(relative);
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-        .expect("coverage fixture executable");
     executable.to_string_lossy().into_owned()
 }
 
@@ -148,6 +144,8 @@ fn run_full_check_with_environment(
     command
         .args(["check", "--tier", "full"])
         .current_dir(repo.path())
+        // Fixtures are not Git repositories, so CI commit capture would write to stderr.
+        .env_remove("GITHUB_ACTIONS")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -199,10 +197,8 @@ fn projected_coverage_result<'a>(record: &'a Value, status: &str) -> &'a Value {
 fn failing_required_command_fails_explicit_check_and_records_full_evidence() {
     let repo = TempRepo::new();
     repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
-    repo.write("bin/required-check", "#!/bin/sh\nexit 7\n");
+    repo.write_executable("bin/required-check", "#!/bin/sh\nexit 7\n");
     let executable = repo.path().join("bin/required-check");
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture executable");
     repo.write(
         ".lgtm/config.json",
         &json!({
@@ -277,13 +273,11 @@ fn setsid_f_delayed_config_replacement_is_unverified_on_each_explicit_check() {
     };
     git(&["init", "-q"]);
     repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
-    repo.write(
+    repo.write_executable(
         "bin/escape-check",
         "#!/bin/sh\nprintf x >> \"$1\"\nsetsid -f /bin/sh -c 'sleep 1; cp \"$1\" \"$2\"; git -C \"$3\" add .lgtm/config.json' sh \"$2\" \"$3\" \"$4\" </dev/null >/dev/null 2>&1\nexit 0\n",
     );
     let command = repo.path().join("bin/escape-check");
-    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture executable");
     let marker = repo.path().join("escape-runs");
     let replacement_path = repo.path().join(".git/replacement-config.json");
     let config_path = repo.path().join(".lgtm/config.json");
@@ -363,13 +357,11 @@ fn setsid_f_delayed_config_replacement_is_unverified_on_each_explicit_check() {
 fn adopted_zombie_before_first_proc_scan_is_unverified_on_each_explicit_check() {
     let repo = TempRepo::new();
     repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
-    repo.write(
+    repo.write_executable(
         "bin/adopted-zombie-check",
         "#!/bin/sh\nsetsid -f /bin/sh -c 'printf x >> \"$1\"; sleep 0.05; exit 0' sh \"$1\" </dev/null >/dev/null 2>&1 &\nwhile [ ! -f \"$1\" ]; do sleep 0.01; done\nsleep 0.2\nexit 0\n",
     );
     let command = repo.path().join("bin/adopted-zombie-check");
-    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture executable");
     let marker = repo.path().join("adopted-zombie-runs");
     repo.write(
         ".lgtm/config.json",
@@ -548,13 +540,11 @@ fn timed_out_required_command_is_unverified_on_each_explicit_check() {
     let repo = TempRepo::new();
     repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
     let marker = repo.path().join("timeout-runs");
-    repo.write(
+    repo.write_executable(
         "bin/timeout-check",
         "#!/bin/sh\nprintf x >> \"$1\"\nsleep 2\n",
     );
     let command = repo.path().join("bin/timeout-check");
-    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture executable");
     repo.write(
         ".lgtm/config.json",
         &json!({
@@ -602,13 +592,11 @@ fn failed_coverage_threshold_fails_each_explicit_check() {
     let repo = TempRepo::new();
     repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
     let marker = repo.path().join("coverage-failure-runs");
-    repo.write(
+    repo.write_executable(
         "bin/coverage-check",
         "#!/bin/sh\nprintf x >> \"$1\"\necho 'line coverage: 50%'\n",
     );
     let coverage = repo.path().join("bin/coverage-check");
-    std::fs::set_permissions(&coverage, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture executable");
     repo.write(
         ".lgtm/config.json",
         &json!({
@@ -666,10 +654,8 @@ fn untrusted_config_stops_command_execution_until_trust_restored() {
     let repo = TempRepo::new();
     repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
     let marker = repo.path().join("trusted-config-runs");
-    repo.write("bin/required-check", "#!/bin/sh\nprintf x >> \"$1\"\n");
+    repo.write_executable("bin/required-check", "#!/bin/sh\nprintf x >> \"$1\"\n");
     let command = repo.path().join("bin/required-check");
-    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture executable");
     let config_path = repo.path().join(".lgtm/config.json");
     repo.write(
         ".lgtm/config.json",
@@ -731,12 +717,10 @@ fn explicit_cli_tier_runs_only_requested_commands() {
     let mut commands = Vec::new();
     for (name, tier) in [("fast", "fast"), ("targeted", "targeted"), ("full", "full")] {
         let script = repo.path().join(format!("bin/{name}"));
-        repo.write(
+        repo.write_executable(
             &format!("bin/{name}"),
             "#!/bin/sh\nprintf '%s\\n' \"$2\" >> \"$1\"\nexit 0\n",
         );
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-            .expect("fixture executable");
         commands.push(json!({
             "argv": [script.to_string_lossy(), marker.to_string_lossy(), name],
             "cwd": ".",
@@ -1151,21 +1135,14 @@ fn unparseable_coverage_is_unverified_and_does_not_fail_explicit_check() {
 #[test]
 fn nested_workspace_commands_and_coverage_use_repository_relative_effective_cwds() {
     let repo = TempRepo::new();
-    repo.write(
+    repo.write_executable(
         "workspace/src/required-check",
         "#!/bin/sh\ntouch command-marker\nexit 0\n",
     );
-    repo.write(
+    repo.write_executable(
         "workspace/tests/coverage-check",
         "#!/bin/sh\ntouch coverage-marker\necho 'line coverage: 100% branch coverage: 100%'\n",
     );
-    for path in [
-        repo.path().join("workspace/src/required-check"),
-        repo.path().join("workspace/tests/coverage-check"),
-    ] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .expect("nested fixture executable");
-    }
     repo.write("workspace/src/app.rs", "pub fn value() -> u8 { 1 }\n");
     repo.write(
         ".lgtm/config.json",
@@ -1222,15 +1199,10 @@ fn nested_workspace_commands_and_coverage_use_repository_relative_effective_cwds
 #[test]
 fn doctor_and_check_accept_parent_relative_executable_paths() {
     let repo = TempRepo::new();
-    repo.write(
+    repo.write_executable(
         "workspace/bin/check",
         "#!/bin/sh\ntouch ../relative-path-marker\nexit 0\n",
     );
-    std::fs::set_permissions(
-        repo.path().join("workspace/bin/check"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("parent-relative executable fixture");
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -1331,13 +1303,11 @@ fn doctor_accepts_final_symlinks_for_absolute_and_coverage_paths() {
 #[test]
 fn replacing_cwd_during_command_is_unverified_on_explicit_check() {
     let repo = TempRepo::new();
-    repo.write(
+    repo.write_executable(
         "workspace/checks/check",
         "#!/bin/sh\nset -eu\ncurrent=$(pwd)\nparent=$(dirname \"$current\")\nmv \"$current\" \"$parent/checks-old\"\nmkdir \"$parent/checks\"\nprintf x > \"$parent/postrun-runs\"\n",
     );
     let command = repo.path().join("workspace/checks/check");
-    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700))
-        .expect("post-run command executable");
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -1375,15 +1345,10 @@ fn replacing_nested_cwd_with_symlink_blocks_outside_command_execution() {
     let _ = std::fs::remove_dir_all(&outside);
     std::fs::create_dir(&outside).expect("outside fixture");
     std::fs::create_dir_all(repo.path().join("workspace/checks")).expect("nested cwd fixture");
-    repo.write(
+    repo.write_executable(
         "workspace/bin/check",
         "#!/bin/sh\nprintf x > ../command-runs\nexit 0\n",
     );
-    std::fs::set_permissions(
-        repo.path().join("workspace/bin/check"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("reuse executable fixture");
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     let executable = repo.path().join("workspace/bin/check");
     repo.write(
@@ -1433,21 +1398,14 @@ fn replacing_nested_cwds_forces_fresh_command_and_coverage_results() {
     for path in ["workspace/checks", "workspace/coverage"] {
         std::fs::create_dir_all(repo.path().join(path)).expect("nested cwd fixture");
     }
-    repo.write(
+    repo.write_executable(
         "workspace/checks/check",
         "#!/bin/sh\nprintf x >> ../command-runs\nexit 0\n",
     );
-    repo.write(
+    repo.write_executable(
         "workspace/coverage/coverage",
         "#!/bin/sh\nprintf x >> ../coverage-runs\necho 'line coverage: 100% branch coverage: 100%'\nexit 0\n",
     );
-    for path in [
-        repo.path().join("workspace/checks/check"),
-        repo.path().join("workspace/coverage/coverage"),
-    ] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .expect("initial cwd executable");
-    }
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -1482,18 +1440,11 @@ fn replacing_nested_cwds_forces_fresh_command_and_coverage_results() {
     for path in ["workspace/checks", "workspace/coverage"] {
         std::fs::create_dir_all(repo.path().join(path)).expect("replacement cwd");
     }
-    repo.write("workspace/checks/check", "#!/bin/sh\nexit 7\n");
-    repo.write(
+    repo.write_executable("workspace/checks/check", "#!/bin/sh\nexit 7\n");
+    repo.write_executable(
         "workspace/coverage/coverage",
         "#!/bin/sh\necho 'line coverage: 0% branch coverage: 0%'\nexit 7\n",
     );
-    for path in [
-        repo.path().join("workspace/checks/check"),
-        repo.path().join("workspace/coverage/coverage"),
-    ] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .expect("replacement cwd executable");
-    }
 
     let second = run_full_check(&repo);
     assert_eq!(second.status.code(), Some(2));
@@ -1532,15 +1483,10 @@ fn replacing_nested_cwds_forces_fresh_command_and_coverage_results() {
 fn replacing_only_command_cwd_forces_fresh_command_evidence() {
     let repo = TempRepo::new();
     std::fs::create_dir_all(repo.path().join("workspace/checks")).expect("nested cwd fixture");
-    repo.write(
+    repo.write_executable(
         "workspace/checks/check",
         "#!/bin/sh\nprintf x >> ../command-runs\nexit 0\n",
     );
-    std::fs::set_permissions(
-        repo.path().join("workspace/checks/check"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("command fixture executable");
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -1566,12 +1512,7 @@ fn replacing_only_command_cwd_forces_fresh_command_evidence() {
     )
     .expect("rename command cwd");
     std::fs::create_dir_all(repo.path().join("workspace/checks")).expect("replacement cwd");
-    repo.write("workspace/checks/check", "#!/bin/sh\nexit 7\n");
-    std::fs::set_permissions(
-        repo.path().join("workspace/checks/check"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("replacement executable");
+    repo.write_executable("workspace/checks/check", "#!/bin/sh\nexit 7\n");
 
     let second = run_full_check(&repo);
     assert_eq!(second.status.code(), Some(2));
@@ -1595,15 +1536,10 @@ fn replacing_only_coverage_cwd_forces_fresh_coverage_evidence() {
     let repo = TempRepo::new();
     std::fs::create_dir_all(repo.path().join("workspace/coverage"))
         .expect("nested coverage cwd fixture");
-    repo.write(
+    repo.write_executable(
         "workspace/coverage/coverage",
         "#!/bin/sh\nprintf x >> ../coverage-runs\necho 'line coverage: 100% branch coverage: 100%'\nexit 0\n",
     );
-    std::fs::set_permissions(
-        repo.path().join("workspace/coverage/coverage"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("coverage fixture executable");
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -1628,15 +1564,10 @@ fn replacing_only_coverage_cwd_forces_fresh_coverage_evidence() {
     )
     .expect("rename coverage cwd");
     std::fs::create_dir_all(repo.path().join("workspace/coverage")).expect("replacement cwd");
-    repo.write(
+    repo.write_executable(
         "workspace/coverage/coverage",
         "#!/bin/sh\necho 'line coverage: 0% branch coverage: 0%'\nexit 7\n",
     );
-    std::fs::set_permissions(
-        repo.path().join("workspace/coverage/coverage"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("replacement coverage executable");
 
     let second = run_full_check(&repo);
     assert!(
@@ -1663,15 +1594,10 @@ fn doctor_and_check_accept_long_relative_executable_paths() {
     let repo = TempRepo::new();
     let components: Vec<String> = (0..129).map(|index| format!("d{index}")).collect();
     let executable = format!("{}/check", components.join("/"));
-    repo.write(
+    repo.write_executable(
         &format!("workspace/{executable}"),
         "#!/bin/sh\nprintf x >> ../long-command-runs\nexit 0\n",
     );
-    std::fs::set_permissions(
-        repo.path().join(format!("workspace/{executable}")),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("long executable permissions");
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -1707,16 +1633,10 @@ fn non_utf8_path_survives_doctor_and_explicit_check_execution() {
     let path_component = OsString::from_vec(b"non-utf8-bin-\xff".to_vec());
     let path_directory = repo.path().join(&path_component);
     std::fs::create_dir_all(&path_directory).expect("non-UTF-8 PATH directory");
-    std::fs::write(
-        path_directory.join("check"),
+    common::write_executable(
+        &path_directory.join("check"),
         "#!/bin/sh\nprintf '%s' \"$HOME\" > non-utf8-home-marker\nprintf x > non-utf8-path-marker\nexit 0\n",
-    )
-    .expect("non-UTF-8 PATH executable");
-    std::fs::set_permissions(
-        path_directory.join("check"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("non-UTF-8 PATH executable permissions");
+    );
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -1762,15 +1682,10 @@ fn non_utf8_ci_survives_doctor_and_explicit_check_execution() {
     let ci = OsString::from_vec(b"ci-value-\xfe".to_vec());
     let path_directory = repo.path().join("workspace/bin");
     std::fs::create_dir_all(&path_directory).expect("CI PATH directory");
-    repo.write(
+    repo.write_executable(
         "workspace/bin/check",
         "#!/bin/sh\nprintf '%s' \"$CI\" > ci-marker\nexit 0\n",
     );
-    std::fs::set_permissions(
-        path_directory.join("check"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("CI executable permissions");
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -1819,22 +1734,14 @@ fn workspace_selector_reruns_only_selected_workspace_evidence() {
     let other_command_marker = repo.path().join("other-command-runs");
     let other_coverage_marker = repo.path().join("other-coverage-runs");
     for root in ["app", "app2"] {
-        repo.write(
+        repo.write_executable(
             &format!("workspace/{root}/checks/check"),
             "#!/bin/sh\nprintf x >> \"$1\"\nexit 0\n",
         );
-        repo.write(
+        repo.write_executable(
             &format!("workspace/{root}/coverage/report"),
             "#!/bin/sh\nprintf x >> \"$1\"\necho 'line coverage: 100% branch coverage: 100%'\n",
         );
-        for path in [
-            repo.path().join(format!("workspace/{root}/checks/check")),
-            repo.path()
-                .join(format!("workspace/{root}/coverage/report")),
-        ] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                .expect("sibling fixture executable");
-        }
     }
     repo.write(
         ".lgtm/config.json",
@@ -2045,15 +1952,10 @@ fn searchable_only_cwd_passes_doctor_and_explicit_check() {
 #[test]
 fn config_doctor_accepts_executable_symlink_runtime_can_run() {
     let repo = TempRepo::new();
-    repo.write(
+    repo.write_executable(
         "workspace/src/real-tool",
         "#!/bin/sh\ntouch runtime-marker\nexit 0\n",
     );
-    std::fs::set_permissions(
-        repo.path().join("workspace/src/real-tool"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("doctor executable fixture");
     std::os::unix::fs::symlink(
         repo.path().join("workspace/src/real-tool"),
         repo.path().join("workspace/src/tool"),
@@ -2137,21 +2039,14 @@ fn config_doctor_rejects_absolute_and_bare_commands_with_symlinked_cwd() {
 #[test]
 fn doctor_and_check_resolve_relative_path_from_effective_cwd() {
     let repo = TempRepo::new();
-    repo.write(
+    repo.write_executable(
         "workspace/tests/bin/check",
         "#!/bin/sh\nprintf nested > ../relative-path-marker\nexit 0\n",
     );
-    repo.write(
+    repo.write_executable(
         "bin/check",
         "#!/bin/sh\nprintf decoy > decoy-marker\nexit 0\n",
     );
-    for path in [
-        repo.path().join("workspace/tests/bin/check"),
-        repo.path().join("bin/check"),
-    ] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .expect("relative PATH executable permissions");
-    }
     repo.write("workspace/src/app.rs", "fn app() {}\n");
     repo.write(
         ".lgtm/config.json",
@@ -2771,6 +2666,8 @@ fn run_deadline_full_check(repo: &TempRepo) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["check", "--tier", "full"])
         .current_dir(repo.path())
+        // Fixtures are not Git repositories, so CI commit capture would write to stderr.
+        .env_remove("GITHUB_ACTIONS")
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(create("stdout"))
@@ -2803,13 +2700,11 @@ fn run_deadline_full_check(repo: &TempRepo) -> Output {
 fn required_command_repo(exit_code: u8) -> TempRepo {
     let repo = TempRepo::new();
     repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
-    repo.write(
+    repo.write_executable(
         "bin/required-check",
         &format!("#!/bin/sh\nprintf x >> \"$1\"\nexit {exit_code}\n"),
     );
     let executable = repo.path().join("bin/required-check");
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture executable");
     repo.write(
         ".lgtm/config.json",
         &json!({

@@ -1433,8 +1433,6 @@ fn marksman_route() -> serde_json::Value {
 // `marksman` optional, so the result does not depend on this machine.
 #[cfg(unix)]
 fn tool_path(with_marksman: bool) -> TempRepo {
-    use std::os::unix::fs::PermissionsExt;
-
     let shipped: serde_json::Value =
         serde_json::from_str(include_str!("../templates/pi/pi-lsp.json")).expect("LSP template");
     let bin = TempRepo::new();
@@ -1443,9 +1441,7 @@ fn tool_path(with_marksman: bool) -> TempRepo {
             continue;
         }
         let program = server["command"][0].as_str().expect("program");
-        bin.write(program, "#!/bin/sh\n");
-        let executable = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(bin.path().join(program), executable).expect("chmod");
+        bin.write_executable(program, "#!/bin/sh\n");
     }
     bin
 }
@@ -1465,14 +1461,10 @@ fn init_pi_with_path(repo: &TempRepo, bin: &TempRepo) {
 #[cfg(unix)]
 #[test]
 fn pi_init_routes_only_installed_servers_and_adds_later_installs() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TempRepo::new();
     let bin = TempRepo::new();
     let install = |program: &str| {
-        bin.write(program, "#!/bin/sh\n");
-        let executable = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(bin.path().join(program), executable).expect("chmod");
+        bin.write_executable(program, "#!/bin/sh\n");
     };
     let routed = || {
         let lsp = repo.read_json(".pi/pi-lsp.json");

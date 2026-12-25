@@ -4,6 +4,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "config.rs"]
+mod config;
 #[path = "report.rs"]
 pub(crate) mod report;
 #[path = "repository.rs"]
@@ -13,97 +15,203 @@ mod result;
 #[path = "runner.rs"]
 pub(crate) mod runner;
 
-use report::{ReportDir, ScanOutcome};
+use report::{MISSING_BINARY_REASON, ReportDir, ScanOutcome};
 use repository::{Repository, readable_files};
-use result::{failed, passed, passed_with_version, unverified};
-use runner::{run_captured, run_scan_with_deadline};
+use result::{
+    NO_RULES_REASON, SPENT_REASON, failed, mark_incomplete, mark_skipped, no_rules, passed,
+    passed_with_version, unverified,
+};
+use runner::run_scan_with_deadline;
 
 const GITLEAKS_BIN: &str = "gitleaks";
-const FILE_SCAN_LIMIT: Duration = Duration::from_secs(30);
+const FILE_TIMEOUT: Duration = Duration::from_secs(30);
+const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT_AFTER_A_HANG: Duration = Duration::from_secs(5);
+/// Time that failed attempts, the version probe included, may use in total. Kept
+/// short because a hook host that kills lgtm loses the findings; the limit that
+/// Claude Code applies to these hooks has not been verified.
+const FAILED_SCAN_ALLOWANCE: Duration = Duration::from_secs(45);
+pub const NO_RULES_REMEDIATION: &str = "add `[extend]` with `useDefault = true` to .gitleaks.toml";
+
+/// True when the config that scans started in `directory` use would leave
+/// gitleaks no rules. A root or config that cannot be resolved returns `false`.
+pub fn repository_config_loads_no_rules(directory: &Path) -> bool {
+    directory
+        .to_str()
+        .and_then(|cwd| crate::hooks::root::resolve(Some(cwd)).ok())
+        .and_then(|root| Repository::resolve(&root).ok())
+        .is_some_and(|repository| repository.is_rule_free())
+}
 
 /// Scan `files` using the `.gitleaks.toml` and `.gitleaksignore` of `root`.
 ///
 /// A `root` without its own config inside a Git repository uses the files of the
 /// Git root instead. Files inside that directory are matched against allowlist
 /// paths and ignore entries relative to it; files outside it are scanned without
-/// either. A file that cannot be scanned never hides findings in the others, and
-/// makes an otherwise clean result unverified. `None` limits each file to 30
-/// seconds and stops at the first that times out; `Some` bounds the whole scan.
+/// either. A config that loads no rules leaves the files inside unscanned. An
+/// unusable root or config makes the whole result unverified.
+///
+/// A file that cannot be scanned never hides findings in the others, and makes
+/// an otherwise clean result unverified. Each file is limited to 30 seconds, or
+/// 5 after one has timed out, and failed attempts share 45 seconds, after which
+/// the remaining files are skipped. `deadline` also bounds the whole scan.
 pub fn scan_in_root(
     root: &Path,
     files: &[String],
     deadline: Option<Instant>,
 ) -> crate::checks::EnforcementResult {
-    scan_files(GITLEAKS_BIN, root, files, deadline, FILE_SCAN_LIMIT)
+    scan_files(GITLEAKS_BIN, root, files, ScanBudget::new(deadline))
 }
 
 pub fn installed_version() -> Option<String> {
-    tool_version(GITLEAKS_BIN)
+    tool_version_until(GITLEAKS_BIN, deadline_after(VERSION_TIMEOUT))
 }
 
 fn scan_files(
     binary: &str,
     root: &Path,
     files: &[String],
-    deadline: Option<Instant>,
-    file_limit: Duration,
+    mut budget: ScanBudget,
 ) -> crate::checks::EnforcementResult {
-    // `unscanned` keeps the first reason any existing file was not scanned.
-    let (existing, mut unscanned) = readable_files(files);
+    let (existing, refusal) = readable_files(files);
     if existing.is_empty() {
-        return unscanned.map_or_else(passed, |reason| unverified(reason, None));
+        return refusal.map_or_else(passed, |reason| unverified(reason, None));
     }
-    let version = match deadline {
-        Some(deadline) => tool_version_until(binary, deadline),
-        None => tool_version(binary),
-    };
+    let version = budget.probe_version(binary);
     let repository = match Repository::resolve(root) {
         Ok(repository) => repository,
         Err(reason) => return unverified(reason, version),
     };
-    let mut aggregated = Vec::new();
-    for file in existing {
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            unscanned
-                .get_or_insert_with(|| "gitleaks scan exceeded its enclosing deadline".to_string());
-            break;
+    let scans = existing
+        .into_iter()
+        .map(|file| budget.run(|deadline| run_gitleaks(binary, &repository, file, deadline)));
+    // A refused file leads, so that it is reported like any other unscanned one.
+    let refused = refusal.map(ScanOutcome::Unverified);
+    conclude(refused.into_iter().chain(scans), version)
+}
+
+/// Time limits shared by the version probe and the files of one scan.
+///
+/// Attempts that fail (a crash or a hang) cost at most `failure_allowance` in
+/// total, plus the time to kill and clean up each process. Once it is spent the
+/// remaining files are skipped. Successful scans are not charged, but each is
+/// limited to what is left. After a file scan times out, later files get at most
+/// `after_hang`, so a healthy file that needs longer is reported as unscanned.
+/// A slow version probe is charged but shortens no file: a loaded machine alone
+/// can cause it.
+struct ScanBudget {
+    enclosing: Option<Instant>,
+    per_file: Duration,
+    after_hang: Duration,
+    version_probe: Duration,
+    failure_allowance: Duration,
+    hung: bool,
+}
+
+impl ScanBudget {
+    fn new(enclosing: Option<Instant>) -> Self {
+        Self {
+            enclosing,
+            per_file: FILE_TIMEOUT,
+            after_hang: TIMEOUT_AFTER_A_HANG,
+            version_probe: VERSION_TIMEOUT,
+            failure_allowance: FAILED_SCAN_ALLOWANCE,
+            hung: false,
         }
-        let limit = deadline.unwrap_or_else(|| deadline_after(file_limit));
-        match run_gitleaks(binary, &repository, file, limit) {
+    }
+
+    fn probe_version(&mut self, binary: &str) -> Option<String> {
+        let started = Instant::now();
+        let deadline = self.deadline_within(self.version_probe);
+        let version = tool_version_until(binary, deadline);
+        if version.is_none() {
+            self.charge(started);
+        }
+        version
+    }
+
+    /// Scan one file under its own deadline.
+    fn run(&mut self, scan: impl FnOnce(Instant) -> ScanOutcome) -> ScanOutcome {
+        let started = Instant::now();
+        if self.enclosing.is_some_and(|deadline| started >= deadline) {
+            let reason = "gitleaks scan exceeded its enclosing deadline";
+            return ScanOutcome::Unverified(reason.to_string());
+        }
+        if self.failure_allowance.is_zero() {
+            return ScanOutcome::Skipped;
+        }
+        let limit = if self.hung {
+            self.per_file.min(self.after_hang)
+        } else {
+            self.per_file
+        };
+        let deadline = self.deadline_within(limit);
+        let outcome = scan(deadline);
+        if matches!(outcome, ScanOutcome::Unverified(_)) {
+            // A failure that reached its deadline was a hang.
+            self.hung |= Instant::now() >= deadline;
+            self.charge(started);
+        }
+        outcome
+    }
+
+    fn deadline_within(&self, limit: Duration) -> Instant {
+        let own = deadline_after(limit.min(self.failure_allowance));
+        self.enclosing.map_or(own, |deadline| own.min(deadline))
+    }
+
+    fn charge(&mut self, started: Instant) {
+        self.failure_allowance = self.failure_allowance.saturating_sub(started.elapsed());
+    }
+}
+
+/// Combine lazily scanned files. Findings outrank a file that could not be
+/// scanned, which outranks one skipped for a rule-free config, in any order.
+/// A missing binary ends the scan: no later file could be scanned either.
+fn conclude(
+    outcomes: impl Iterator<Item = ScanOutcome>,
+    version: Option<String>,
+) -> crate::checks::EnforcementResult {
+    let mut aggregated = Vec::new();
+    let mut unscanned = None;
+    let mut rule_free = false;
+    let mut skipped = false;
+    for outcome in outcomes {
+        match outcome {
             ScanOutcome::Findings(findings) => aggregated.extend(findings),
+            ScanOutcome::NoRules => rule_free = true,
             ScanOutcome::Unverified(reason) => {
                 unscanned.get_or_insert(reason);
-                // A run that used its whole limit would likely do so again.
-                if Instant::now() >= limit {
-                    break;
-                }
+            }
+            ScanOutcome::MissingBinary => {
+                unscanned.get_or_insert_with(|| MISSING_BINARY_REASON.to_string());
+                break;
+            }
+            ScanOutcome::Skipped => {
+                skipped = true;
+                unscanned.get_or_insert_with(|| SPENT_REASON.to_string());
             }
         }
     }
-    if aggregated.is_empty() {
-        return match unscanned {
-            Some(reason) => unverified(reason, version),
-            None => passed_with_version(version),
-        };
-    }
-    let mut result = failed(&aggregated, version);
-    if let Some(reason) = unscanned {
-        let note = format!(" Some files were not scanned ({reason}).");
-        result.message.push_str(&note);
+    let mut result = if !aggregated.is_empty() {
+        let mut result = failed(&aggregated, version);
+        if let Some(reason) = unscanned.or(rule_free.then(|| NO_RULES_REASON.to_string())) {
+            mark_incomplete(&mut result, &reason);
+        }
+        result
+    } else if let Some(reason) = unscanned {
+        unverified(reason, version)
+    } else if !rule_free {
+        passed_with_version(version)
+    } else if version.is_none() {
+        unverified(MISSING_BINARY_REASON.to_string(), version)
+    } else {
+        no_rules(version)
+    };
+    if skipped {
+        mark_skipped(&mut result);
     }
     result
-}
-
-fn tool_version(binary: &str) -> Option<String> {
-    let mut command = Command::new(binary);
-    command.arg("version").stdin(Stdio::null());
-    let (code, stdout) = run_captured(command)?;
-    if code != Some(0) {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&stdout);
-    let version = raw.trim();
-    (!version.is_empty()).then(|| format!("gitleaks {version}"))
 }
 
 fn run_gitleaks(
@@ -112,6 +220,9 @@ fn run_gitleaks(
     file: &str,
     deadline: Instant,
 ) -> ScanOutcome {
+    if repository.leaves_without_rules(file) {
+        return ScanOutcome::NoRules;
+    }
     let report_dir = match ReportDir::create() {
         Ok(directory) => directory,
         Err(reason) => return ScanOutcome::Unverified(reason),
@@ -169,222 +280,9 @@ fn deadline_after(duration: Duration) -> Instant {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::repository::{CONFIG_FILE, IGNORE_FILE};
-    use super::*;
-    use crate::checks::{EnforcementResult, Status};
-    use crate::test_support::run_in_isolated_process;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
+#[path = "api_tests.rs"]
+mod tests;
 
-    // The fake binary is written and executed, so each test needs its own
-    // process to avoid another thread holding the file open for writing.
-    fn isolated(name: &str, body: impl FnOnce()) {
-        run_in_isolated_process(&format!("checks::gitleaks::tests::{name}"), body);
-    }
-
-    #[test]
-    fn no_existing_files_passes() {
-        let result = scan_in_root(
-            &std::env::temp_dir(),
-            &["/nonexistent/lgtm/does/not/exist.py".to_string()],
-            None,
-        );
-        assert_eq!(result.status, Status::Passed);
-    }
-
-    // Stands in for gitleaks: logs each `detect` working directory and argument
-    // list, then behaves as the `--source` name asks, by default with a finding.
-    const FAKE_GITLEAKS: &str = r#"#!/bin/sh
-[ "$1" = version ] && { echo 0.0.0; exit 0; }
-{ pwd -P; printf '%s\n' "$@"; } >> "$0.log"
-while [ $# -gt 0 ]; do
-  case "$1" in --report-path) report=$2 ;; --source) source=$2 ;; esac
-  shift
-done
-case "$source" in *clean*) exit 0 ;; *broken*) exit 1 ;; *slow*) exec sleep 20 ;; esac
-printf '[{"RuleID":"marker","Description":"m","File":"%s","StartLine":1}]' "$source" > "$report"
-exit 2
-"#;
-
-    struct Fixture {
-        base: PathBuf,
-        root: PathBuf,
-        binary: PathBuf,
-    }
-
-    impl Fixture {
-        fn new(label: &str) -> Self {
-            let base =
-                std::env::temp_dir().join(format!("lgtm-gitleaks-{label}-{}", std::process::id()));
-            std::fs::create_dir_all(base.join("repo/sub")).expect("repository created");
-            let base = base.canonicalize().expect("base resolves");
-            let binary = base.join("fake-gitleaks");
-            std::fs::write(&binary, FAKE_GITLEAKS).expect("fake written");
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-                .expect("fake executable");
-            let root = base.join("repo");
-            Self { base, root, binary }
-        }
-
-        // The content doubles as a config that declares rules.
-        fn file(&self, relative: &str) -> String {
-            let path = self.base.join(relative);
-            std::fs::write(&path, "[[rules]]\n").expect("file written");
-            path.to_string_lossy().into_owned()
-        }
-
-        fn scan(&self, root: &Path, file: &str) -> EnforcementResult {
-            let binary = self.binary.to_string_lossy();
-            scan_files(&binary, root, &[file.to_string()], None, FILE_SCAN_LIMIT)
-        }
-
-        fn invocation(&self) -> Vec<String> {
-            let log = self.base.join("fake-gitleaks.log");
-            let lines = std::fs::read_to_string(&log).unwrap_or_default();
-            std::fs::remove_file(log).ok();
-            lines.lines().map(str::to_string).collect()
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.base);
-        }
-    }
-
-    fn value_of<'a>(invocation: &'a [String], flag: &str) -> Option<&'a str> {
-        let index = invocation.iter().position(|argument| argument == flag)?;
-        invocation.get(index + 1).map(String::as_str)
-    }
-
-    fn text(path: &Path) -> Option<&str> {
-        path.to_str()
-    }
-
-    #[test]
-    fn inside_is_relative() {
-        isolated("inside_is_relative", || {
-            let fixture = Fixture::new("inside");
-            fixture.file("repo/sub/c.txt");
-            let shared = fixture.file("shared.toml");
-            symlink(shared, fixture.root.join(CONFIG_FILE)).expect("config linked");
-            let link = fixture.base.join("link");
-            symlink(&fixture.root, &link).expect("root linked");
-            let file = link.join("sub/c.txt").to_string_lossy().into_owned();
-
-            let result = fixture.scan(&link, &file);
-
-            assert_eq!(result.status, Status::Failed);
-            assert_eq!(result.locations[0].file, file);
-            let run = fixture.invocation();
-            assert_eq!(Some(run[0].as_str()), text(&fixture.root));
-            assert_eq!(value_of(&run, "--source"), Some("sub/c.txt"));
-            let config = fixture.root.join(CONFIG_FILE);
-            assert_eq!(value_of(&run, "--config"), text(&config));
-        });
-    }
-
-    #[test]
-    fn outside_is_bare() {
-        isolated("outside_is_bare", || {
-            let fixture = Fixture::new("outside");
-            fixture.file("repo/.gitleaks.toml");
-            // A directory is not a usable ignore file.
-            std::fs::create_dir(fixture.root.join(IGNORE_FILE)).expect("directory");
-            for (name, source) in [("outside.txt", None), ("repo/sub/c.txt", Some("sub/c.txt"))] {
-                let file = fixture.file(name);
-
-                let result = fixture.scan(&fixture.root, &file);
-
-                assert_eq!(result.locations[0].file, file);
-                let run = fixture.invocation();
-                assert_eq!(value_of(&run, "--source"), Some(source.unwrap_or(&file)));
-                assert_eq!(value_of(&run, "--config").is_some(), source.is_some());
-                let ignore = value_of(&run, "--gitleaks-ignore-path").expect("ignore path");
-                assert!(!Path::new(ignore).exists() && Path::new(ignore).is_absolute());
-            }
-        });
-    }
-
-    #[test]
-    fn unusable_is_unverified() {
-        isolated("unusable_is_unverified", || {
-            let fixture = Fixture::new("unusable");
-            let file = fixture.file("repo/sub/c.txt");
-            let config = fixture.root.join(CONFIG_FILE);
-            let assert_rejected = |root: &Path, reason: &str| {
-                let result = fixture.scan(root, &file);
-                assert_eq!(result.status, Status::Unverified, "{reason}");
-                assert!(result.message.contains(reason), "{}", result.message);
-                assert!(fixture.invocation().is_empty(), "scan ran: {reason}");
-            };
-
-            symlink(fixture.base.join("missing"), &config).expect("dangling link");
-            assert_rejected(&fixture.root, ".gitleaks.toml could not be resolved");
-            std::fs::remove_file(&config).expect("removed");
-
-            assert_rejected(&fixture.base.join("missing"), "repository root");
-        });
-    }
-
-    #[test]
-    fn unscannable_files_never_hide_findings() {
-        isolated("unscannable_files_never_hide_findings", || {
-            let fixture = Fixture::new("partial");
-            let [found, clean, broken, locked] = ["found", "clean", "broken", "locked"]
-                .map(|name| fixture.file(&format!("repo/sub/{name}.txt")));
-            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
-                .expect("unreadable");
-            let binary = fixture.binary.to_string_lossy();
-            let mut cases = vec![
-                ([&broken, &found], Status::Failed, "status 1"),
-                ([&broken, &clean], Status::Unverified, "status 1"),
-            ];
-            // A privileged user can open the file regardless of its mode.
-            if std::fs::File::open(&locked).is_err() {
-                let reason = "locked.txt is not readable";
-                cases.push(([&locked, &found], Status::Failed, reason));
-                cases.push(([&found, &locked], Status::Failed, reason));
-                cases.push(([&locked, &clean], Status::Unverified, reason));
-            }
-            for (files, status, reason) in cases {
-                let files = files.map(String::clone);
-
-                let result = scan_files(&binary, &fixture.root, &files, None, FILE_SCAN_LIMIT);
-
-                assert_eq!(result.status, status, "{files:?}");
-                assert!(result.message.contains(reason), "{}", result.message);
-            }
-        });
-    }
-
-    #[test]
-    fn deadlines_bound_the_scan() {
-        isolated("deadlines_bound_the_scan", || {
-            let fixture = Fixture::new("deadline");
-            let files = ["a", "b"].map(|name| fixture.file(&format!("repo/sub/slow-{name}")));
-            let binary = fixture.binary.to_string_lossy();
-            let limit = Duration::from_secs(2);
-            let scan = |deadline| scan_files(&binary, &fixture.root, &files, deadline, limit);
-
-            let expired = scan(Some(Instant::now()));
-
-            assert_eq!(expired.status, Status::Unverified);
-            assert!(expired.message.contains("enclosing deadline"));
-            assert!(fixture.invocation().is_empty(), "scan ran");
-
-            // Both the per-file and the enclosing limit stop after one hang.
-            for enclosing in [false, true] {
-                let deadline = enclosing.then(|| deadline_after(limit));
-                let started = Instant::now();
-
-                assert_eq!(scan(deadline).status, Status::Unverified);
-
-                assert!(started.elapsed() < limit * 3);
-                let runs = fixture.invocation();
-                assert_eq!(runs.iter().filter(|line| *line == "detect").count(), 1);
-            }
-        });
-    }
-}
+#[cfg(test)]
+#[path = "scan_tests.rs"]
+mod scan_tests;

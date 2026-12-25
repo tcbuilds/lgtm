@@ -235,12 +235,9 @@ mod tests {
         run_in_isolated_process(
             "checks::markdown::run::tests::a_hung_tool_is_unverified_at_the_deadline",
             || {
-                use std::os::unix::fs::PermissionsExt;
                 let directory = ReportDir::create().expect("private directory");
                 let tool = directory.report_path().with_file_name("markdownlint");
-                std::fs::write(&tool, "#!/bin/sh\nexec /bin/sleep 120\n").expect("stand-in");
-                std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700))
-                    .expect("stand-in executable");
+                crate::test_executable::write_executable(&tool, "#!/bin/sh\nexec /bin/sleep 120\n");
                 let root = tool.parent().expect("stand-in directory");
                 let started = Instant::now();
                 let outcome = lint(

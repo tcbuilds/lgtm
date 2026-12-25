@@ -1,35 +1,13 @@
-use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-
-/// Write a script from a child process so this process never holds its write fd.
-///
-/// A write descriptor opened here is inherited by every child another test
-/// thread forks until that child execs, and Linux refuses to exec a file with an
-/// open writer (ETXTBSY).
-fn write_executable(path: &std::path::Path, contents: &str) {
-    let mut writer = Command::new("/bin/sh")
-        .args(["-c", r#"cat > "$1" && chmod 700 "$1""#, "sh"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("script writer starts");
-    writer
-        .stdin
-        .take()
-        .expect("script writer stdin")
-        .write_all(contents.as_bytes())
-        .expect("script body sent");
-    assert!(writer.wait().expect("script writer exits").success());
-}
 
 fn fake_ruff(body: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
     let path =
         std::env::temp_dir().join(format!("lgtm-fake-ruff-{}-{sequence}", std::process::id()));
-    write_executable(
+    crate::test_executable::write_executable(
         &path,
         &format!(
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\n{body}\n"

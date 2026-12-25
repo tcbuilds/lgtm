@@ -531,8 +531,6 @@ fn committed_pi_repo() -> TempRepo {
 /// An initialized Pi repository that has no commit yet.
 #[cfg(unix)]
 fn unborn_pi_repo(object_format: &str) -> TempRepo {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TempRepo::new();
     git(
         &repo,
@@ -556,7 +554,7 @@ fn unborn_pi_repo(object_format: &str) -> TempRepo {
         ".gitignore",
         &format!("{ignored}\n.lgtm/evidence/\n.local/\nbin/\n"),
     );
-    repo.write(
+    repo.write_executable(
         "bin/gitleaks",
         r#"#!/bin/sh
 if [ "$1" = "version" ]; then echo "test-1.0"; exit 0; fi
@@ -568,11 +566,6 @@ while [ "$#" -gt 0 ]; do
 done
 "#,
     );
-    std::fs::set_permissions(
-        repo.path().join("bin/gitleaks"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .expect("fake scanner is executable");
     repo
 }
 

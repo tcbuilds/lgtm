@@ -2,8 +2,7 @@
 
 #![cfg(unix)]
 
-use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::process::Command;
 
 use serde_json::json;
@@ -12,9 +11,7 @@ mod common;
 use common::TempRepo;
 
 fn install(directory: &TempRepo, name: &str) {
-    directory.write(name, "#!/bin/sh\n");
-    let executable = fs::Permissions::from_mode(0o755);
-    fs::set_permissions(directory.path().join(name), executable).expect("chmod");
+    directory.write_executable(name, "#!/bin/sh\n");
 }
 
 fn doctor(repo: &TempRepo, bin: &TempRepo) -> String {
@@ -67,9 +64,7 @@ fn installed_commands_are_ready_including_debian_fd_and_pi_downloads() {
     for name in ["fdfind", "codegraph", "marksman", "markdownlint", "pwsh"] {
         install(&bin, name);
     }
-    repo.write(".pi/agent/bin/rg", "#!/bin/sh\n");
-    let executable = fs::Permissions::from_mode(0o755);
-    fs::set_permissions(repo.path().join(".pi/agent/bin/rg"), executable).expect("chmod");
+    repo.write_executable(".pi/agent/bin/rg", "#!/bin/sh\n");
     repo.write(".pi/settings.json", r#"{"defaultTools":["+powershell"]}"#);
     let output = doctor(&repo, &bin);
     assert_lines(
@@ -231,4 +226,27 @@ fn an_absent_server_file_names_what_pi_lsp_uses_instead() {
            legacy .pi/lsp.json, its global file or its own defaults, which doctor does not inspect",
         ],
     );
+}
+
+#[test]
+fn only_the_config_that_scans_use_is_warned_about_from_a_subdirectory() {
+    const WARNING: &str = "  WARNING: .gitleaks.toml loads no detection rules";
+    for (config, warned) in [(".gitleaks.toml", true), ("sub/.gitleaks.toml", false)] {
+        let (repo, bin) = (TempRepo::new(), TempRepo::new());
+        repo.write(".git/HEAD", "ref: refs/heads/main\n");
+        repo.write("sub/keep", "");
+        repo.write(config, "[allowlist]\n");
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .arg("doctor")
+            .current_dir(repo.path().join("sub"))
+            .env_clear()
+            .env("HOME", repo.path())
+            .env("PATH", bin.path())
+            .output()
+            .expect("doctor runs");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8 output");
+        let found = stdout.lines().any(|line| line.starts_with(WARNING));
+        assert_eq!(found, warned, "{config}:\n{stdout}");
+    }
 }

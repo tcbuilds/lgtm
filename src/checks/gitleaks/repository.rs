@@ -5,13 +5,22 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::config::loads_no_rules;
+
 pub(super) const CONFIG_FILE: &str = ".gitleaks.toml";
 pub(super) const IGNORE_FILE: &str = ".gitleaksignore";
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 pub(super) struct Repository {
     root: PathBuf,
-    config: Option<PathBuf>,
+    config: Config,
+}
+
+enum Config {
+    Absent,
+    File(PathBuf),
+    /// Loads no rules, so gitleaks would report every file clean.
+    RuleFree,
 }
 
 impl Repository {
@@ -25,6 +34,15 @@ impl Repository {
         let root = config_base(&root)?;
         let config = usable_config(&root)?;
         Ok(Self { root, config })
+    }
+
+    pub(super) fn is_rule_free(&self) -> bool {
+        matches!(self.config, Config::RuleFree)
+    }
+
+    // Only files the rule-free config would govern go unscanned.
+    pub(super) fn leaves_without_rules(&self, file: &str) -> bool {
+        self.is_rule_free() && self.relative_path(file).is_some()
     }
 
     // Only the parent is resolved, so a linked file is still handed to gitleaks
@@ -57,7 +75,7 @@ impl Repository {
             .current_dir(&self.root)
             .arg("--source")
             .arg(relative);
-        if let Some(config) = &self.config {
+        if let Config::File(config) = &self.config {
             command.arg("--config").arg(config);
         }
         let ignore = self.root.join(IGNORE_FILE);
@@ -96,12 +114,12 @@ pub(super) fn readable_files(files: &[String]) -> (Vec<&String>, Option<String>)
 }
 
 // The file type is checked before opening so that a FIFO cannot block the scan.
-fn usable_config(root: &Path) -> Result<Option<PathBuf>, String> {
+fn usable_config(root: &Path) -> Result<Config, String> {
     let path = root.join(CONFIG_FILE);
     let unusable = |problem: String| format!("repository {CONFIG_FILE} {problem}");
     match std::fs::symlink_metadata(&path) {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Config::Absent),
         Err(error) => return Err(unusable(format!("could not be inspected: {error}"))),
     }
     let metadata = std::fs::metadata(&path)
@@ -118,12 +136,10 @@ fn usable_config(root: &Path) -> Result<Option<PathBuf>, String> {
     }
     let text =
         String::from_utf8(contents).map_err(|_| unusable("is not valid UTF-8".to_string()))?;
-    if !declares_rules(&text) {
-        return Err(unusable(
-            "defines no rules and extends no configuration".to_string(),
-        ));
+    if loads_no_rules(&text) {
+        return Ok(Config::RuleFree);
     }
-    Ok(Some(path))
+    Ok(Config::File(path))
 }
 
 // A hook's root may be a workspace inside a Git repository. Its own config wins;
@@ -176,54 +192,5 @@ fn present(entry: std::io::Result<Metadata>) -> std::io::Result<Option<Metadata>
         Ok(metadata) => Ok(Some(metadata)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
-    }
-}
-
-// Deliberately a heuristic rather than a TOML parser: it only catches configs
-// that would make gitleaks scan with no rules and report every file clean.
-// gitleaks itself validates everything else.
-fn declares_rules(config: &str) -> bool {
-    config
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .map(str::trim_start)
-        .filter(|line| !line.starts_with('#'))
-        .any(|line| {
-            let compact: String = line
-                .chars()
-                .filter(|character| !character.is_whitespace() && !matches!(character, '"' | '\''))
-                .map(|character| character.to_ascii_lowercase())
-                .collect();
-            ["[[rules", "rules=", "[extend", "extend.", "extend="]
-                .iter()
-                .any(|declaration| compact.starts_with(declaration))
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_rule_or_extend_declarations_count() {
-        for accepted in [
-            "[[rules]]",
-            "\u{feff}[extend]\nuseDefault = true",
-            "  [[ \"Rules\" ]]",
-            "rules = [{ id = 'a' }]",
-            "extend.useDefault = true",
-            "extend = { useDefault = true }",
-        ] {
-            assert!(declares_rules(accepted), "{accepted}");
-        }
-        for rejected in [
-            "",
-            "title = 'rules'",
-            "[[rule]]\nid = 'a'",
-            "# [[rules]]\n  # [extend]",
-            "[allowlist]\npaths = []",
-        ] {
-            assert!(!declares_rules(rejected), "{rejected}");
-        }
     }
 }

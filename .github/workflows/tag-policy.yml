@@ -1,0 +1,15 @@
+name: tag-policy
+
+# Kept apart from lgtm.yml so tag runs report "tag-policy / ..." check names. A
+# skipped "CI Gate" on a tagged commit would satisfy the required check.
+on:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: read
+
+jobs:
+  tag-policy:
+    uses: ./.github/workflows/lgtm.yml

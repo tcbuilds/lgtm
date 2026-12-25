@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output};
 
 mod common;
 use common::TempRepo;
@@ -41,13 +41,10 @@ fn path_with_servers(bin: &TempRepo) -> std::ffi::OsString {
         serde_json::from_str(include_str!("../templates/pi/pi-lsp.json")).expect("LSP template");
     for server in shipped["servers"].as_object().expect("servers").values() {
         let program = server["command"][0].as_str().expect("program");
-        bin.write(program, "#!/bin/sh\n");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let executable = fs::Permissions::from_mode(0o755);
-            fs::set_permissions(bin.path().join(program), executable).expect("chmod");
-        }
+        bin.write_executable(program, "#!/bin/sh\n");
+        #[cfg(not(unix))]
+        bin.write(program, "#!/bin/sh\n");
     }
     let host = std::env::var_os("PATH").unwrap_or_default();
     let paths = std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&host));
@@ -72,9 +69,24 @@ fn make_stale(target: &Path) -> String {
     stale
 }
 
+fn wait_bounded(mut child: Child, label: &str) -> Output {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if child.try_wait().expect("child status").is_some() {
+            return child.wait_with_output().expect("child output");
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("kill stalled child");
+            child.wait().expect("reap child");
+            panic!("{label} exceeded deadline");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 // These CLI checks exercise the updater without downloading or replacing a binary.
 fn update_current(home: &Path) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args([
             "update",
             "--version",
@@ -86,18 +98,7 @@ fn update_current(home: &Path) -> Output {
         .stderr(std::process::Stdio::inherit())
         .spawn()
         .expect("update starts");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        if child.try_wait().expect("update status").is_some() {
-            return child.wait_with_output().expect("update output");
-        }
-        if std::time::Instant::now() >= deadline {
-            child.kill().expect("kill stalled update");
-            child.wait().expect("reap update");
-            panic!("update exceeded deadline");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    wait_bounded(child, "update")
 }
 
 #[test]
@@ -411,17 +412,52 @@ fn refresh_updates_registered_project_and_global_pins_and_is_idempotent() {
     assert!(String::from_utf8_lossy(&result.stdout).contains("0 refreshed"));
 }
 
+// A write descriptor held by this process is inherited by any child another test
+// thread forks before that child execs, and Linux refuses to exec a file with an
+// open writer (ETXTBSY). Executables are therefore written only by child processes.
+#[cfg(target_os = "linux")]
+fn copy_executable(source: &Path, destination: &Path) {
+    let child = Command::new("cp")
+        .arg(source)
+        .arg(destination)
+        .spawn()
+        .expect("copy starts");
+    assert!(wait_bounded(child, "copy").status.success(), "copy failed");
+}
+
+#[cfg(target_os = "linux")]
+fn append_to_executable(target: &Path, bytes: &[u8]) {
+    use std::io::Write;
+
+    let mut child = Command::new("tee")
+        .arg("-a")
+        .arg(target)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("append starts");
+    // Dropping the pipe after the write gives `tee` its end of input.
+    child
+        .stdin
+        .take()
+        .expect("append input")
+        .write_all(bytes)
+        .expect("append input writes");
+    assert!(
+        wait_bounded(child, "append").status.success(),
+        "append failed"
+    );
+}
+
 // ELF accepts trailing bytes without invalidating executable loading. Other
 // platforms exercise pin refresh without modifying their executable format.
 #[cfg(target_os = "linux")]
 #[test]
 fn replacing_binary_refreshes_the_registered_extension_without_reinitializing() {
-    use std::io::Write;
-
     let home = TempRepo::new();
     let project = TempRepo::new();
     let binary = home.path().join("installed-lgtm");
-    fs::copy(env!("CARGO_BIN_EXE_lgtm"), &binary).expect("install executable");
+    copy_executable(Path::new(env!("CARGO_BIN_EXE_lgtm")), &binary);
     let result = Command::new(&binary)
         .args(["init", "--agent", "pi", "--accept-guesses"])
         .env("HOME", home.path())
@@ -431,12 +467,7 @@ fn replacing_binary_refreshes_the_registered_extension_without_reinitializing() 
     assert!(result.status.success(), "{result:?}");
     let target = project.path().join(".pi/extensions/lgtm.ts");
     let original = fs::read_to_string(&target).expect("original extension");
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&binary)
-        .expect("installed binary opens")
-        .write_all(b"\nLGTM upgrade fixture\n")
-        .expect("change installed executable identity");
+    append_to_executable(&binary, b"\nLGTM upgrade fixture\n");
     let result = Command::new(&binary)
         .arg("refresh-pi")
         .current_dir(home.path())

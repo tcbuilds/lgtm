@@ -105,16 +105,12 @@ fn project_init_installs_versioned_extension_at_the_pi_path() {
 #[cfg(unix)]
 #[test]
 fn generated_hook_accepts_compatible_pi_changes_without_hiding_failures() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TempRepo::new();
     let fake = repo.path().join("compatible-lgtm.cjs");
-    fs::write(
+    common::write_executable(
         &fake,
         "#!/usr/bin/env node\nconst fs = require('node:fs');\nprocess.stdin.resume();\nprocess.stdin.on('end', () => fs.appendFileSync('invocations', '1'));\n",
-    )
-    .expect("write hook executable");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("make hook executable");
+    );
     assert!(run_init(&repo, fake.to_str(), false).status.success());
     let harness = repo.path().join("compatible-runtime.cjs");
     fs::write(
@@ -312,8 +308,6 @@ fn reinit_with_installed_pi_packages_keeps_a_valid_unchanged_config() {
 #[cfg(unix)]
 #[test]
 fn init_names_the_lsp_file_only_when_it_writes_or_finds_it() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (repo, bin) = (TempRepo::new(), TempRepo::new());
     let init = |dry_run: bool| {
         let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
@@ -336,9 +330,7 @@ fn init_names_the_lsp_file_only_when_it_writes_or_finds_it() {
 
     assert_named(false);
     assert!(!repo.exists(".pi/pi-lsp.json"));
-    bin.write("ruff", "#!/bin/sh\n");
-    let executable = fs::Permissions::from_mode(0o755);
-    fs::set_permissions(bin.path().join("ruff"), executable).expect("chmod");
+    bin.write_executable("ruff", "#!/bin/sh\n");
     assert_named(true);
     fs::remove_file(bin.path().join("ruff")).expect("uninstall");
     assert_named(true);
@@ -593,11 +585,9 @@ handlers.session_start({}, {
 #[cfg(unix)]
 #[test]
 fn generated_handlers_preserve_tool_results_and_record_bounded_failures() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TempRepo::new();
     let fake = repo.path().join("fake-lgtm.cjs");
-    fs::write(
+    common::write_executable(
         &fake,
         r##"#!/usr/bin/env node
 const fs = require("node:fs");
@@ -621,9 +611,7 @@ process.stdin.on("end", () => {
   }
 });
 "##,
-    )
-    .expect("fake binary writes");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("fake executable");
+    );
     assert!(
         run_init(&repo, Some(fake.to_str().expect("fake path")), false)
             .status
@@ -781,15 +769,14 @@ Promise.resolve(handlers.tool_call(toolCall, ctx))
 #[cfg(unix)]
 #[test]
 fn generated_bash_timeout_and_cancellation_kill_child_without_vetoing_tools() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TempRepo::new();
     let fake = repo.path().join("slow-lgtm.cjs");
     // The child can be killed at any instant, so publish its pid by rename: a
     // plain write can leave an empty file, which reads as pid 0.
-    fs::write(&fake, "#!/usr/bin/env node\nconst fs = require('node:fs');\nfs.writeFileSync('hook.pid.tmp', String(process.pid));\nfs.renameSync('hook.pid.tmp', 'hook.pid');\nsetTimeout(() => {}, 60_000);\n")
-        .expect("slow binary writes");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("slow binary mode");
+    common::write_executable(
+        &fake,
+        "#!/usr/bin/env node\nconst fs = require('node:fs');\nfs.writeFileSync('hook.pid.tmp', String(process.pid));\nfs.renameSync('hook.pid.tmp', 'hook.pid');\nsetTimeout(() => {}, 60_000);\n",
+    );
     assert!(
         run_init(&repo, Some(fake.to_str().expect("fake path")), false)
             .status
@@ -947,7 +934,6 @@ fn generated_scope_guard_covers_root_nested_and_unrelated_projects() {
 #[cfg(unix)]
 #[test]
 fn generated_notices_never_prompt_or_revalidate_automatic_tools() {
-    use std::os::unix::fs::PermissionsExt;
     for case in [
         "notice",
         "hard",
@@ -962,7 +948,9 @@ fn generated_notices_never_prompt_or_revalidate_automatic_tools() {
     ] {
         let repo = TempRepo::new();
         let fake = repo.path().join("notice-lgtm.cjs");
-        fs::write(&fake, r##"#!/usr/bin/env node
+        common::write_executable(
+            &fake,
+            r##"#!/usr/bin/env node
 const fs = require("node:fs");
 const which = process.env.NOTICE_CASE;
 if (process.argv.includes("session-start")) process.exit(which === "refresh-failed" ? 7 : 0);
@@ -987,8 +975,8 @@ process.stdin.on("end", () => {
   if (which === "malformed") notices.identity = ["a".repeat(64)];
   process.stdout.write(JSON.stringify({notices}));
 });
-"##).expect("notice binary writes");
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("binary mode");
+"##,
+        );
         assert!(run_init(&repo, fake.to_str(), false).status.success());
         let harness = repo.path().join("notice-harness.cjs");
         fs::write(&harness, r##"const fs = require("node:fs"), assert = require("node:assert/strict");

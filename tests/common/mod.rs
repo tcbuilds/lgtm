@@ -53,6 +53,42 @@ pub fn update_current(home: &Path, cwd: &Path) {
 /// Monotonic counter making concurrent temp directory names unique.
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
+/// Copy `source` to an executable `destination` through a `cp` child.
+///
+/// Tests run as threads, so a concurrent test's fork inherits any write
+/// descriptor this process holds until it execs, and Linux refuses to exec a
+/// file that is open for writing (ETXTBSY). The child's descriptor is never ours
+/// to leak.
+#[cfg(unix)]
+pub fn copy_executable(source: &Path, destination: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let status = std::process::Command::new("cp")
+        .arg(source)
+        .arg(destination)
+        .status()
+        .expect("cp should run");
+    assert!(status.success(), "executable fixture copy failed: {status}");
+    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755))
+        .expect("fixture should become executable");
+}
+
+/// Write an executable script, creating parent directories, without this process
+/// ever opening `path` for writing (see [`copy_executable`]).
+#[cfg(unix)]
+pub fn write_executable(path: &Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("parent dir should be creatable");
+    }
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut source = path.as_os_str().to_owned();
+    source.push(format!(".source-{unique}"));
+    let source = PathBuf::from(source);
+    std::fs::write(&source, contents).expect("fixture source should be writable");
+    copy_executable(&source, path);
+    std::fs::remove_file(source).expect("fixture source should be removable");
+}
+
 /// A uniquely named temporary directory that is removed when dropped.
 pub struct TempRepo {
     path: PathBuf,
@@ -80,6 +116,12 @@ impl TempRepo {
             std::fs::create_dir_all(parent).expect("parent dir should be creatable");
         }
         std::fs::write(target, contents).expect("fixture file should be writable");
+    }
+
+    /// Write an executable script relative to the temp root (see [`write_executable`]).
+    #[cfg(unix)]
+    pub fn write_executable(&self, relative: &str, contents: &str) {
+        write_executable(&self.path.join(relative), contents);
     }
 
     /// Read a file relative to the temp root as a string.

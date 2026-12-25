@@ -4,9 +4,8 @@ on:
   push:
     branches:
       - main
-    tags:
-      - '**'
   pull_request:
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
@@ -44,7 +43,7 @@ jobs:
           python-version: '3.12'
       - name: Install policy test and evidence tools
         run: |
-          python -m pip install --only-binary=:all: pytest==9.0.2 jsonschema==4.26.0
+          python -m pip install --only-binary=:all: pytest==9.0.2 jsonschema==4.26.0 ruff==0.14.11
           npm install --global --ignore-scripts markdownlint-cli@0.50.1
       - name: Run full LGTM policy check
         id: lgtm
@@ -82,12 +81,17 @@ jobs:
         if: always()
         run: |
           if test -f .lgtm/evidence/evidence.jsonl; then
+            # Escape workflow-command data so evidence text cannot start a second command.
             tail -n 1 .lgtm/evidence/evidence.jsonl | jq -r '
-              .results[] | select(.status == "failed" and .severity == "error") |
+              def data: tostring | gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A");
+              def property: data | gsub(":"; "%3A") | gsub(","; "%2C");
+              .results[] | select(.status == "failed" and .severity == "error") | . as $result |
+              ("LGTM MUST \($result.rule_id)" | property) as $title |
+              ($result.message | data) as $message |
               if (.locations | length) > 0 then
-                .locations[] | "::error file=\(.file),line=\(.line // 1),title=LGTM MUST \(.rule_id)::\(.message)"
+                .locations[] | "::error file=\(.file | property),line=\(.line // 1 | property),title=\($title)::\($message)"
               else
-                "::error title=LGTM MUST \(.rule_id)::\(.message)"
+                "::error title=\($title)::\($message)"
               end' || true
           fi
       - name: Enforce unresolved MUST failures only
@@ -210,7 +214,7 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/nextest"
           cd "$RUNNER_TEMP/nextest"
-          curl --fail --silent --show-error --location --max-time 60 --retry 2 \
+          curl --fail --silent --show-error --location --proto '=https' --max-time 60 --retry 2 \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz -o nextest.tar.gz
           echo '4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  nextest.tar.gz' | sha256sum --check
           tar -xzf nextest.tar.gz cargo-nextest
@@ -282,6 +286,54 @@ jobs:
         working-directory: scripts
         run: shellcheck install.sh test-install.sh
 
+  secret-scan:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        # actions/checkout v4.3.1
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install verified gitleaks 8.30.1
+        run: |
+          mkdir "$RUNNER_TEMP/gitleaks"
+          cd "$RUNNER_TEMP/gitleaks"
+          curl --fail --silent --show-error --location --proto '=https' --max-time 60 --retry 2 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o gitleaks.tar.gz
+          echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz' | sha256sum --check
+          tar -xzf gitleaks.tar.gz gitleaks
+          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+      # A config with no rules reports every scan as clean, so require a planted token to be found.
+      # Exit status 3 marks a finding; gitleaks uses 1 for its own errors.
+      - name: Prove gitleaks detects a planted token
+        run: |
+          status=0
+          printf 'ghp_%s\n' "$(printf canary | sha256sum | head -c 36)" |
+            gitleaks stdin --config .gitleaks.toml --redact --no-banner --no-color --exit-code 3 || status=$?
+          if [[ "$status" != 3 ]]; then
+            echo "Planted token was not reported (gitleaks exit status $status)" >&2
+            exit 1
+          fi
+      # HEAD limits the scan to this change's own ancestry, so a leak on an unrelated branch cannot block it.
+      # Scanning history catches a secret that was added and later removed.
+      # gitleaks exits 0 when git log fails, so require evidence that commits were read.
+      - name: Scan commit history for secrets
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/gitleaks-history.log"
+          gitleaks git . --config .gitleaks.toml --redact --no-banner --no-color --verbose --log-opts="--full-history HEAD" 2>&1 | tee "$log"
+          if grep -q ' ERR ' "$log" || ! grep -Eq ' [1-9][0-9]* commits scanned' "$log"; then
+            echo "History scan did not complete" >&2
+            exit 1
+          fi
+      # git log shows no patch for merge commits, so a secret introduced in a merge is caught only while it is still in the files.
+      # One added in a merge and removed later is not detected.
+      - name: Scan checked-out files for secrets
+        run: gitleaks dir . --config .gitleaks.toml --redact --no-banner --no-color --verbose
+
   jev-coverage:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted)
     runs-on: ubuntu-latest
@@ -323,19 +375,28 @@ jobs:
       - name: Require nonempty Jev coverage report
         if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
         run: test -s target/jev-coverage/lcov.info
+      - name: Test the SonarQube exception check with coverage
+        if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
+        run: |
+          node --test --experimental-test-coverage --test-coverage-include=scripts/sonar-issues.cjs \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination=target/jev-coverage/sonar-issues.info \
+            tests/sonar_issues.test.cjs
       - name: Upload Jev coverage report
-        if: github.event_name == 'push' && steps.trust.outputs.trusted-main-push == 'true'
+        if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
         # actions/upload-artifact v7.0.1
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: jev-coverage-lcov
-          path: target/jev-coverage/lcov.info
+          path: |
+            target/jev-coverage/lcov.info
+            target/jev-coverage/sonar-issues.info
           if-no-files-found: error
 
   ci-gate:
     name: CI Gate
     if: always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
-    needs: [policy, rust-quality, linux-tests, python-shell, jev-coverage]
+    needs: [policy, rust-quality, linux-tests, python-shell, secret-scan, jev-coverage, sonarqube]
     permissions: {}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -354,7 +415,9 @@ jobs:
                 ["rust-quality", .["rust-quality"].result == "success"],
                 ["linux-tests", .["linux-tests"].result == "success"],
                 ["python-shell", .["python-shell"].result == "success"],
+                ["secret-scan", .["secret-scan"].result == "success"],
                 ["jev-coverage", .["jev-coverage"].result == "success"],
+                ["sonarqube", .sonarqube.result == "success"],
                 ["linux-tests.shard_1", .["linux-tests"].outputs.shard_1 == "success"],
                 ["linux-tests.shard_2", .["linux-tests"].outputs.shard_2 == "success"]
               ]
@@ -365,16 +428,36 @@ jobs:
   sonarqube:
     name: SonarQube
     needs: jev-coverage
-    if: github.event_name == 'push' && needs.jev-coverage.result == 'success' && needs.jev-coverage.outputs.trusted-main-push == 'true'
+    if: needs.jev-coverage.result == 'success' && (github.event_name == 'pull_request' || (github.event_name == 'push' && needs.jev-coverage.outputs.trusted-main-push == 'true'))
+    # SonarQube keeps one analysis per branch, so main pushes scan one at a time; otherwise a newer
+    # analysis can replace the one an older run is about to check.
+    concurrency:
+      group: sonarqube-${{ github.event.pull_request.number || 'main' }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # GitHub withholds secrets from fork and Dependabot pull requests; fail rather than skip the scan.
+      - name: Require the SonarQube token
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if test -z "$SONAR_TOKEN"; then
+            echo "SONAR_TOKEN is empty. GitHub withholds secrets from fork and Dependabot pull requests, so a maintainer must handle this change." >&2
+            exit 1
+          fi
       - name: Check out repository with full history
         # actions/checkout v4.3.1
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Set up Node for the exception check
+        # actions/setup-node v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
       - name: Download Jev coverage report
         # actions/download-artifact v8.0.1
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
@@ -382,7 +465,17 @@ jobs:
           name: jev-coverage-lcov
           path: target/jev-coverage
       - name: SonarQube Scan
+        id: scan
         # SonarSource/sonarqube-scan-action v8.1.0
         uses: SonarSource/sonarqube-scan-action@7006c4492b2e0ee0f816d36501671557c97f5995
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: -Dsonar.qualitygate.wait=true
+      # A red quality gate still needs the findings listed, so this also runs after a failed scan.
+      - name: Require a recorded exception for every SonarQube finding
+        if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}
+        env:
+          SONAR_PULL_REQUEST: ${{ github.event.pull_request.number }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: node scripts/sonar-issues.cjs

@@ -244,12 +244,7 @@ printf '[]' > "$report"
             repo.write("sub/c.py", "value = 1\n");
             repo.write("nested/n.py", "value = 2\n");
             let tools = TempRepo::new();
-            tools.write("gitleaks", FAKE_GITLEAKS);
-            std::fs::set_permissions(
-                tools.path().join("gitleaks"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .expect("fake executable");
+            tools.write_executable("gitleaks", FAKE_GITLEAKS);
             Self { repo, tools }
         }
 
@@ -310,9 +305,10 @@ printf '[]' > "$report"
     #[test]
     fn root_and_nested_checks_use_the_same_repository_files() {
         let fixture = Fixture::new();
-        fixture
-            .repo
-            .write(".gitleaks.toml", "[extend]\n# ROOT_CONFIG\n");
+        fixture.repo.write(
+            ".gitleaks.toml",
+            "[extend]\nuseDefault = true\n# ROOT_CONFIG\n",
+        );
         fixture.repo.write(".gitleaksignore", "");
         let root = fixture.root();
         let text = |path: PathBuf| path.to_str().expect("utf-8").to_string();

@@ -10,7 +10,7 @@ use common::TempRepo;
 use serde_json::{Value, json};
 
 const WORKFLOW: &str = include_str!("../.github/workflows/lgtm.yml");
-const STEP_NAME: &str = "      - name: Enforce unresolved MUST failures only\n";
+const TAG_WORKFLOW: &str = include_str!("../.github/workflows/tag-policy.yml");
 const OUTCOME_EXPR: &str = "${{ steps.lgtm.outcome }}";
 const EVIDENCE_PATH: &str = ".lgtm/evidence/evidence.jsonl";
 const CHECKOUT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -18,27 +18,34 @@ const OTHER_SHA: &str = "abcdef0123456789abcdef0123456789abcdef01";
 const START_MS: u64 = 1_000;
 const END_MS: u64 = 2_000;
 
-fn enforcement_script(outcome: &str) -> String {
-    let step_start = WORKFLOW
-        .find(STEP_NAME)
-        .expect("workflow enforcement step should exist");
-    let step = &WORKFLOW[step_start + STEP_NAME.len()..];
-    let run_start = "        run: |\n";
-    let script_start = step
-        .find(run_start)
-        .expect("enforcement step should use a run block")
-        + run_start.len();
-    let body = &step[script_start..];
-    let script_end = body
-        .find("      - name:")
-        .expect("enforcement step should end at the next named step");
+fn step_script(step_name: &str) -> String {
+    let marker = format!("      - name: {step_name}\n");
+    let (_, step) = WORKFLOW
+        .split_once(&marker)
+        .expect("workflow step should exist");
+    let (_, body) = step
+        .split_once("        run: |\n")
+        .expect("workflow step should use a run block");
 
-    body[..script_end]
-        .lines()
+    // The block ends at the first non-blank line indented less than its body.
+    body.lines()
+        .take_while(|line| line.is_empty() || line.starts_with("          "))
         .map(|line| line.strip_prefix("          ").unwrap_or(line))
         .collect::<Vec<_>>()
         .join("\n")
-        .replace(OUTCOME_EXPR, outcome)
+}
+
+fn enforcement_script(outcome: &str) -> String {
+    step_script("Enforce unresolved MUST failures only").replace(OUTCOME_EXPR, outcome)
+}
+
+// Matches the flags GitHub uses for `shell: bash`.
+fn strict_shell(repo: &TempRepo, script: &str) -> Command {
+    let mut command = fixture_command(repo, "bash");
+    command
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", script])
+        .stderr(Stdio::null());
+    command
 }
 
 fn enforcement_succeeds(outcome: &str, evidence: Option<&str>) -> bool {
@@ -386,4 +393,295 @@ fn full_check_passes_fixture_commits_without_leaving_git_descendants() {
     assert_eq!(result["status"], "passed", "{result}");
     assert_eq!(status.code(), Some(0));
     assert_ne!(fixture_head(&repo), initial);
+}
+
+// The gate script needs GNU `timeout`, which the macOS release runner lacks.
+#[cfg(target_os = "linux")]
+#[test]
+fn ci_gate_requires_every_job_and_both_shards_to_succeed() {
+    let repo = TempRepo::new();
+    let script = step_script("Require all CI jobs and both Linux shards to succeed");
+    let passes = |needs: &Value| {
+        run_bounded(strict_shell(&repo, &script).env("NEEDS", needs.to_string())).success()
+    };
+    let jobs = [
+        "policy",
+        "rust-quality",
+        "linux-tests",
+        "python-shell",
+        "secret-scan",
+        "jev-coverage",
+        "sonarqube",
+    ];
+    let mut needs = json!({});
+    for job in jobs {
+        needs[job] = json!({"result": "success", "outputs": {}});
+    }
+    needs["linux-tests"]["outputs"] = json!({"shard_1": "success", "shard_2": "success"});
+    assert!(passes(&needs), "all jobs and shards succeeded");
+
+    for job in jobs {
+        for result in ["failure", "cancelled", "skipped"] {
+            let mut unsuccessful = needs.clone();
+            unsuccessful[job]["result"] = json!(result);
+            assert!(!passes(&unsuccessful), "{job} {result}");
+        }
+        let mut missing = needs.clone();
+        missing.as_object_mut().expect("needs object").remove(job);
+        assert!(!passes(&missing), "{job} missing");
+    }
+    for shard in ["shard_1", "shard_2"] {
+        let mut missing = needs.clone();
+        missing["linux-tests"]["outputs"]
+            .as_object_mut()
+            .expect("shard outputs")
+            .remove(shard);
+        assert!(!passes(&missing), "{shard} missing");
+    }
+}
+
+#[test]
+fn ci_gate_waits_for_every_job_even_after_failures() {
+    let (_, job) = WORKFLOW
+        .split_once("\n  ci-gate:\n")
+        .expect("gate job should exist");
+    let (job, _) = job
+        .split_once("    steps:\n")
+        .expect("gate job should have steps");
+    let field = |prefix: &str| {
+        job.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .expect("gate job field")
+    };
+
+    assert_eq!(
+        field("    needs: "),
+        "[policy, rust-quality, linux-tests, python-shell, secret-scan, jev-coverage, sonarqube]"
+    );
+    assert_eq!(
+        field("    if: "),
+        "always() && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))"
+    );
+}
+
+#[test]
+fn sonarqube_waits_for_the_quality_gate_and_checks_every_finding() {
+    let (_, job) = WORKFLOW
+        .split_once("\n  sonarqube:\n")
+        .expect("SonarQube job should exist");
+
+    assert!(
+        job.contains("args: -Dsonar.qualitygate.wait=true\n"),
+        "{job}"
+    );
+    assert!(
+        job.contains("run: node scripts/sonar-issues.cjs\n"),
+        "{job}"
+    );
+    assert!(
+        job.contains("if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}\n"),
+        "{job}"
+    );
+    assert!(
+        job.contains("github.event_name == 'pull_request' ||"),
+        "{job}"
+    );
+    assert!(!job.contains("continue-on-error"), "{job}");
+    let concurrency = concat!(
+        "    concurrency:\n",
+        "      group: sonarqube-${{ github.event.pull_request.number || 'main' }}\n",
+        "      cancel-in-progress: false\n"
+    );
+    assert!(job.contains(concurrency), "{job}");
+}
+
+fn secret_scan_job() -> &'static str {
+    let (_, job) = WORKFLOW
+        .split_once("\n  secret-scan:\n")
+        .expect("secret scan job should exist");
+    job.split_once("\n  jev-coverage:\n")
+        .expect("secret scan job should precede Jev coverage")
+        .0
+}
+
+#[test]
+fn secret_scan_runs_exact_commands_unconditionally_after_the_canary() {
+    let job = secret_scan_job();
+    let history = concat!(
+        "          gitleaks git . --config .gitleaks.toml --redact --no-banner --no-color --verbose",
+        r#" --log-opts="--full-history HEAD" 2>&1 | tee "$log""#
+    );
+    let files = "        run: gitleaks dir . --config .gitleaks.toml --redact --no-banner --no-color --verbose";
+    let position = |wanted: &str| {
+        job.lines()
+            .position(|line| line == wanted)
+            .unwrap_or_else(|| panic!("missing line {wanted:?} in {job}"))
+    };
+    let canary = position("      - name: Prove gitleaks detects a planted token");
+    assert!(canary < position(history));
+    assert!(canary < position(files));
+
+    assert!(job.contains("\n          fetch-depth: 0\n"), "{job}");
+    // `shell: bash` supplies pipefail, without which `tee` hides a failed scan.
+    assert!(
+        job.contains("Scan commit history for secrets\n        shell: bash\n"),
+        "{job}"
+    );
+    assert!(!job.contains("continue-on-error"), "{job}");
+    let step_condition = job
+        .lines()
+        .any(|line| line.starts_with("      - if:") || line.starts_with("        if:"));
+    assert!(!step_condition, "{job}");
+}
+
+// Runs a workflow step with `gitleaks` replaced by a shell function, so no executable is written.
+fn run_with_stub_gitleaks(repo: &TempRepo, step_name: &str, output: &str, status: &str) -> bool {
+    let stub = r#"gitleaks() {
+  printf '%s\n' "$*" > stub-args
+  cat > stub-stdin
+  printf '%s\n' "$STUB_OUTPUT"
+  return "$STUB_STATUS"
+}
+"#;
+    let script = format!("{stub}{}", step_script(step_name));
+    run_bounded(
+        strict_shell(repo, &script)
+            .env("RUNNER_TEMP", repo.path())
+            .env("STUB_OUTPUT", output)
+            .env("STUB_STATUS", status),
+    )
+    .success()
+}
+
+#[test]
+fn history_scan_passes_only_when_commits_were_read_without_errors() {
+    let scanned = "5:00AM INF 314 commits scanned.\n5:00AM INF no leaks found";
+    let git_error = format!("5:00AM ERR failed to scan\n{scanned}");
+    for (name, output, status, expected) in [
+        ("commits scanned", scanned, "0", true),
+        ("zero commits", "5:00AM INF 0 commits scanned.", "0", false),
+        ("error line", git_error.as_str(), "0", false),
+        ("no summary", "5:00AM INF no leaks found", "0", false),
+        ("failing scan", scanned, "1", false),
+    ] {
+        let repo = TempRepo::new();
+        let passed =
+            run_with_stub_gitleaks(&repo, "Scan commit history for secrets", output, status);
+        assert_eq!(passed, expected, "{name}");
+    }
+}
+
+// The canary needs GNU `sha256sum`, which the macOS release runner may lack.
+#[cfg(target_os = "linux")]
+#[test]
+fn canary_passes_only_when_the_planted_token_is_reported() {
+    for (status, expected) in [("3", true), ("0", false), ("1", false)] {
+        let repo = TempRepo::new();
+        let passed =
+            run_with_stub_gitleaks(&repo, "Prove gitleaks detects a planted token", "", status);
+        assert_eq!(passed, expected, "gitleaks exit status {status}");
+
+        let args = repo.read("stub-args");
+        assert!(args.starts_with("stdin --config .gitleaks.toml "), "{args}");
+        assert!(args.trim_end().ends_with(" --exit-code 3"), "{args}");
+        let planted = repo.read("stub-stdin");
+        let body = planted
+            .trim_end()
+            .strip_prefix("ghp_")
+            .expect("token prefix");
+        assert_eq!(body.len(), 36);
+        assert!(body.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+}
+
+#[test]
+fn gitleaks_config_only_extends_the_default_rules() {
+    let settings: Vec<_> = include_str!("../.gitleaks.toml")
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .collect();
+    assert_eq!(settings, ["[extend]", "useDefault = true"]);
+}
+
+#[test]
+fn shard_report_writes_an_output_only_for_a_successful_shard() {
+    let script = step_script("Report successful Linux shard");
+    for (shard, test, build, expected) in [
+        ("1", "success", "success", Some("shard_1=success\n")),
+        ("2", "success", "skipped", Some("shard_2=success\n")),
+        ("1", "failure", "success", None),
+        ("2", "failure", "skipped", None),
+        ("1", "success", "failure", None),
+        ("1", "success", "skipped", None),
+    ] {
+        let repo = TempRepo::new();
+        repo.write("github-output", "");
+        let status = run_bounded(
+            strict_shell(&repo, &script)
+                .env("SHARD", shard)
+                .env("TEST_OUTCOME", test)
+                .env("BUILD_OUTCOME", build)
+                .env("GITHUB_OUTPUT", repo.path().join("github-output")),
+        );
+        let case = format!("shard {shard}, test {test}, build {build}");
+        assert_eq!(status.success(), expected.is_some(), "{case}");
+        assert_eq!(
+            repo.read("github-output"),
+            expected.unwrap_or_default(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn annotations_name_the_failed_rule_and_escape_evidence_text() {
+    let repo = TempRepo::new();
+    let message = "50% done\r\n::error title=spoof::injected";
+    let record = json!({"results": [
+        {"status": "failed", "severity": "error", "rule_id": "RULE:1,a", "message": message,
+         "locations": [{"file": "src/a:b,c.rs", "line": 7}, {"file": "src/d.rs"},
+                       {"file": "src/e.rs", "line": "3\n::error::injected"}]},
+        {"status": "failed", "severity": "error", "rule_id": "RULE-2", "message": "unlocated",
+         "locations": []},
+        {"status": "failed", "severity": "warning", "rule_id": "RULE-3", "message": "advisory",
+         "locations": []}
+    ]});
+    repo.write(EVIDENCE_PATH, &format!("{record}\n"));
+    let output = File::create(repo.path().join("annotations")).expect("annotation output file");
+
+    let script = step_script("Annotate failed MUST results");
+    let status = run_bounded(
+        fixture_command(&repo, "bash")
+            .args(["-e", "-c", &script])
+            .stdout(output),
+    );
+
+    assert!(status.success());
+    let escaped = "50%25 done%0D%0A::error title=spoof::injected";
+    assert_eq!(
+        repo.read("annotations").lines().collect::<Vec<_>>(),
+        [
+            format!("::error file=src/a%3Ab%2Cc.rs,line=7,title=LGTM MUST RULE%3A1%2Ca::{escaped}"),
+            format!("::error file=src/d.rs,line=1,title=LGTM MUST RULE%3A1%2Ca::{escaped}"),
+            format!(
+                "::error file=src/e.rs,line=3%0A%3A%3Aerror%3A%3Ainjected,title=LGTM MUST RULE%3A1%2Ca::{escaped}"
+            ),
+            "::error title=LGTM MUST RULE-2::unlocated".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn tag_pushes_run_the_workflow_only_through_the_tag_policy_caller() {
+    let (_, triggers) = WORKFLOW
+        .split_once("\non:\n")
+        .expect("workflow triggers should exist");
+    let (triggers, _) = triggers
+        .split_once("\nconcurrency:")
+        .expect("triggers should precede concurrency");
+
+    assert!(!triggers.contains("tags"), "{triggers}");
+    assert!(triggers.contains("  workflow_call:\n"), "{triggers}");
+    assert!(TAG_WORKFLOW.contains("on:\n  push:\n    tags:\n      - '**'\n"));
+    assert!(TAG_WORKFLOW.contains("    uses: ./.github/workflows/lgtm.yml\n"));
 }

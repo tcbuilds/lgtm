@@ -1577,6 +1577,10 @@ fn run_doctor() -> ExitCode {
             println!("  Go: go install github.com/zricethezav/gitleaks/v8@latest");
         }
     }
+    if lgtm::checks::gitleaks::repository_config_loads_no_rules(Path::new(".")) {
+        println!("  WARNING: .gitleaks.toml loads no detection rules; secret scans are unverified");
+        println!("  Fix: {}", lgtm::checks::gitleaks::NO_RULES_REMEDIATION);
+    }
     match lgtm::checks::ruff::installed_version() {
         Some(version) => println!("ruff: ready ({version})"),
         None => {

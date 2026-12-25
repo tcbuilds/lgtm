@@ -29,15 +29,6 @@ notes in `doc/releases/`.
   change absolute-path entries to root-relative ones. Patterns that depend on a
   leading directory separator, such as `/state/`, no longer match a top-level
   directory.
-- A `.gitleaks.toml` that defines no rules and extends no configuration, such
-  as an allowlist-only file, now makes secret scans unverified. Before, it
-  loaded no rules and reported files clean. Migration: add this to the file.
-
-  ```toml
-  [extend]
-  useDefault = true
-  ```
-
 - `lgtm policy export` publishes by atomic rename. Some network and FUSE file
   systems do not support it, and export now refuses there.
 
@@ -93,6 +84,20 @@ notes in `doc/releases/`.
 - `lgtm policy add`, `policy docs`, and `policy export` stage output in a new
   private directory and publish it by atomic rename. They no longer write
   through or clear files or links planted at predictable staging names.
+- A secret scan no longer drops findings when gitleaks fails or times out on
+  another touched file, and the failed result says that its list may be
+  incomplete. Scanning goes on to later files while time allows: failed attempts
+  share a 45-second limit, and the result says when files were skipped because
+  it ran out. After a file scan times out, each later file gets at most
+  5 seconds, so a slow healthy file may be reported as unscanned.
+- A repository `.gitleaks.toml` that loads no detection rules, typically one
+  with only an `[allowlist]`, no longer records `no-committed-secrets` as
+  passed. Gitleaks found nothing with such a file and exited 0. Files in the
+  repository are now left unscanned and the check is `unverified`; findings in
+  files outside it are still reported. `lgtm doctor` warns about the file. If
+  your config is like this, add `[extend]` with `useDefault = true` to
+  `.gitleaks.toml`, then scan the repository and its history again: earlier
+  passes under that config do not show that no secrets were committed.
 
 ### Bug fixes
 
@@ -128,9 +133,9 @@ notes in `doc/releases/`.
   config uses those of the enclosing Git root when that root has a config. A
   nested Git repository does not.
 - Secret scans now report unverified, not clean, for an unreadable or
-  non-regular file and for an unusable config. Findings in other files are still
-  reported. `lgtm check` still exits 0 when a scan is only unverified, so read
-  its output.
+  non-regular file and for an unusable config. An unreadable or non-regular file
+  does not hide findings in other files. `lgtm check` still exits 0 when a
+  scan is only unverified, so read its output.
 - `config.md` no longer scopes any `.txt` file whose name contains
   `requirements`, such as `product_requirements.txt` or
   `user-requirements.txt`. Dependency rules now select `requirements.txt`,

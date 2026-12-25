@@ -183,3 +183,82 @@ fn compile_validate_prints_summary_and_exits_zero() {
         "summary must report the validated rule count"
     );
 }
+
+#[test]
+fn doctor_warns_when_gitleaks_config_loads_no_rules() {
+    let repo = TempRepo::new();
+    let doctor = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .arg("doctor")
+            .current_dir(repo.path())
+            .output()
+            .expect("doctor executes");
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).expect("UTF-8 stdout")
+    };
+
+    repo.write(".gitleaks.toml", "[allowlist]\n");
+    let warned = doctor();
+    assert!(
+        warned.contains("WARNING: .gitleaks.toml loads no detection rules"),
+        "stdout: {warned}"
+    );
+    assert!(warned.contains("useDefault = true"), "stdout: {warned}");
+
+    repo.write(".gitleaks.toml", "[extend]\nuseDefault = true\n");
+    let clean = doctor();
+    assert!(
+        !clean.contains("loads no detection rules"),
+        "stdout: {clean}"
+    );
+}
+
+/// Crashes on the first file and reports a finding in the second.
+#[cfg(unix)]
+const PARTLY_BROKEN_GITLEAKS: &str = r#"#!/bin/sh
+[ "$1" = version ] && { echo 8.0.0; exit 0; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --report-path) report=$2; shift ;;
+    --source) source=$2; shift ;;
+  esac
+  shift
+done
+case "$source" in
+  *a_first.py) exit 1 ;;
+  *b_second.py)
+    printf '[{"RuleID":"fixture-rule","Description":"d","File":"%s","StartLine":1}]' "$source" > "$report"
+    exit 2 ;;
+  *) exit 9 ;;
+esac
+"#;
+
+#[cfg(unix)]
+#[test]
+fn check_reports_a_finding_beside_a_file_gitleaks_cannot_scan() {
+    let repo = TempRepo::new();
+    repo.write("a_first.py", "value = 1\n");
+    repo.write("b_second.py", "value = 2\n");
+    repo.write_executable("bin/gitleaks", PARTLY_BROKEN_GITLEAKS);
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(repo.path().join("bin")).chain(std::env::split_paths(&inherited)),
+    )
+    .expect("PATH joins");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .arg("check")
+        .current_dir(repo.path())
+        .env("PATH", path)
+        .output()
+        .expect("check runs");
+
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(2), "{text}");
+    assert!(text.contains("fixture-rule"), "{text}");
+    assert!(text.contains("could not be scanned"), "{text}");
+}
