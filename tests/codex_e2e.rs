@@ -1,7 +1,6 @@
 //! Codex adapter lifecycle simulation with explicit JSON hook selection.
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Output, Stdio};
 
 use serde_json::{Value, json};
@@ -81,13 +80,7 @@ fi
 printf '[]' > "$report"
 exit 0
 "#;
-    repo.write("bin/gitleaks", script);
-    let path = repo.path().join("bin/gitleaks");
-    let mut permissions = std::fs::metadata(&path)
-        .expect("fake metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).expect("fake executable");
+    repo.write_executable("bin/gitleaks", script);
 }
 
 fn git(repo: &TempRepo, args: &[&str]) {
@@ -197,13 +190,11 @@ fn codex_chat_only_lifecycle_reports_without_checks_and_omits_unknown_intent() {
 fn codex_commit_observation_does_not_run_an_explicit_check() {
     let repo = TempRepo::new();
     repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
-    repo.write(
+    repo.write_executable(
         "bin/full-check",
         "#!/bin/sh\nprintf checked > full-check-ran\nexit 9\n",
     );
     let executable = repo.path().join("bin/full-check");
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
-        .expect("fixture executable");
     repo.write(
         ".lgtm/config.json",
         &json!({

@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
@@ -28,24 +28,18 @@ fn run_hook(repo: &TempRepo, event: &str, file: Option<&str>, path: &str) -> std
 fn fake_ruff(repo: &TempRepo) -> String {
     let bin = repo.path().join("bin");
     std::fs::create_dir(&bin).expect("bin directory");
-    let ruff = bin.join("ruff");
     let filename = repo.path().join("src/app.py");
     let finding = json!([{
         "code":"BLE001","filename":filename,"message":"broad exception",
         "location":{"row":3}
     }]);
-    repo.write(
+    repo.write_executable(
         "bin/ruff",
         &format!(
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff test'; exit 0; fi\nprintf '%s' '{}'\nexit 1\n",
             finding
         ),
     );
-    let mut permissions = std::fs::metadata(&ruff)
-        .expect("ruff metadata")
-        .permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&ruff, permissions).expect("ruff executable");
     format!(
         "{}:{}",
         bin.display(),

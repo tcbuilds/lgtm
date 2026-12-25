@@ -195,12 +195,9 @@ fn future_runtime_attestation_remains_unverified() {
 #[cfg(unix)]
 #[test]
 fn replacing_attested_executable_bytes_downgrades_active_state() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TempRepo::new();
     let binary = repo.path().join("fake-lgtm");
-    fs::copy(env!("CARGO_BIN_EXE_lgtm"), &binary).expect("binary copy");
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("binary mode");
+    common::copy_executable(std::path::Path::new(env!("CARGO_BIN_EXE_lgtm")), &binary);
     let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--agent", "pi", "--accept-guesses"])
         .current_dir(repo.path())
@@ -607,8 +604,7 @@ fn unknown_attestation_schema_is_stale() {
 fn non_executable_embedded_binary_is_unloadable() {
     let repo = TempRepo::new();
     let binary = repo.path().join("fake-lgtm");
-    fs::write(&binary, "#!/bin/sh\n").expect("binary fixture");
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).expect("binary mode");
+    common::write_executable(&binary, "#!/bin/sh\n");
     let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--agent", "pi", "--accept-guesses"])
         .current_dir(repo.path())
