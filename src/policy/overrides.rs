@@ -5,9 +5,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{Rule, Severity};
-use crate::checks::{EnforcementResult, Status};
+use crate::checks::{EnforcementResult, Status, markdown};
 
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+/// Advisory checks with no registry rule: they can be disabled, nothing else.
+const ADVISORY_CHECK_IDS: [&str; 1] = [markdown::RULE_ID];
 
 #[derive(Debug, Default, Deserialize)]
 struct Config {
@@ -28,6 +30,15 @@ pub fn apply(root: &Path, rules: &mut [Rule]) -> Result<Vec<OverrideRecord>, Str
     let config = load(root)?;
     validate(&config, rules)?;
     let mut records = Vec::new();
+    for id in ADVISORY_CHECK_IDS {
+        if config.disabled_rules.iter().any(|disabled| disabled == id) {
+            records.push(OverrideRecord {
+                rule_id: id.to_string(),
+                action: "disabled".to_string(),
+                severity: None,
+            });
+        }
+    }
     for rule in rules {
         if config.disabled_rules.contains(&rule.id) {
             records.push(OverrideRecord {
@@ -95,6 +106,14 @@ fn validate(config: &Config, rules: &[Rule]) -> Result<(), String> {
         }
     }
     for id in seen.iter().chain(config.severity_overrides.keys()) {
+        if ADVISORY_CHECK_IDS.contains(&id.as_str()) {
+            if config.severity_overrides.contains_key(id) {
+                return Err(format!(
+                    "`{id}` can only be disabled: its severity is fixed"
+                ));
+            }
+            continue;
+        }
         let rule = rules
             .iter()
             .find(|rule| &rule.id == id)
@@ -154,6 +173,22 @@ mod tests {
             assert!(apply(&root, &mut rules).is_err());
             std::fs::remove_dir_all(root).ok();
         }
+    }
+
+    #[test]
+    fn an_advisory_check_can_only_be_disabled() {
+        let mut rules = super::super::load_embedded_registry().unwrap();
+        let disabled = root(r#"{"disabled_rules":["markdown-lint"]}"#);
+        let records = apply(&disabled, &mut rules).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].rule_id, "markdown-lint");
+        assert_eq!(records[0].action, "disabled");
+        std::fs::remove_dir_all(disabled).ok();
+
+        let overridden = root(r#"{"severity_overrides":{"markdown-lint":"info"}}"#);
+        let error = apply(&overridden, &mut rules).unwrap_err();
+        assert!(error.contains("can only be disabled"), "{error}");
+        std::fs::remove_dir_all(overridden).ok();
     }
 
     #[test]

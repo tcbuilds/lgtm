@@ -49,6 +49,7 @@ fn run_validate(repo: &TempRepo) -> Output {
     Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["config", "validate"])
         .current_dir(repo.path())
+        .env("HOME", repo.path())
         .output()
         .unwrap_or_else(|error| panic!("config validate should execute: {error}"))
 }
@@ -57,6 +58,7 @@ fn run_migrate(repo: &TempRepo) -> Output {
     Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--migrate-config"])
         .current_dir(repo.path())
+        .env("HOME", repo.path())
         .output()
         .unwrap_or_else(|error| panic!("config migration should execute: {error}"))
 }

@@ -13,8 +13,124 @@ changes that require user action. Do not list planned work as a shipped feature.
 At release time, move these entries into a dated version section and link its
 notes in `doc/releases/`.
 
+### Breaking changes
+
+- The automatic JEV Auto router and its gates helper are retired and no longer
+  ship, so LGTM no longer makes a classifier request before each model step.
+  `lgtm init`, `lgtm refresh`, and `lgtm update` back up to
+  `~/.local/state/lgtm/jev-auto/retired/` and remove the copies LGTM shipped in
+  v0.14.0 to v0.16.0. Run `/reload` in open Pi sessions. Edited, linked, or
+  unproven copies are kept and reported; move them out of the extensions
+  directory to stop their requests. Preview with `lgtm init --dry-run`. The
+  manual `lgtm_jev_*` tools are unchanged. See
+  [JEV Auto retirement](doc/jev-auto.md), including errors and how to go back.
+- Secret-scan allowlist paths in `.gitleaks.toml` and entries in
+  `.gitleaksignore` now match paths relative to the repository root. Migration:
+  change absolute-path entries to root-relative ones. Patterns that depend on a
+  leading directory separator, such as `/state/`, no longer match a top-level
+  directory.
+- A `.gitleaks.toml` that defines no rules and extends no configuration, such
+  as an allowlist-only file, now makes secret scans unverified. Before, it
+  loaded no rules and reported files clean. Migration: add this to the file.
+
+  ```toml
+  [extend]
+  useDefault = true
+  ```
+
+- `lgtm policy export` publishes by atomic rename. Some network and FUSE file
+  systems do not support it, and export now refuses there.
+
+### Improvements
+
+- `lgtm refresh` now handles the Pi installation of the current project, even
+  when it has no installation record. It creates an absent `.pi/settings.json`
+  there, and an absent `.pi/pi-lsp.json` once a shipped language server is
+  installed, lists each managed file, and says why a project is
+  not adopted. To upgrade a repository, run `lgtm update`, then `lgtm refresh`
+  inside it, then `/reload`. A failed batch of managed writes is now rolled
+  back, and a failure in the current project does not stop other
+  installations from being refreshed. See [upgrade an existing
+  repository](doc/adapters/pi.md#user-guide-upgrade-an-existing-repository).
+- An explicit full check (`lgtm check`) now runs markdownlint-cli over the
+  repository's Markdown and reports findings as warnings. A missing tool or an
+  incomplete run is reported as `unverified`. Install it with
+  `npm install -g markdownlint-cli`.
+- Project Pi setup and refresh now route `.md` and `.markdown` files to the
+  Marksman language server, so `lsp_diagnostics` reports broken Markdown links.
+  LGTM does not install it. An existing `marksman` entry, or another route for
+  those extensions, is left as it is. See [installation and
+  rollback](doc/adapters/pi.md#installation-and-rollback).
+- Project Pi setup and refresh now add a shipped language server only when its
+  command is on `PATH`, so an uninstalled server no longer makes the whole
+  `lsp_diagnostics` call fail. With none installed, `.pi/pi-lsp.json` is not
+  created and pi-lsp's own defaults apply. After installing a server, run
+  `lgtm refresh` inside the project. Existing entries are never changed or
+  removed, so remove a route by hand if its command will stay missing; because
+  the file is usually committed, teammates need the same servers.
+- `lgtm doctor` reports whether `rg`, `fd`, `codegraph`, `marksman`,
+  `markdownlint`, `pwsh` (when enabled), and each configured language server
+  can be found, and says that a running session's tool access is unverified.
+- The LGTM Pi extension now shows heuristic notices itself, each distinct set
+  once per session, and records review notices as `lgtm-heuristic-notices`
+  entries. They still cannot block a tool.
+- Project Pi setup and refresh now declare `pi-intercom` and
+  `pi-execution-time`, unpinned. Project and global setup add `+grep`, `+find`,
+  and `+ls` beside `+codemode`; a custom tool list still gets only `+codemode`.
+  See [package updates and default
+  tools](doc/adapters/pi.md#user-guide-package-updates) for what each package
+  does and how to opt out.
+- Project Pi setup and refresh set the `pi-subagents` `worker` role to `inherit`:
+  it gets what `defaultTools` selects, and a background worker also loads your
+  extensions. LGTM adds this only when nothing you configured is affected.
+  Read-only roles keep their limits. See [subagent worker
+  tools](doc/adapters/pi.md#user-guide-subagent-worker-tools) to opt out.
+- Project Pi setup and refresh no longer declare a default package that your
+  global Pi settings pin to a version or filter.
+
+### Security
+
+- `lgtm policy add`, `policy docs`, and `policy export` stage output in a new
+  private directory and publish it by atomic rename. They no longer write
+  through or clear files or links planted at predictable staging names.
+
 ### Bug fixes
 
+- Pi no longer marks a working post-edit check as unverified for a tracked
+  Markdown edit, a source edit without a test, a second edit in the same
+  session, a shell call that only deletes files, an edit in a repository with no
+  commit, or an edit after another session replaced the baseline.
+- Pi findings that used to reach only stderr now arrive as tool-result text with
+  the rule and path, so they no longer look like a failed hook.
+- After a single edit, the unrelated-change rule is recorded as skipped when
+  other changes are present or another session's baseline is found. A missing
+  or malformed baseline, or a Git failure, stays unverified.
+- The `AGENTS.md` block that `lgtm init --agent pi` generates now passes
+  markdownlint with its default rules. Upgrades keep text outside the block.
+- A fresh Pi session no longer warns "LGTM Pi hook is unverified (nonzero)".
+  Pi creates the session file only with the first conversation, so the
+  extension now attests at the first tool event or settled run that finds it.
+  Until then `lgtm doctor` still reports unverified. A hook failure recorded
+  before then leaves the session unverified. Run `lgtm refresh`, then `/reload`
+  Pi.
+- A second Pi session or subagent in the same project no longer makes the first
+  one warn at every settled run. It attests again unless it had a failure.
+- `lgtm init` no longer records Pi's installed packages under `.pi/` as a
+  workspace. In a project that had them before its first init, this wrote a
+  `.pi-npm` workspace that every later command rejected. To repair such a
+  config, remove that entry from `workspaces` in `.lgtm/config.json`.
+- `lgtm policy export --force` keeps the old bundle in place until the new one
+  is complete. A failed publication leaves the old bundle unchanged. If the
+  replaced bundle cannot be fully removed, export exits 0 and prints a warning
+  with the leftover path.
+- Secret scans use the repository root's `.gitleaks.toml` and
+  `.gitleaksignore`, from any directory. A nested workspace without its own
+  config uses those of the enclosing Git root when that root has a config. A
+  nested Git repository does not.
+- Secret scans now report unverified, not clean, for an unreadable or
+  non-regular file and for an unusable config. Findings in other files are still
+  reported. `lgtm check` still exits 0 when a scan is only unverified, so read
+  its output.
 - `config.md` no longer scopes any `.txt` file whose name contains
   `requirements`, such as `product_requirements.txt` or
   `user-requirements.txt`. Dependency rules now select `requirements.txt`,

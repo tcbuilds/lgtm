@@ -2,10 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::to_string;
+use serde_json::{Map, Value, to_string};
 use sha2::{Digest, Sha256};
 
-use super::{InitError, fs::read_if_exists};
+use super::{InitError, fs::read_if_exists, pi_config};
 
 const OWNED_START: &str = "// lgtm-pi-extension: v1";
 const OWNED_END: &str = "// lgtm-pi-extension: end";
@@ -60,6 +60,12 @@ const KNOWN_TEMPLATE_DIGESTS: &[&str] = &[
     // Canonical pre-removal v0.14.2 project and global extensions.
     "09d706e7bc7259513a5757f79c1a95ea996866a535334222c68cd59bd24a1064",
     "b4a0bb18dd4e4783e348139b68df044066b183ab21b9b9eab51d8e8174786500",
+    // v0.16.0 project and global templates.
+    "699e640ecb35f767fea8961f9163a945bc093bff9d147b3f435e0d863ada8ba9",
+    "dcdf72efcaaa4fd2265f2e08dfcc1f5ed01159572617f0a3b2dad3335da59864",
+    // Project and global templates that attested before the session file existed.
+    "cb65cd3a99d81a6dd9abaee4c87931f7c11ad22f8628972e3ec7d3c11c646b7b",
+    "7148d747c9a3215c4a9913ba94d7dc03f5473c2fd34138d76efe82fb21b085ff",
 ];
 const JEV_COMMON_TEMPLATE: &str = include_str!("../../templates/pi/jev_common.js");
 const JEV_TEMPLATE: &str = include_str!("../../templates/pi/jev.js");
@@ -89,7 +95,6 @@ const MAX_BINARY_BYTES = 128 * 1024 * 1024;
 const NORMAL_TIMEOUT_MS = 10_000;
 const POLICY_INPUT_MARKER = "lgtm-pi-policy-input-v1";
 const NOTICE_PROTOCOL = "lgtm-pi-heuristic-notices";
-const NOTICE_TIMEOUT_MS = 1_500;
 const MAX_NOTICE_COORDINATE = 1_000_000_000;
 const FAILURE_ENTRY = "lgtm";
 const MAX_NOTIFIED_FAILURES = 32;
@@ -422,6 +427,17 @@ function policyToolInput(toolName, input) {
   throw new Error("tool_input_unverified");
 }
 
+// Pi creates the session file with the first conversation, so until then a
+// reported path that does not exist is pending rather than unverified.
+function sessionFilePending(ctx) {
+  try {
+    const sessionFile = ctx.sessionManager?.getSessionFile?.();
+    return Boolean(sessionFile) && !existsSync(sessionFile);
+  } catch {
+    return false;
+  }
+}
+
 function buildPayload(eventType, event, ctx, pi) {
   const currentSessionId = sessionId(ctx);
   if (!currentSessionId) throw new Error("session_id_unavailable");
@@ -465,13 +481,14 @@ function appendFailure(pi, ctx, eventType, reason, sessionState, generation) {
     // The original hook failure remains fail-open even if Pi cannot persist it.
   }
   if (generation !== sessionState.generation) return;
+  sessionState.failures += 1;
   const warningKey = entry.reason;
   if (sessionState.notifiedFailures.has(warningKey)
       || sessionState.notifiedFailures.size >= MAX_NOTIFIED_FAILURES) return;
   sessionState.notifiedFailures.add(warningKey);
   try {
     // Presentation is optional; a classifier never changes this failure or its gate decision.
-    void presentGateNotices(pi, ctx, eventType, { identity: null, items: [{
+    presentGateNotices(pi, ctx, eventType, { identity: null, items: [{
       kind: "unverified", ruleId: `pi-${warningKey}`, path: null, line: null, candidateId: null,
     }] }, sessionState, sessionState.controller.signal);
   } catch {
@@ -659,51 +676,30 @@ function validNoticeResponse(eventType, response) {
   });
 }
 
-async function presentGateNotices(pi, ctx, eventType, notices, state, signal) {
-  const generation = state.generation;
+function presentGateNotices(pi, ctx, eventType, notices, state, signal) {
+  // A replaced session aborts its signal, so stale notices are never shown.
+  if (signal?.aborted) return;
   const key = createHash("sha256").update(JSON.stringify([eventType, notices])).digest("hex");
   if (state.noticeKeys.has(key)) return;
-  if (state.noticeKeys.size >= 256) state.noticeKeys.delete(state.noticeKeys.keys().next().value);
-  const owner = {};
-  state.noticeKeys.set(key, owner);
-  let delivered = false;
-  const fallback = () => {
-    if (generation !== state.generation || signal?.aborted) return;
-    delivered = true;
+  const diagnostic = notices.items.length === 1 && notices.items[0].kind === "unverified"
+    && notices.items[0].ruleId.startsWith("pi-") ? notices.items[0].ruleId.slice(3) : undefined;
+  if (!diagnostic) {
     try {
-      const diagnostic = notices.items.length === 1 && notices.items[0].kind === "unverified"
-        && notices.items[0].ruleId.startsWith("pi-") ? notices.items[0].ruleId.slice(3) : undefined;
-      if (diagnostic) {
-        ctx.ui?.notify(`LGTM Pi hook is unverified (${diagnostic}). Check LGTM session entries; after updating LGTM, run lgtm refresh and /reload.`, "warning");
-      } else {
-        pi.appendEntry("lgtm-heuristic-notices", { event: eventType, key, count: notices.items.length, visibility: "warning" });
-        ctx.ui?.notify(`LGTM: ${notices.items.length} nonblocking review notice(s). See session entries.`, "warning");
-      }
+      pi.appendEntry("lgtm-heuristic-notices", { event: eventType, key, count: notices.items.length, visibility: "warning" });
     } catch {
-      // Optional presentation cannot deny an operation or manufacture evidence.
+      // A missing session entry must not hide the notice itself.
     }
-  };
-  let timer;
-  try {
-    if (ctx.isProjectTrusted?.() !== true || typeof pi.events?.emit !== "function") return fallback();
-    let done;
-    const completed = new Promise((resolve) => {
-      done = (presented = true) => { delivered = presented; resolve(presented); };
-    });
-    const request = { protocol: NOTICE_PROTOCOL, version: 1, event: eventType,
-      notices: cloneJson(notices), ctx, signal, handled: false, done };
-    pi.events.emit("jev-auto:gate", request);
-    if (request.handled !== true) return fallback();
-    const finished = await Promise.race([completed, new Promise((resolve) => {
-      timer = setTimeout(() => resolve(false), NOTICE_TIMEOUT_MS);
-    })]);
-    if (!finished) fallback();
-  } catch {
-    fallback();
-  } finally {
-    clearTimeout(timer);
-    if (!delivered && generation === state.generation && state.noticeKeys.get(key) === owner) state.noticeKeys.delete(key);
   }
+  try {
+    ctx.ui?.notify(diagnostic
+      ? `LGTM Pi hook is unverified (${diagnostic}). Check LGTM session entries; after updating LGTM, run lgtm refresh and /reload.`
+      : `LGTM: ${notices.items.length} nonblocking review notice(s). See session entries.`, "warning");
+  } catch {
+    // Optional presentation cannot deny an operation; an unshown notice is retried.
+    return;
+  }
+  if (state.noticeKeys.size >= 256) state.noticeKeys.delete(state.noticeKeys.keys().next().value);
+  state.noticeKeys.set(key, true);
 }
 
 function validToolResultContentItem(item) {
@@ -769,6 +765,7 @@ async function handle(pi, eventType, event, ctx, sessionState) {
       sessionState.controller = new AbortController();
       sessionState.notifiedFailures.clear();
       sessionState.noticeKeys.clear();
+      resetAttestation(sessionState);
     }
     sessionState.sessionId = currentSessionId;
     generation = sessionState.generation;
@@ -809,6 +806,10 @@ async function handle(pi, eventType, event, ctx, sessionState) {
       appendFailure(pi, ctx, eventType, "tool_provenance_unverified", sessionState, generation);
       return undefined;
     }
+    if (eventType === "session_start" && sessionFilePending(ctx)) {
+      sessionState.pendingRoot = root;
+      return undefined;
+    }
     const payload = buildPayload(eventType, event, ctx, pi);
     const result = await invoke(LGTM_BINARY, root, eventType, payload, signal);
     if (result.failure) {
@@ -817,9 +818,11 @@ async function handle(pi, eventType, event, ctx, sessionState) {
     }
     if (result.diagnostics) {
       appendFailure(pi, ctx, eventType, "child_diagnostics", sessionState, generation);
+    } else if (eventType === "session_start" && generation === sessionState.generation) {
+      sessionState.attestedRoot = root;
     }
     if (result.response?.notices) {
-      await presentGateNotices(pi, ctx, eventType, result.response.notices, sessionState, signal);
+      presentGateNotices(pi, ctx, eventType, result.response.notices, sessionState, signal);
       return eventType === "tool_result" ? mergeToolResult(event, undefined, ctx) : undefined;
     }
     return eventType === "tool_result" ? mergeToolResult(event, result.response, ctx) : undefined;
@@ -827,6 +830,86 @@ async function handle(pi, eventType, event, ctx, sessionState) {
     appendFailure(pi, ctx, eventType, "handler", sessionState, generation);
     return undefined;
   }
+}
+
+function resetAttestation(sessionState) {
+  sessionState.failures = 0;
+  sessionState.pendingRoot = undefined;
+  sessionState.attesting = undefined;
+  sessionState.attestedRoot = undefined;
+  // Set when the session will never be attested and the reason is already known.
+  sessionState.abandoned = false;
+}
+
+async function attest(pi, ctx, root, sessionState) {
+  const generation = sessionState.generation;
+  const failures = sessionState.failures;
+  let reason;
+  try {
+    if (sessionFilePending(ctx)) {
+      reason = "session_evidence_unavailable";
+      sessionState.abandoned = true;
+    } else {
+      const payload = buildPayload("session_start", {}, ctx, pi);
+      const result = await invoke(LGTM_BINARY, root, "session_start", payload, sessionState.controller.signal);
+      reason = result.failure ?? (result.diagnostics ? "child_diagnostics" : undefined);
+    }
+  } catch {
+    reason = "handler";
+  }
+  // A replaced session must not receive the previous session's result.
+  if (generation !== sessionState.generation) return false;
+  if (!reason) {
+    sessionState.attestedRoot = root;
+  } else if (sessionState.failures === failures) {
+    appendFailure(pi, ctx, "session_start", reason, sessionState, generation);
+  } else {
+    // A failure recorded during the flight already explains this one.
+    sessionState.abandoned = true;
+  }
+  return !reason;
+}
+
+// Sends a pending attestation once: at the first event that finds the session
+// file, or when an agent run settles without one. A failure recorded while it
+// is pending is never forgiven, so the session stays unattested.
+function attestPending(pi, eventType, ctx, sessionState) {
+  const root = sessionState.pendingRoot;
+  if (root && sessionState.sessionId === sessionId(ctx)) {
+    if (sessionState.failures > 0) {
+      sessionState.pendingRoot = undefined;
+      sessionState.abandoned = true;
+    } else if (eventType === "agent_settled" || !sessionFilePending(ctx)) {
+      sessionState.pendingRoot = undefined;
+      sessionState.attesting = attest(pi, ctx, root, sessionState);
+    }
+  }
+  return sessionState.attesting;
+}
+
+// A project keeps one attestation, so another session may have replaced it.
+function attestedElsewhere(root, currentSessionId) {
+  try {
+    const file = join(root, ".lgtm/evidence/pi-attestation.json");
+    const stats = lstatSync(file);
+    if (!stats.isFile() || stats.size > 64 * 1024) return false;
+    return JSON.parse(readFileSync(file, "utf8")).session_id !== currentSessionId;
+  } catch {
+    return false;
+  }
+}
+
+async function settle(pi, event, ctx, sessionState) {
+  await attestPending(pi, "agent_settled", ctx, sessionState);
+  const currentSessionId = sessionId(ctx);
+  if (sessionState.sessionId === currentSessionId) {
+    if (sessionState.abandoned) return undefined;
+    const root = sessionState.attestedRoot;
+    // A session with a recorded failure is never attested again.
+    if (root && sessionState.failures === 0 && attestedElsewhere(root, currentSessionId)
+        && !(await attest(pi, ctx, root, sessionState))) return undefined;
+  }
+  return handle(pi, "agent_settled", event, ctx, sessionState);
 }
 
 __LGTM_JEV_COMMON__
@@ -854,6 +937,7 @@ export default function lgtm(pi) {
     notifiedFailures: new Set(),
     noticeKeys: new Map(),
   };
+  resetAttestation(sessionState);
   pi.on("session_start", (event, ctx) => {
     registerLgtmJev(pi, () => sessionState.controller.signal);
     registerLgtmJevReview(pi, () => sessionState.controller.signal);
@@ -869,16 +953,22 @@ export default function lgtm(pi) {
     sessionState.sessionId = undefined;
     sessionState.notifiedFailures.clear();
     sessionState.noticeKeys.clear();
+    resetAttestation(sessionState);
   });
-  pi.on("tool_call", (event, ctx) =>
-    handle(pi, "tool_call", event, ctx, sessionState));
+  // Tool events never wait for the attestation. It starts before their own
+  // hook, so that a failure from that hook lands after the new marker.
+  pi.on("tool_call", (event, ctx) => {
+    attestPending(pi, "tool_call", ctx, sessionState);
+    return handle(pi, "tool_call", event, ctx, sessionState);
+  });
   pi.on("tool_result", async (event, ctx) => {
+    attestPending(pi, "tool_result", ctx, sessionState);
     const response = await handle(pi, "tool_result", event, ctx, sessionState);
     // Deterministic post checks still run; only advisory-native error output is suppressed.
     return jevNativeFailure(event) ?? response;
   });
-  pi.on("agent_settled", (event, ctx) =>
-    handle(pi, "agent_settled", event, ctx, sessionState));
+  // Settled evidence depends on the attestation, and print mode exits next.
+  pi.on("agent_settled", (event, ctx) => settle(pi, event, ctx, sessionState));
 }
 
 // lgtm-pi-extension: end
@@ -906,6 +996,29 @@ pub(crate) struct ExtensionPlan {
     pub(crate) target_contents: Option<Vec<u8>>,
     pub(crate) backup_contents: Option<Vec<u8>>,
     pub(crate) preserved_collision: bool,
+}
+
+// The validated server map in either accepted shape; `None` when the file is
+// absent or empty.
+pub(crate) fn lsp_servers(path: &Path) -> Result<Option<Map<String, Value>>, InitError> {
+    let object = pi_config::validate_lsp(path)?;
+    Ok(object.map(|mut object| match object.remove("servers") {
+        Some(Value::Object(servers)) => servers,
+        _ => object,
+    }))
+}
+
+// Whether the project's settings turn a tool on. Entries apply in order, so the
+// last one naming the tool decides.
+pub(crate) fn settings_enable_tool(path: &Path, name: &str) -> Result<bool, InitError> {
+    let settings = pi_config::validate_settings(path)?.unwrap_or_default();
+    let tools = settings.get("defaultTools").and_then(Value::as_array);
+    Ok(tools
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .rfind(|tool| tool.strip_prefix(['+', '-']).unwrap_or(tool) == name)
+        .is_some_and(|tool| !tool.starts_with('-')))
 }
 
 pub(crate) fn hook_binary() -> Result<String, InitError> {

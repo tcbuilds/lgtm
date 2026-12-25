@@ -1,190 +1,84 @@
-# Jev auto: routing and quiet gate notices
+# JEV Auto retirement
 
-Jev auto helps select tools before each assistant model request. It also sorts
-LGTM's already-nonblocking heuristic notices. It does not approve an operation,
-change a test result, or create command evidence.
+The automatic JEV Auto router and its gates helper are retired. LGTM no longer
+ships them, and init, update, and refresh never install them. They made one
+classifier request before each model step. That no longer happens once the
+installed copies are gone and Pi is reloaded.
 
-## Per-step routing
+The six manual `lgtm_jev_*` advisory tools are unchanged. See
+[Jev advisory tools](adapters/pi.md#jev-advisory-tools-and-request-privacy).
 
-The native Pi `context` event runs before each model call. The router uses:
-
-- A short, sanitized user task, with credential-shaped text removed.
-- Recent tool names, error flags, and numeric exit codes.
-- Tool names, bounded descriptions, and exposure settings.
-
-It does not send tool inputs, commands, tool output, file contents, or the full
-conversation. Only the last 32 context messages are inspected. The starting task
-is retained for longer runs. Code fences in the task stop task-text collection.
-Redaction is a heuristic, not proof that arbitrary prose has no private data.
-Do not include private credentials in prompts or tool descriptions.
-
-At the first recognized credential assignment, the router removes the rest of the
-bounded text. It does not try to guess where a quoted credential ends. This can
-remove useful task detail, but prevents a second quoted segment from leaking.
-Tool-name copies in classifier inputs, generated hints, and status messages use
-the same redaction before their length limit. Original tool names stay local for
-ranking and activation. Native Pi tool declarations and existing conversation
-messages are not rewritten; they are outside this extension's redaction scope.
-
-The router keeps existing active tools. Pi snapshots the tool loadout before the
-`context` hook, so newly enabled direct tools take effect on the **next model
-turn**, not the request being routed. The hint states this limit. Current requests
-must use already-declared tools or an already-callable codemode tool.
-Hidden tools are excluded. Codemode tools
-stay callable through scripts instead of becoming direct tool declarations.
-At most eight suggestions are shown at the initial relevance cutoff of 0.65.
-The score is not a calibrated probability of success or permission to call a tool.
-
-An unchanged sanitized task/result/catalog signature reuses the last hint without
-another classifier call. A changed result can cause a new route during the same
-user task. Old transient Jev hints are replaced, not added to an ever-growing
-context. File classification remains an explicit on-demand tool.
-
-Status notifications show `routed`, `skipped-unchanged`, or `unavailable`, with the
-model, scores, tool counts, activation details, and elapsed time. Use
-`/jev-auto status`, `/jev-auto off`, or `/jev-auto on` for local control.
-
-## Quiet gate notices
-
-The LGTM extension uses `lgtm-pi-heuristic-notices` version 1 for advisory
-post-tool review findings and presentation-only diagnostics. This is not an
-operation permission or the removed finding-confirmation protocol.
-
-Secret findings remain visible, redacted post-tool feedback. Actual error-level
-failures can make an explicit `lgtm check` return nonzero. Jev cannot turn a
-failed command into a pass, hide protected check results, or authorize a commit.
-There is no automatic staged scan or commit gate.
-
-LGTM sends a typed notice through the in-process `jev-auto:gate` event bus. Jev
-receives only notice kind, safe rule ID, and a broad path class such as `test` or
-`source`. No paths, candidate hashes, source, secret values, command output, or
-scanner descriptions go to the classifier.
-
-- Noise score at least 0.90: record silently.
-- Other valid score: record and show a nonblocking warning.
-- Missing model, timeout, malformed answer, busy provider, or spent budget:
-  record unknown and warn without a confirmation dialog.
-
-The 0.90 cutoff controls display only. It is an initial product setting, not a
-measured accuracy guarantee. A `test` path is not proof of safety. Each outcome is
-recorded as compact metadata in `jev-auto-gate` session entries. Repeated notice
-identities are not sent, recorded, or shown again while retained in the bounded
-session window. At capacity, the oldest identity is evicted; new notices are
-still recorded and warned when their status is unknown.
-Warnings are grouped per batch rather than shown as one dialog per finding.
-
-Notice presentation does not trigger a second assessment. Changed runtime data,
-cancellation, malformed replies, and old approval payloads cannot veto the tool.
-Legacy veto payloads are reported as invalid observer responses. Host permissions
-and other extensions remain outside Jev's control.
-
-## Bounds and failure behavior
-
-- Routing: at most 256 tools, eight suggestions, one unresolved classifier call,
-  64 attempts per session, and a one-second deadline.
-- Gate notices: at most 32 notices per event, 16 classified per batch, one
-  unresolved classifier call, 20 attempts per session, and a one-second deadline.
-- Routing keeps one last hint. Gate deduplication holds at most 256 identities.
-- Session changes clear local decisions. Late replies cannot activate tools or
-  notify a new session. A provider that ignores abort still occupies its slot.
-- There are no retries, persistent answer database, extra model turns, or new
-  requests for human approval. No real model calls run in integration tests.
-
-Jev auto cannot intercept every UI dialog from another extension. LGTM uses the
-explicit notice handoff. A denial from another extension is outside LGTM's
-control. If Jev auto is not loaded, LGTM warns once without changing check
-results or vetoing tools.
-
-## Repair required-command failures without a waiver loop
-
-A required test or build failure is not a heuristic notice. The agent must inspect
-the failure, repair the cause within the approved task, and rerun the check. A
-routine repair does not require a new owner decision. Do not ask for a waiver
-instead of repairing a real failure, or repeatedly ask the same question.
-
-Containment checks look for child processes left behind by a command. A command
-can exit successfully while a child remains. On Linux, even an exited child can
-remain as a zombie until its parent collects its exit status. An explicit check
-reports incomplete containment as unverified; Jev cannot turn it into a pass.
-
-LGTM's own timeout fixtures exposed this problem. The test-mode runner used its
-whole deadline for execution, then had no time left to reap the killed child.
-Other fixtures deliberately orphaned processes without an isolated reaper. The
-repair reserves cleanup time and uses the existing isolated test helper. It does
-not relax containment or accept incomplete evidence.
-
-Run the explicit command check after the repair. Passing tests alone do not prove
-that no child processes were left behind. Ask the owner only when the repair
-needs new authority or a real product decision, not merely because a check failed.
+Heuristic notices used to pass through the router. The LGTM Pi extension now
+shows them itself, each distinct set once per session, and records review
+notices as `lgtm-heuristic-notices` session entries. They still cannot block a
+tool.
 
 <a id="install-and-verify-without-a-release"></a>
 
 ## Install and verify
 
-Requirements: Pi 1.3.0, Node 24 for the local checks, and authenticated access to
-`openrouter/~typesafe/jev-latest`. Missing classifier access is nonblocking.
+There is nothing to install. `lgtm init`, `lgtm refresh`, and `lgtm update` back
+up and remove the copies that LGTM shipped in v0.14.0 to v0.16.0. These releases
+all shipped identical files. Both layouts under `~/.pi/agent/` are covered:
 
-The LGTM binary embeds both Jev auto source files. You do not need a source
-checkout or manual file copies. Every successful CLI `lgtm init` variant installs
-this global bundle:
+- `extensions/jev-auto/index.ts` and `extensions/jev-auto/jev-auto-gates.ts`
+- `extensions/jev-auto.ts` and `extensions/jev-auto-gates.ts`
 
-```text
-~/.pi/agent/extensions/jev-auto/index.ts
-~/.pi/agent/extensions/jev-auto/jev-auto-gates.ts
-```
+Only an exact content match proves that a file is LGTM's. Backups go to
+`~/.local/state/lgtm/jev-auto/retired/`, named `index.<sha256>.bak` and
+`gates.<sha256>.bak`. Older backups in `~/.local/state/lgtm/jev-auto/legacy/`
+are not touched. An emptied `extensions/jev-auto/` directory is removed; if that
+fails, the command says so and still succeeds.
 
-`lgtm update` and `lgtm refresh` also install it on a fresh HOME, even when there
-are no registered project hooks. An already-current update still refreshes the
-bundle. `lgtm update --check` and init dry-runs do not write files. These commands
-do not call the classifier or change provider credentials.
+The install receipt, `~/.local/state/lgtm/jev-auto/receipt.json`, stays. LGTM
+v0.14.0 to v0.16.0 reads a receipt without router files as a deliberate removal
+and does not reinstall the router. An older `lgtm` binary that has no such
+receipt can reinstall it, so update every copy of `lgtm` on the machine.
 
-After installation, use `/reload`, then `/jev-auto status`. Routing notices appear
-when Pi prepares model steps, not while the CLI updater runs. The directory
-layout keeps the helper from loading as a second extension. Jev auto is global;
-it is not a separate copy in each project.
+`lgtm refresh` and `lgtm update` retire the router only after the registered
+installations refresh successfully. If that refresh fails, the router stays in
+place until the next successful one.
 
-LGTM tracks the exact installed file hashes in
-`~/.local/state/lgtm/jev-auto/receipt.json`. Unchanged managed copies can upgrade.
-Edited files are preserved as a complete pair and reported as not upgraded.
-Refresh also preserves a deliberately removed managed component; explicit init
-can restore it only when surviving files are still recognized. Disable the
-extension in Pi settings for a persistent runtime opt-out.
+To preview, run `lgtm init --dry-run`. It lists what would be retired and writes
+nothing. `lgtm update --check` also retires nothing.
 
-`lgtm update` also migrates old flat `extensions/jev-auto.ts` and
-`extensions/jev-auto-gates.ts` files automatically. This includes older or edited
-versions, a complete pair, and either file on its own. It saves the exact bytes
-under `~/.local/state/lgtm/jev-auto/legacy/` before removing the old files from
-Pi's extension discovery directory. It then installs the current bundle. Custom
-code is saved, not merged into the new extension.
+After retirement, run `/reload` in every open Pi session. An open session keeps
+the router it already loaded. A repeat run finds nothing to retire.
 
-An identical backup is kept. A different existing backup is never overwritten;
-LGTM chooses a hash-suffixed backup name instead. The update reports the backup
-directory. No manual file move, source checkout, or copy is needed for this
-migration. Init and refresh use the same process.
+## Preserved copies
 
-Unsafe symlinks, special files, unreadable or invalid source text, invalid
-receipts, and contradictory backup contents still cause an error without
-silently replacing data. Custom files in the newer `jev-auto/` directory retain
-their existing ownership protection; legacy migration does not overwrite them.
+Edited, linked, unreadable, or otherwise unproven copies stay in place and are
+reported. If either file of a pair is unproven, both files of that pair are
+kept. A kept pair that still has its entry point (`index.ts` or `jev-auto.ts`)
+may still make automatic provider requests. To stop that, move it out of the
+extensions directory and run `/reload`.
 
-Publication is staged and checked for detected concurrent edits, but the two
-files and receipt are not one filesystem transaction. Follow any partial-write
-recovery message; do not replace a management receipt to claim custom files are
-owned. Keep your own matching files before a downgrade: an older binary may not
-manage this bundle. Restore those files or disable the directory, then reload Pi.
+Other files in `extensions/jev-auto/` are left alone.
 
-Run the offline checks from the repository:
+## Errors
 
-```sh
-node --experimental-strip-types tests/fixtures/pi/jev_auto.cjs templates/pi/jev-auto.ts
-cargo test --test jev_pi --test init_pi --test pi_adapter
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo build
-```
+An error from retirement says that remaining copies may still make automatic
+provider requests. Fix the cause and run `lgtm refresh`.
 
-Verify in a throwaway trusted project: a second assistant step routes, an unchanged
-step skips, notices do not call native confirmation, and LGTM never vetoes a
-development tool. Verify separately that an explicit failed check stays failed.
-Check session entries for silent outcomes. Local verification
-does not itself publish a release or replace your installed production binary.
+- **Something else is at a backup name.** Nothing is retired. Move that entry
+  away.
+- **Permissions, or a linked state directory.** The command stops if it cannot
+  write its backups under `~/.local/state/lgtm/jev-auto/retired/`, including
+  when a directory on that path is a link. Nothing is retired. It also stops if
+  it cannot move a router file out of its directory.
+- **Partial retirement.** If some files were already retired when the error
+  occurred, the message names them and the backup directory. Run `/reload`.
+- **A file changed during retirement.** The changed file is not removed. Retry
+  after the other writer finishes. If it could not be put back, the message
+  gives the path under `~/.pi/agent/` where it was kept.
+
+`lgtm update` has already installed the new binary when any of these happens;
+run `lgtm refresh` to see the details.
+
+## Going back
+
+Copy the saved files to their original names, then run `/reload`. Recreate the
+`jev-auto/` directory first if you used that layout. An exact copy is retired
+again on the next `lgtm init`, `lgtm refresh`, or `lgtm update`. A copy with any
+edit, such as an added comment line in one of the two files, is preserved. That
+is how to keep the router deliberately.

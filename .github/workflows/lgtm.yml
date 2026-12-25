@@ -45,6 +45,7 @@ jobs:
       - name: Install policy test and evidence tools
         run: |
           python -m pip install --only-binary=:all: pytest==9.0.2 jsonschema==4.26.0
+          npm install --global --ignore-scripts markdownlint-cli@0.50.1
       - name: Run full LGTM policy check
         id: lgtm
         continue-on-error: true
@@ -214,6 +215,8 @@ jobs:
           echo '4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  nextest.tar.gz' | sha256sum --check
           tar -xzf nextest.tar.gz cargo-nextest
           echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+      - name: Install pinned markdownlint
+        run: npm install --global --ignore-scripts markdownlint-cli@0.50.1
       - name: Use the policy job's optimized test profile
         run: |
           printf '%s\n' CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=0 >> "$GITHUB_ENV"

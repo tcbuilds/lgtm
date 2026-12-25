@@ -93,6 +93,40 @@ unverified (`custom-tool-provenance`; fixture
 `unverified-custom-tool-provenance`). Tool names alone do not establish
 provenance.
 
+## Startup attestation
+
+Pi creates a session file only once the session has a conversation. When
+`session_start` reports a file that does not exist yet, the extension records
+nothing and shows no warning. The first `tool_call`, `tool_result`, or
+`agent_settled` event that finds the file sends the attestation once. Tool events
+send it before their own hook and do not wait, so that a failure of that hook is
+recorded after it; `agent_settled` waits for it. A hook failure recorded while
+the attestation is pending is never forgiven: the session is not attested. A run
+that settles without the file, or an attestation that fails, produces one
+warning, and a session that is left unattested skips the settled hook. An
+existing session file (resume, reload) is attested at once, and a session
+without a session file (`--no-session`) still warns at start. `lgtm doctor`
+reports unverified until an attestation is recorded.
+
+A project keeps one attestation, so another session or a subagent replaces it.
+Before its settled hook, a session that attested earlier and has no recorded
+failure attests once more if the file names another session. A session with a
+failure is never attested again. Two sessions that settle at the same moment can
+still collide, and one of them then warns with `nonzero`.
+
+## Findings and unverified results after an edit
+
+A finding means that the check ran. Error-severity findings reach the agent as
+text added to the tool result, with the rule, path, and message, instead of
+looking like a failed hook. Text is capped at 32 findings and states how many
+were omitted. One edit cannot attribute the other changes in a session, so the
+unrelated-change rule is recorded as `skipped` when it cannot judge them. A
+missing test is recorded as `skipped` as well.
+
+The extension still warns when a check could not run, for example in a
+directory without a usable Git repository. A `.lgtm/config.json` without a
+`version` also still warns on every edit.
+
 ## Repeated unverified warnings
 
 An unverified warning means that LGTM could not prove a check ran correctly. It
@@ -101,11 +135,13 @@ reason code, such as `tool_provenance_unverified`. LGTM attempts to record every
 failure in Pi session entries with custom type `lgtm`. Persistence is best effort
 if Pi rejects the entry.
 
-Without standalone Jev auto, each loaded extension shows a warning once per
-reason per session. With Jev auto, the same metadata-only notice can be recorded
-silently or shown as a nonblocking warning. A new session, `session_start`, or
-shutdown resets the bounded presentation state. Failure records and deterministic
-check results are not changed. See [Jev auto](../jev-auto.md).
+Each loaded extension shows a warning once per reason per session. A new
+session, `session_start`, or shutdown resets the bounded presentation state.
+Failure records and deterministic check results are not changed.
+
+The extension also shows heuristic notices itself, each distinct set once per
+session. It records review notices as `lgtm-heuristic-notices` session entries.
+They cannot block a tool.
 
 For `tool_provenance_unverified`, check whether another extension replaced a
 built-in tool. If Pi changed its API, update LGTM, run `lgtm refresh`, then use
@@ -129,6 +165,47 @@ also preserved. Pi loads these project resources only after project trust; its
 package manager, not LGTM, installs missing packages. Neither LGTM nor pi-lsp
 installs language-server executables.
 
+### Language-server routes
+
+pi-lsp fails a whole `lsp_diagnostics` call when a configured server's command
+is missing; it skips missing commands only for its own built-in defaults. Init
+and refresh therefore add a shipped server only when its command is on `PATH`
+at that moment. LGTM installs no language server. After installing one, run
+`lgtm refresh` inside the project.
+
+With no shipped server installed and no existing file, `.pi/pi-lsp.json` is not
+created: an empty file would hide pi-lsp's defaults and your global servers.
+
+LGTM never changes or removes an existing entry, even when its command is
+missing. `.pi/pi-lsp.json` is usually committed, so a teammate without a routed
+server must install it or remove the route. `lgtm doctor` lists such routes.
+
+The Marksman route (`.md` and `.markdown`) makes `lsp_diagnostics` report broken
+Markdown links with [Marksman](https://github.com/artempyanykh/marksman).
+
+- To replace the route, edit the `marksman` entry. To disable it, keep the entry
+  and set `"extensions": []`. While `marksman` is on `PATH`, a deleted entry is
+  added again by the next init or refresh, unless another route covers `.md` or
+  `.markdown`.
+- If a differently named route already covers `.md` or `.markdown`, LGTM does
+  not add Marksman: pi-lsp's `lsp_fix` fails when two servers match a file and
+  none is named.
+
+### Tool health in `lgtm doctor`
+
+`lgtm doctor` looks up commands on disk without starting them: `rg` and `fd`
+(also in Pi's `bin` directory; `fd` also as `fdfind`), `codegraph`, `marksman`,
+`markdownlint`, `pwsh` when the project's settings enable the `powershell` tool,
+and each server in `.pi/pi-lsp.json`, honouring its `env.PATH`. It reads the
+initialized project that contains the current directory. A route with an empty
+`extensions` list is reported as disabled, and a `rust-analyzer` rustup proxy
+comes with `rustup component add rust-analyzer`. Without a project file, pi-lsp
+uses a legacy `.pi/lsp.json`, its global file, or its own defaults; doctor does
+not inspect those. A configured or
+found command is not proof that a running session can call the tool. Doctor has
+no channel to a live Pi session, so parent and child tool access is reported as
+unverified; ask the session, and a subagent it starts, to list their tools.
+
 Global setup uses the existing `lgtm init -g` command and writes the owned
 extension to `~/.pi/agent/extensions/lgtm.ts` alongside the other global harness
 files. Both generated extension files embed the absolute executable path, are
@@ -139,14 +216,9 @@ that scope. For project package or LSP rollback, remove only the generated entri
 and preserve unrelated JSON settings. No repository `.lgtm` configuration is
 written by global init.
 
-All CLI init modes also install the binary-embedded global Jev auto pair at
-`~/.pi/agent/extensions/jev-auto/index.ts` and `jev-auto-gates.ts`. Update and
-refresh install it on a fresh HOME without a registered project. No source
-checkout or provider call is needed for installation. Edited copies and managed
-removals are preserved. Old flat Jev source files are automatically backed up
-outside extension discovery and replaced with the current bundle, including
-older or partial legacy setups. Unsafe filesystem states and custom directory
-conflicts remain protected. See [Jev auto setup](../jev-auto.md#install-and-verify).
+Init, update, and refresh no longer install the automatic JEV Auto router. They
+back up and remove the copies that LGTM shipped, and report any they cannot
+prove are LGTM's. See [JEV Auto retirement](../jev-auto.md).
 
 A project-root Pi session uses the project extension. When Pi starts in a nested
 cwd, the project extension is not discovered, so the global extension prefers the
@@ -181,8 +253,7 @@ refresh fails after binary installation, repair the reported problem and run
 `~/.pi/agent/extensions/lgtm.ts`. It can adopt a known LGTM template at that path
 if the hook points to the running executable. It replaces the old active hook and
 keeps the existing backup policy. It does not search for other repositories or
-adopt custom hooks. Untracked project installations still need
-`lgtm init --agent pi` once. Versions through v0.12.1 do not run refresh after an
+adopt custom hooks. Versions through v0.12.1 do not run refresh after an
 update; run `lgtm refresh` after that first upgrade. A verified session start also
 registers its Pi installation.
 
@@ -196,6 +267,77 @@ Pi hook subprocesses use a 10-second transport deadline. There is no longer a
 separate 310-second commit path or automatic full-gate request. Timeout,
 cancellation, and shutdown still terminate LGTM's child process, record the
 failure, and clean up listeners. They do not veto the underlying development tool.
+
+## User guide: upgrade an existing repository
+
+1. Run `lgtm update`.
+2. Run `lgtm refresh` in the repository, at its root or in a nested directory.
+3. Use `/reload` in open Pi sessions, or restart Pi.
+
+### What refresh does in the current project
+
+Refresh looks upward from the current directory for the nearest
+`.lgtm/config.json`. It searches no other directory, and HOME is never a
+project. It adopts the project only when all of these are true:
+
+- `.lgtm/config.json` is a valid config file.
+- `.pi/extensions/lgtm.ts` is an unedited LGTM project extension.
+- The extension runs the `lgtm` executable that you are running.
+- Neither path goes through a symlink inside the project, and no linked
+  `.lgtm/config.json` lies between the current directory and the project root.
+- The extension names that executable by an absolute path without `..`, outside
+  `/proc` and `/dev`.
+
+An adopted project does not need an installation record. Refresh updates its
+extension and existing managed guidance, merges missing defaults into
+`.pi/settings.json` and `.pi/pi-lsp.json`, creates either file when it is
+absent, and then records the installation. It does not create `.pi/pi-lsp.json`
+while no shipped language server is installed. It lists each of the three files
+as created, updated, unchanged, or not created. Your values and the policy
+files stay as they are. Guidance files that you removed stay removed. Other
+registered projects are not given settings files that they do not have.
+
+### Why a project is not adopted
+
+Refresh prints one of these reasons, writes nothing for this feature, and still
+exits with status 0. Registered installations are refreshed as usual.
+
+| Reason | What to do |
+| --- | --- |
+| Not an LGTM project | Change directory, or run `lgtm init --agent pi`. |
+| Pi extension missing or disabled | Run `lgtm init --agent pi` to enable it. |
+| Edited Pi extension | Keep your edits, or move the file away and run init. |
+| Different executable | Run that `lgtm`, or run init again with this one. |
+| Unusable executable path | Run `lgtm init --agent pi` again. |
+| Linked path | Replace the symlink with a real file or directory. |
+| Invalid config | Repair `.lgtm/config.json`. |
+| HOME, or an unusable current directory | Run refresh inside the project. |
+
+In an adopted project, a malformed or symlinked `.pi/settings.json` or
+`.pi/pi-lsp.json`, a foreign or linked `.pi/extensions/lgtm.ts.bak`, and a full
+installation registry are errors. They are checked before the first write, so
+the project stays untouched.
+
+A failure in the current project does not stop the run. Other registered
+installations, the global installation, and JEV Auto retirement are still
+handled, and the command then exits with an error that carries both reports.
+`lgtm update` shows only that the refresh failed, so run `lgtm refresh` to read
+them.
+
+### Recovery after a failed write
+
+Refresh writes the managed files of an installation as one batch. The extension
+and the installation record follow as separate steps. If a write in the batch
+fails, refresh restores the files it had already replaced and removes the ones it
+had created. If a later step fails, earlier changes stay. For the current
+project the error lists each settings file and the extension as created,
+updated, unchanged, or not created. Fix the cause, such as a full disk or a read-only
+directory, and run `lgtm refresh` again.
+
+If restoring also fails, the error lists every file that was not restored.
+Files that the batch created, including backups, are then kept. Run
+`lgtm refresh` again to finish the update, or take the earlier contents from a
+listed backup.
 
 ## User guide: installation records and test isolation
 
@@ -228,13 +370,45 @@ retry once and inspect the registry and storage if it persists.
 Pi project settings take precedence over global settings for the same package.
 An old project pin can therefore keep a package old even when its global entry
 has no version. LGTM no longer adds these version pins. The default list includes
-`pi-web-search`, `@narumitw/pi-github-pr`, and `@narumitw/pi-goal`.
+`pi-web-search`, `@narumitw/pi-github-pr`, `@narumitw/pi-goal`, `pi-intercom`,
+and `pi-execution-time`. None of them is pinned.
 
 Run `lgtm update` to update LGTM and refresh registered project declarations.
 Then run `pi update --extensions` in the project to update its installed packages.
 Reload Pi after the update. LGTM does not run npm or download these packages.
-Global init still manages guidance, the hook, and codemode; it does not add the
-project package list to global settings.
+Global init still manages guidance, the hook, and default tools; it does not add
+the project package list to global settings.
+
+The two newest defaults do this:
+
+- `pi-intercom` sends messages between Pi sessions on the same machine. An
+  incoming message can start a turn in the receiving session.
+- `pi-execution-time` shows task and session timers.
+
+To skip a default package, keep its entry and add Pi package filters. Do not
+remove the entry: the next init or refresh adds it again. LGTM keeps your filters.
+An empty list loads nothing of that resource type:
+
+```json
+{
+  "packages": [
+    {
+      "source": "npm:pi-execution-time",
+      "extensions": [],
+      "skills": [],
+      "prompts": [],
+      "themes": []
+    }
+  ]
+}
+```
+
+Pi can still install a filtered package.
+
+A project package entry replaces your global entry for the same package. So when
+your global settings pin a default package to a version, or give it filters,
+project init and refresh do not declare it. A plain, unpinned global entry
+changes nothing. LGTM never removes a project entry that already exists.
 
 Migration uses an exact list of the old LGTM specifications. If you chose the
 same exact version yourself, LGTM cannot tell that choice from its old default
@@ -257,33 +431,146 @@ private Codex instructions into Pi or remove your Pi preferences.
 On update, older global installations get the Pi section once. After this step,
 removal of the section is an opt-out. Update does not add it again.
 
-Global setup also adds `+codemode` to `~/.pi/agent/settings.json`. Project Pi setup
-adds it to `.pi/settings.json`. This enables codemode beside the existing tools.
+Global setup also adds these entries to `defaultTools` in
+`~/.pi/agent/settings.json`. Project Pi setup adds them to `.pi/settings.json`:
+`+codemode`, `+grep`, `+find`, and `+ls`. Each `+name` entry adds a tool beside
+the existing tools.
+
 Codemode lets the agent use a script to find tools and call them. It does not
 change the selected chat model. It does not enable a classifier account or force
 the agent to use a classifier.
 
-LGTM preserves your tool list and codemode mode. An empty tool list,
-`-codemode`, or `-builtin:codemode` is an explicit opt-out. LGTM does not override
-those settings. Existing Pi settings get the same merge on refresh while the
-LGTM hook is present. A removed settings file stays removed after migration.
+LGTM installs no executables. The `grep` tool uses `rg`, and the `find` tool uses
+`fd`; Pi manages both itself.
+
+LGTM preserves your tool list and codemode mode:
+
+| Your `defaultTools` | What LGTM adds |
+| --- | --- |
+| Not set | All four entries |
+| `[]` | Nothing |
+| Only `+name` and `-name` entries | Each of the four with no entry yet |
+| Any plain name, such as `read` | Only `+codemode` |
+
+LGTM does not add a tool that you already list as `name`, `+name`, or `-name`.
+`-builtin:codemode` in `extensions` stops only `+codemode`; the other three follow
+the table. Existing Pi settings get the same merge on refresh while the LGTM hook
+is present. A removed settings file stays removed after migration. Earlier LGTM
+releases wrote `["+codemode"]`; refresh adds the other three to that list.
 
 To check the change:
 
 1. Run `lgtm refresh`.
 2. Open the two global `AGENTS.md` files. Check their managed sections.
-3. Open the Pi settings file. Check `defaultTools` for `+codemode`.
+3. Open the Pi settings file. Check `defaultTools` for the four entries.
 4. Restart Pi, or use `/reload` to load the changed files.
 
-To disable codemode, add `-codemode` to the tool list. To stop guidance refresh,
-remove the LGTM-managed section after migration. Keep your personal text. To
-restore setup, run `lgtm init -g` again. Explicit codemode opt-outs remain in force;
-remove them yourself before setup if you want codemode enabled again.
+To opt out of one tool, add `-name`, such as `-grep` or `-codemode`.
+Project init and refresh also read `defaultTools` in your global
+`~/.pi/agent/settings.json`, without changing it, so they do not add back a tool
+that you excluded there:
+
+| Global setting | What a project does not gain |
+| --- | --- |
+| `-name` | `+name` |
+| `[]` | All four entries |
+| A list with a plain name | The three tools besides `+codemode` |
+| `-builtin:codemode` in `extensions` | `+codemode` |
+
+Other global values have no effect, so teammates without global setup still get
+all four. LGTM reads that file through links and past a byte order mark, as Pi
+does. A file that is missing, unreadable, or malformed counts as no preference
+for tools and packages. LGTM never removes an entry that a project already has.
+Pi applies project settings on top of global settings, so a project `+name` that
+already exists, or that was added on a teammate's machine, still overrides your
+global opt-out. For a certain opt-out, put `-name` in the project
+`.pi/settings.json`.
+
+To stop all additions, set `[]` in each file that LGTM manages. In Pi, `[]`
+disables all built-in tools. A project `[]` alone does not cancel global `+name`
+entries. A list with a plain name gets only `+codemode`; add `-codemode` to stop
+that. In a project file, a plain-name list replaces the global selection.
+
+To stop guidance refresh, remove the LGTM-managed section after migration. Keep
+your personal text. To restore setup, run `lgtm init -g` again. Explicit tool
+opt-outs remain in force; remove them yourself before setup if you want those
+tools enabled again.
 
 A refreshed hook is not proof that every Pi version or tool is supported. If Pi
 still reports an unverified hook, check its runtime evidence. Do not remove the
 warning or mark the hook verified without that check. In particular, codemode
 calls are not a new claim of verified LGTM enforcement.
+
+## User guide: subagent worker tools
+
+The bundled `worker` role of `pi-subagents` has a fixed tool list, so it lacks
+codemode, language-server, and web tools. Project Pi init and refresh add this to
+`.pi/settings.json`. Global settings do not get it:
+
+```json
+{
+  "subagents": {
+    "agentOverrides": {
+      "worker": { "tools": "inherit" }
+    }
+  }
+}
+```
+
+With `inherit`, the worker gets the built-in tools that `defaultTools` selects.
+A background worker also loads your extensions. Only `worker` changes; read-only
+roles keep their limits.
+
+To opt out, give the worker your own list in the project file, for example:
+
+```json
+{
+  "subagents": {
+    "agentOverrides": {
+      "worker": {
+        "tools": ["read", "grep", "find", "ls", "bash", "edit", "write"]
+      }
+    }
+  }
+}
+```
+
+Do not remove the entry: the next init or refresh adds it again. LGTM leaves any
+existing project `worker` entry unchanged.
+
+LGTM adds the entry only when it can see that nothing you configured is
+affected. When unsure, it adds nothing. For example, it adds nothing when:
+
+- `defaultTools` in either file is `[]`, has a plain name, or removes one of
+  `read`, `grep`, `find`, `ls`, `bash`, `edit`, or `write`;
+- a global or provider `worker` override has any key besides `description`,
+  `model`, `defaultProvider`, `fast`, `thinking`, or `tools: "inherit"`, or the
+  project has a provider `worker` override;
+- `subagents.disableBuiltins` is `true`, or `subagents.agentScanDirs` is set;
+- you may have your own `worker` agent in `.pi/agents`, `.agents`,
+  `~/.pi/agent/agents`, or `~/.agents`, or one of these cannot be fully read;
+- your global settings exist but cannot be read, or `HOME` is not set.
+
+LGTM checks only at init and refresh, and does not remove an `inherit` that is
+already there. So once the entry exists:
+
+- a later `disableBuiltins: true` no longer disables `worker` in that project;
+- later `defaultTools` limits apply to the worker;
+- a custom `worker` created later is affected until you edit the project entry.
+
+It also adds nothing when `PI_CODING_AGENT_DIR` or
+`PI_SUBAGENT_EXTRA_AGENT_DIRS` is set and not empty, or when a global
+`subagents`, `agentOverrides`, or `agentOverridesByProvider` value is not an
+object. It does not inspect agents that ship inside installed npm packages or
+nested agent directories. Pi applies a project override over a global one, field
+by field, so the entry also overrides the settings of a teammate whose machine
+differs from yours.
+
+MCP tools are separate. With Pi's built-in MCP, a child gets only the tools that
+`mcp:` selectors name in its `tools` list, such as `mcp:my-docs/get-item`. An
+`inherit` worker does not get them. To give it MCP tools, replace `inherit` with
+your own list that includes those selectors. The `pi-mcp-adapter` package has
+different rules; see the `pi-subagents` agent documentation, "MCP tools".
 
 ## Jev advisory tools and request privacy
 
@@ -409,17 +696,17 @@ is not classifier accuracy. The older live result in
 [the replay record](../jev-replay-results.md) is historical evidence, not a fresh
 live verification of the reference-input API.
 
-Run `cargo test --test jev_pi` for generated-extension and standalone-router
-integration checks. Run `node scripts/jev-coverage.cjs` with Node 24 and Rust
-installed to measure the original JS fragments and standalone TS sources, plus
-checkpoint integration. The loader verifies each rendered fragment byte-for-byte,
-then executes it under its original source filename. Node type stripping retains
-the TS source filenames for measurement. Pinned c8 writes real LCOV to
-`target/jev-coverage/lcov.info`. Coverage includes matching Jev JS/TS sources and
-the checkpoint template, including unexecuted files. The 80% line and branch
-thresholds remain unchanged. CI imports that report
-into SonarCloud; fixture files are classified as tests, not production sources.
-No coverage exclusions or fabricated counts replace missing execution.
+Run `cargo test --test jev_pi` for generated-extension integration checks. Run
+`node scripts/jev-coverage.cjs` with Node 24 and Rust installed to measure the
+original JS fragments, plus checkpoint integration. The loader verifies each
+rendered fragment byte-for-byte, then executes it under its original source
+filename. Node type stripping retains the checkpoint TS source filename for
+measurement. Pinned c8 writes real LCOV to `target/jev-coverage/lcov.info`.
+Coverage includes the `jev*.js` templates and `checkpoint.ts`, including
+unexecuted files. The 80% line and branch thresholds remain unchanged. CI imports
+that report into SonarCloud; fixture files are classified as tests, not
+production sources. No coverage exclusions or fabricated counts replace missing
+execution.
 
 A live replay needs separate owner approval and a bounded call/cost budget.
 Record source identities, model alias/version, failures, abstentions, elapsed
@@ -516,9 +803,7 @@ instructions, permissions, or deterministic checks. No raw excerpt is returned.
 
 ## Answer caching for explicit advisory tools
 
-The six explicit advisory tools do not cache answers. Standalone
-[Jev auto](../jev-auto.md) separately retains one transient routing hint and bounded
-notice-presentation deduplication; neither stores approval or command evidence.
+The six explicit advisory tools do not cache answers.
 No persistent answer cache ships. The decision rule is measurement first: caching is
 only justified when repeat queries of the same identity actually reuse answers
 enough to beat the cost and risk it adds. The offline preflight makes no live
@@ -541,10 +826,10 @@ removed. There is no native confirmation, staged commit assessment, or second
 assessment after notice presentation. Legacy veto or approval responses are
 diagnosed and ignored; they cannot become permission to block a tool.
 
-Advisory notices still use `lgtm-pi-heuristic-notices` version 1 with optional
-[Jev auto](../jev-auto.md) presentation. A notice does not approve an operation,
-change a failed check, or create verification evidence. Each tool event makes
-one bounded observer request, not an authorization transaction.
+Advisory notices still use `lgtm-pi-heuristic-notices` version 1. The LGTM
+extension shows them itself. A notice does not approve an operation, change a
+failed check, or create verification evidence. Each tool event makes one bounded
+observer request, not an authorization transaction.
 
 The bounded runtime identity helper remains because explicit Jev requests need
 to bind approved data to the installed extension and executable. Removing a
@@ -557,6 +842,13 @@ The bounded full-repository source scan preserves `.pi/extensions/`,
 subtrees `.pi/orca-recovery/`, `.pi/subagents/`, `.pi/subagent-output/`,
 `.pi/npm/`, and the root `.killer-whale/`. A real source-path limit remains a
 source-scan failure; it is not reported as aggregate-budget expiry.
+
+A failed required command is not a heuristic notice. Inspect the failure, repair
+its cause within the approved task, and rerun the check; do not ask for a waiver
+instead. An explicit check also reports incomplete containment as unverified: a
+command can exit successfully while a child process, even an unreaped zombie on
+Linux, remains. Passing tests alone do not prove that nothing was left behind.
+Ask the owner only when a repair needs new authority or a product decision.
 
 ## Path-scoped guidance
 

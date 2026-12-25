@@ -672,7 +672,7 @@ fn bool_field(value: &Value, key: &str) -> Result<bool, String> {
         .ok_or_else(|| format!("attestation field {key} is missing or not a boolean"))
 }
 
-fn resolve_initialized_root(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_initialized_root(path: &Path) -> Option<PathBuf> {
     let mut current = path.canonicalize().ok()?;
     loop {
         if let Ok(metadata) = fs::symlink_metadata(current.join(".lgtm/config.json"))

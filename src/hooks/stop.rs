@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::adapter::{ClaudeAdapter, HookAdapter, HookResponse, PiAdapter};
 use crate::checks::tiers::{self, Hook, Tier};
 use crate::checks::{EnforcementResult, Location, ResultEvidence, Status};
-use crate::checks::{commands, gitleaks, ruff, semgrep};
+use crate::checks::{commands, gitleaks, markdown, ruff, semgrep};
 use crate::policy::Severity;
 
 const CI_HEAD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -309,11 +309,19 @@ fn run_inner_with_options(
             .validate_workspace(hook_input.workspace.as_deref())
             .err()
     });
+    let mut markdown_files = Vec::new();
     let (paths, deleted, had_edits, ledger_issue, path_scan_status, mut reuse_uncertain) =
         if hook_input.check {
-            let (paths, status, reuse_uncertain) =
-                check_paths_with_deadline(&root, total_deadline)?;
-            (paths, BTreeSet::new(), false, None, status, reuse_uncertain)
+            let scan = scan_repository(&root, total_deadline)?;
+            markdown_files = scan.markdown;
+            (
+                scan.paths,
+                BTreeSet::new(),
+                false,
+                None,
+                scan.status,
+                scan.reuse_uncertain,
+            )
         } else {
             let touched = touched_paths(&root, hook_input.session_id.as_deref())?;
             (
@@ -360,7 +368,7 @@ fn run_inner_with_options(
         && path_scan_status.is_complete()
         && !deadline_expired(total_deadline);
     let mut results = if run_file_checks && (!paths.is_empty() || deleted.is_empty()) {
-        rerun_checks(&paths, total_deadline)
+        rerun_checks(&root, &paths, total_deadline)
     } else {
         Vec::new()
     };
@@ -377,7 +385,9 @@ fn run_inner_with_options(
         .collect();
     if run_file_checks {
         let intent = read_intent(&root, hook_input.session_id.as_deref());
-        let baseline = read_diff_baseline(&root, hook_input.session_id.as_deref());
+        let baseline =
+            super::diff_baseline::read_diff_baseline(&root, hook_input.session_id.as_deref())
+                .recorded();
         results.extend(crate::checks::diff::evaluate(
             &root,
             &touched,
@@ -464,6 +474,15 @@ fn run_inner_with_options(
         take_post_policy_command_gate_results(&mut command_run.results);
     results.extend(command_run.results);
     results.extend(commands::coverage_results(&coverage));
+    if markdown::selected_by(hook_input.check, tier, &overrides) {
+        let request = markdown::Request {
+            root: &root,
+            files: &markdown_files,
+            walk_complete: path_scan_status.is_complete(),
+            workspace: hook_input.workspace.as_deref(),
+        };
+        results.extend(markdown::check(&request, total_deadline));
+    }
     if !hook_input.check {
         let mut claim_evidence = command_run.evidence.clone();
         claim_evidence.extend(
@@ -1069,22 +1088,6 @@ fn take_post_policy_command_gate_results(
     protected
 }
 
-fn read_diff_baseline(root: &Path, session_id: Option<&str>) -> Option<BTreeSet<String>> {
-    let path = root.join(".lgtm/evidence/current-task.baseline.json");
-    let raw = crate::fsutil::read_optional_bounded(&path, 256 * 1_024);
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let recorded = value.get("session_id").and_then(|value| value.as_str());
-    if recorded != session_id {
-        return None;
-    }
-    value
-        .get("diff_files_before")?
-        .as_array()?
-        .iter()
-        .map(|file| file.as_str().map(str::to_string))
-        .collect()
-}
-
 fn relative_path(root: &Path, path: &str) -> Option<String> {
     Path::new(path)
         .strip_prefix(root)
@@ -1653,15 +1656,28 @@ fn check_path_scan_result(status: CheckPathScanStatus) -> Option<EnforcementResu
     })
 }
 
+#[cfg(test)]
 fn check_paths_with_deadline(
     root: &Path,
     deadline: Option<Instant>,
 ) -> Result<(Vec<String>, CheckPathScanStatus, bool), String> {
+    scan_repository(root, deadline).map(|scan| (scan.paths, scan.status, scan.reuse_uncertain))
+}
+
+struct RepositoryScan {
+    paths: Vec<String>,
+    markdown: Vec<PathBuf>,
+    status: CheckPathScanStatus,
+    reuse_uncertain: bool,
+}
+
+fn scan_repository(root: &Path, deadline: Option<Instant>) -> Result<RepositoryScan, String> {
     let mut paths = Vec::new();
     let mut entries_seen = 0;
     let mut scan = CheckPathScan {
         status: CheckPathScanStatus::Complete,
         reuse_uncertain: false,
+        markdown: Vec::new(),
     };
     collect_check_paths(
         root,
@@ -1678,7 +1694,12 @@ fn check_paths_with_deadline(
         scan.status = CheckPathScanStatus::Deadline;
     }
     scan.reuse_uncertain |= !scan.status.is_complete();
-    Ok((paths, scan.status, scan.reuse_uncertain))
+    Ok(RepositoryScan {
+        paths,
+        markdown: scan.markdown,
+        status: scan.status,
+        reuse_uncertain: scan.reuse_uncertain,
+    })
 }
 
 fn is_excluded_check_subtree(root: &Path, current: &Path) -> bool {
@@ -1712,9 +1733,17 @@ fn is_supported_check_path(path: &Path) -> bool {
         })
 }
 
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("md") || extension.eq_ignore_ascii_case("markdown")
+    })
+}
+
 struct CheckPathScan {
     status: CheckPathScanStatus,
     reuse_uncertain: bool,
+    // Kept apart from the check paths so other checks and digests never see it.
+    markdown: Vec<PathBuf>,
 }
 
 fn collect_check_paths(
@@ -1795,6 +1824,8 @@ fn collect_check_paths(
                 continue;
             };
             paths.push(path.to_owned());
+        } else if metadata.is_file() && is_markdown_path(&path) {
+            scan.markdown.push(path);
         }
         if !scan.status.is_complete() {
             break;
@@ -1825,7 +1856,11 @@ fn canonical_contained_file(root: &Path, file: &str) -> Option<String> {
     canonical.to_str().map(str::to_owned)
 }
 
-fn rerun_checks(paths: &[String], deadline: Option<Instant>) -> Vec<EnforcementResult> {
+fn rerun_checks(
+    root: &Path,
+    paths: &[String],
+    deadline: Option<Instant>,
+) -> Vec<EnforcementResult> {
     if paths.is_empty() {
         return vec![EnforcementResult {
             rule_id: "no-committed-secrets".to_string(),
@@ -1845,10 +1880,7 @@ fn rerun_checks(paths: &[String], deadline: Option<Instant>) -> Vec<EnforcementR
             },
         }];
     }
-    let mut result = deadline.map_or_else(
-        || gitleaks::scan(paths),
-        |deadline| gitleaks::scan_with_deadline(paths, deadline),
-    );
+    let mut result = gitleaks::scan_in_root(root, paths, deadline);
     if result.locations.is_empty() {
         result.locations = paths
             .iter()
@@ -2288,9 +2320,6 @@ mod tests {
 
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     struct TestTempDir {
         path: PathBuf,
@@ -4551,7 +4580,9 @@ mod tests {
         for (path, body) in [
             (
                 &active,
-                format!("touch {}; exec /bin/sleep 1", active_started.display()),
+                // A redirect marks the start without forking `touch`; the sleep
+                // outlasts the budget so the cutoff always lands on this command.
+                format!(": > {}; exec /bin/sleep 60", active_started.display()),
             ),
             (&later, format!("touch {}; exit 0", later_started.display())),
             (
@@ -4562,10 +4593,10 @@ mod tests {
                 ),
             ),
         ] {
-            std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("script");
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                .expect("script permissions");
+            std::fs::write(path, format!("{body}\n")).expect("script");
         }
+        // The scripts run as `/bin/sh <path>`: executing a file this process just
+        // wrote can fail with ETXTBSY while another test thread is forking.
         std::fs::write(
             root.join(".lgtm/config.json"),
             serde_json::json!({
@@ -4577,7 +4608,7 @@ mod tests {
                     "root": ".",
                     "commands": [
                         {
-                            "argv": [active.to_string_lossy()],
+                            "argv": ["/bin/sh", active.to_string_lossy()],
                             "cwd": ".",
                             "timeout_seconds": 30,
                             "tier": "full",
@@ -4586,7 +4617,7 @@ mod tests {
                             "confidence": "high"
                         },
                         {
-                            "argv": [later.to_string_lossy()],
+                            "argv": ["/bin/sh", later.to_string_lossy()],
                             "cwd": ".",
                             "timeout_seconds": 30,
                             "tier": "full",
@@ -4596,7 +4627,7 @@ mod tests {
                         }
                     ],
                     "coverage": [{
-                        "argv": [coverage.to_string_lossy()],
+                        "argv": ["/bin/sh", coverage.to_string_lossy()],
                         "cwd": ".",
                         "timeout_seconds": 30,
                         "scope": "unit",
@@ -4619,12 +4650,15 @@ mod tests {
         });
         let mut input = std::io::Cursor::new(payload.to_string());
         let mut output = Vec::new();
+        // The budget clock starts before the first command is spawned, so it must
+        // cover shell startup on a loaded machine. At 100 ms the command was cut
+        // off before it could record that it had started.
         let code = run_inner_with_budget(
             &mut input,
             &mut output,
             &ClaudeAdapter,
             crate::adapter::HookEvent::Stop,
-            Duration::from_millis(100),
+            Duration::from_secs(5),
         )
         .expect("Stop runs");
 

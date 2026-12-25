@@ -68,20 +68,6 @@ fn upgrades_v0130_project_and_global_jev_extensions_with_exact_backup() {
     }
 }
 
-#[test]
-fn standalone_jev_auto_routes_each_step_and_filters_only_notices() {
-    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut node = Command::new("node");
-    node.arg("--experimental-strip-types")
-        .arg(manifest.join("tests/fixtures/pi/jev_auto.cjs"))
-        .arg(manifest.join("templates/pi/jev-auto.ts"))
-        .current_dir(manifest);
-    assert!(
-        run_bounded(&mut node).success(),
-        "Jev auto integration failed"
-    );
-}
-
 // Each scenario owns a separate process and temporary project.
 fn assert_notice_producer(scenario: &str) {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -89,7 +75,6 @@ fn assert_notice_producer(scenario: &str) {
     node.arg("--experimental-strip-types")
         .arg(manifest.join("tests/fixtures/pi/notice_producer.cjs"))
         .arg(env!("CARGO_BIN_EXE_lgtm"))
-        .arg(manifest.join("templates/pi/jev-auto-gates.ts"))
         .arg(scenario)
         .current_dir(manifest);
     let status = run_with_budget(&mut node, Duration::from_secs(75));

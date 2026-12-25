@@ -87,13 +87,16 @@ pub fn preview_with_agent(root: &Path, agent: InitAgent) -> Result<InitSummary, 
     if let Some(path) = pi_settings_path.as_deref() {
         let _ = pi_config::validate_settings(path)?;
     }
-    if let Some(path) = pi_lsp_path.as_deref() {
-        let _ = pi_config::validate_lsp(path)?;
-    }
+    let pi_lsp_render = pi_lsp_path
+        .as_deref()
+        .map(pi_config::validate_lsp)
+        .transpose()?
+        .and_then(pi_config::render_lsp);
+    let tracks_lsp = tracks_lsp(pi_lsp_path.as_deref(), pi_lsp_render.as_deref());
     let _ = validate_config(&config_path)?;
     let mut notes = vec!["dry-run: no files changed".to_string()];
     note_unsupported_repo(&detection, &mut notes);
-    notes.push(track_note(agent));
+    notes.push(track_note(agent, tracks_lsp));
     if let Some(note) = override_precedence_note(root, agent) {
         notes.push(note);
     }
@@ -145,10 +148,10 @@ pub fn preview_with_agent(root: &Path, agent: InitAgent) -> Result<InitSummary, 
         files_written.push(label.to_string());
     }
     if agent == InitAgent::Pi {
-        files_written.extend([
-            ".pi/settings.json".to_string(),
-            ".pi/pi-lsp.json".to_string(),
-        ]);
+        files_written.push(".pi/settings.json".to_string());
+    }
+    if tracks_lsp {
+        files_written.push(".pi/pi-lsp.json".to_string());
     }
     Ok(InitSummary {
         detection,
@@ -281,8 +284,11 @@ pub fn run_with_agent(
     let mut files_written = Vec::new();
     let mut notes = Vec::new();
 
+    let pi_lsp_render = validated_pi_lsp.and_then(pi_config::render_lsp);
+    let tracks_lsp = tracks_lsp(pi_lsp_path.as_deref(), pi_lsp_render.as_deref());
+
     note_unsupported_repo(&detection, &mut notes);
-    notes.push(track_note(agent));
+    notes.push(track_note(agent, tracks_lsp));
     if let Some(note) = override_precedence_note(root, agent) {
         notes.push(note);
     }
@@ -316,8 +322,9 @@ pub fn run_with_agent(
         InitAgent::Codex => validated_settings.and_then(codex::render_hooks),
         InitAgent::Pi => None,
     };
-    let pi_settings_render = validated_pi_settings.and_then(pi_config::render_settings);
-    let pi_lsp_render = validated_pi_lsp.and_then(pi_config::render_lsp);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let pi_settings_render = validated_pi_settings
+        .and_then(|existing| pi_config::render_settings(existing, root, home.as_deref()));
     let (rules_render, rules_notes) = match agent {
         InitAgent::Claude => (None, Vec::new()),
         InitAgent::Codex => {
@@ -485,11 +492,21 @@ fn override_precedence_note(root: &Path, agent: InitAgent) -> Option<String> {
     }
 }
 
-fn track_note(agent: InitAgent) -> String {
+// The server file is only worth tracking when init writes it or it is there.
+fn tracks_lsp(path: Option<&Path>, render: Option<&[u8]>) -> bool {
+    path.is_some_and(|path| render.is_some() || path.is_file())
+}
+
+fn track_note(agent: InitAgent, tracks_lsp: bool) -> String {
     let hook_target = hooks_label(agent).unwrap_or("no hook configuration (guidance only)");
     if agent == InitAgent::Pi {
+        let settings = if tracks_lsp {
+            ".pi/settings.json, and .pi/pi-lsp.json"
+        } else {
+            "and .pi/settings.json"
+        };
         return format!(
-            "track .lgtm/config.json, .lgtm/execpolicy.json, {hook_target}, .pi/settings.json, and .pi/pi-lsp.json; **/.lgtm/evidence/ is transient"
+            "track .lgtm/config.json, .lgtm/execpolicy.json, {hook_target}, {settings}; **/.lgtm/evidence/ is transient"
         );
     }
     format!(

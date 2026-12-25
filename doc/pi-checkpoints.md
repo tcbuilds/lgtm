@@ -7,8 +7,8 @@ planned installation without writing it. Reload or restart Pi after installation
 
 This is separate from the LGTM enforcement extension. It can write documents in
 any active Git repository, even one without LGTM policy. Checkpointing does not
-perform Jev routing. CLI init installs the separate embedded global Jev auto pair
-alongside the checkpoint; see [Jev auto setup](jev-auto.md#install-and-verify).
+perform Jev routing. CLI init no longer installs the
+[automatic JEV Auto router](jev-auto.md).
 
 ## What happens before automatic compaction
 

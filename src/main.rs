@@ -117,7 +117,7 @@ enum Command {
         #[arg(long)]
         tier: Option<CheckTier>,
     },
-    /// Refresh all tracked LGTM-managed files after a binary replacement.
+    /// Refresh tracked LGTM-managed files and the current project's Pi installation.
     #[command(alias = "refresh-pi")]
     Refresh,
     #[command(name = "__command-supervisor", hide = true)]
@@ -296,7 +296,8 @@ fn run(command: Command) -> ExitCode {
                 eprintln!("init failed: {error}");
                 return ExitCode::FAILURE;
             }
-            if let Err(error) = init::jev_auto::install(&home, init::jev_auto::Intent::Init, true) {
+            if let Err(error) = init::jev_auto::retire(&home, true) {
+                let error = init::jev_auto::retirement_failure(&error);
                 eprintln!("init failed: global Jev auto ({error})");
                 return ExitCode::FAILURE;
             }
@@ -320,12 +321,15 @@ fn run(command: Command) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-            match init::jev_auto::install(&home, init::jev_auto::Intent::Init, dry_run) {
+            match init::jev_auto::retire(&home, dry_run) {
                 Ok(note) => {
-                    println!("  note: {note}");
+                    if let Some(note) = note {
+                        println!("  note: {note}");
+                    }
                     result
                 }
                 Err(error) => {
+                    let error = init::jev_auto::retirement_failure(&error);
                     eprintln!(
                         "init failed: global Jev auto ({error}); earlier init outputs remain installed"
                     );
@@ -1605,6 +1609,10 @@ fn run_doctor() -> ExitCode {
         }
         Ok(_) => println!("config gates: legacy or none detected"),
         Err(reason) => println!("config gates: invalid ({reason})"),
+    }
+    let environment = lgtm::doctor::ProbeEnvironment::from_process();
+    for line in lgtm::doctor::tool_health(Path::new("."), &environment) {
+        println!("{line}");
     }
     ExitCode::SUCCESS
 }

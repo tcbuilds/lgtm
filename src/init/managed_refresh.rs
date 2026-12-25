@@ -6,7 +6,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::fs::{
-    commit_write, create_dir_all, preflight_file_targets, preflight_targets, stage_private_write,
+    BatchWrite, Commit, Mode, commit_batch, commit_write, create_dir_all, preflight_file_targets,
+    preflight_targets,
 };
 use super::{
     InitAgent, InitError, codex, config, global, pi_config, read_if_exists, rules, settings,
@@ -21,14 +22,38 @@ pub(super) fn guidance_paths(root: &Path, agent: InitAgent, is_global: bool) -> 
     paths
 }
 
-pub(super) fn refresh(
-    root: &Path,
-    agent: InitAgent,
-    is_global: bool,
-    rules_only: bool,
-    known_guidance: &[PathBuf],
-    codex_digest: Option<&str>,
-) -> Result<usize, InitError> {
+/// What refresh does with a Pi settings file that does not exist.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AbsentPiSettings {
+    /// Its absence may be deliberate.
+    Keep,
+    /// The confirmed current project gets the managed defaults.
+    Create,
+}
+
+/// One registered or adopted installation to refresh.
+pub(super) struct Request<'a> {
+    pub(super) root: &'a Path,
+    pub(super) agent: InitAgent,
+    pub(super) is_global: bool,
+    pub(super) rules_only: bool,
+    pub(super) known_guidance: &'a [PathBuf],
+    pub(super) codex_digest: Option<&'a str>,
+    pub(super) home: &'a Path,
+    pub(super) absent_pi_settings: AbsentPiSettings,
+}
+
+pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
+    let &Request {
+        root,
+        agent,
+        is_global,
+        rules_only,
+        known_guidance,
+        codex_digest,
+        home,
+        absent_pi_settings,
+    } = request;
     let mut writes = Vec::new();
     let guidance_agent = if is_global { InitAgent::Claude } else { agent };
     plan_guidance(root, guidance_agent, known_guidance, &mut writes)?;
@@ -67,7 +92,7 @@ pub(super) fn refresh(
             }
         }
         if !is_global && agent == InitAgent::Pi && root.join(".pi/extensions/lgtm.ts").is_file() {
-            plan_pi_settings(root, &mut writes)?;
+            plan_pi_settings(root, home, absent_pi_settings, &mut writes)?;
         }
     }
     write_batch(root, writes)
@@ -193,15 +218,27 @@ fn plan_execpolicy(root: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<
     Ok(())
 }
 
-fn plan_pi_settings(root: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), InitError> {
+fn plan_pi_settings(
+    root: &Path,
+    home: &Path,
+    absent: AbsentPiSettings,
+    writes: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), InitError> {
     let settings = root.join(".pi/settings.json");
-    if read_if_exists(&settings)?.is_some()
-        && let Some(bytes) = pi_config::render_settings(pi_config::validate_settings(&settings)?)
+    let lsp = root.join(".pi/pi-lsp.json");
+    let create = absent == AbsentPiSettings::Create;
+    // A linked file reads as absent, so it must be refused before creating one.
+    if create {
+        preflight_targets(root, &[&settings, &lsp])?;
+        preflight_file_targets(&[&settings, &lsp])?;
+    }
+    if (create || read_if_exists(&settings)?.is_some())
+        && let Some(bytes) =
+            pi_config::render_settings(pi_config::validate_settings(&settings)?, root, Some(home))
     {
         writes.push((settings, bytes));
     }
-    let lsp = root.join(".pi/pi-lsp.json");
-    if read_if_exists(&lsp)?.is_some()
+    if (create || read_if_exists(&lsp)?.is_some())
         && let Some(bytes) = pi_config::render_lsp(pi_config::validate_lsp(&lsp)?)
     {
         writes.push((lsp, bytes));
@@ -210,22 +247,194 @@ fn plan_pi_settings(root: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result
 }
 
 fn write_batch(root: &Path, writes: Vec<(PathBuf, Vec<u8>)>) -> Result<usize, InitError> {
+    write_batch_with(root, writes, &mut commit_write)
+}
+
+fn write_batch_with(
+    root: &Path,
+    writes: Vec<(PathBuf, Vec<u8>)>,
+    commit: &mut Commit<'_>,
+) -> Result<usize, InitError> {
     let targets: Vec<&Path> = writes.iter().map(|(path, _)| path.as_path()).collect();
     preflight_targets(root, &targets)?;
     preflight_file_targets(&targets)?;
     let mut staged = Vec::new();
     for (path, bytes) in writes {
-        if read_if_exists(&path)?.as_deref().map(str::as_bytes) == Some(bytes.as_slice()) {
+        let existing = read_if_exists(&path)?;
+        if existing.as_deref().map(str::as_bytes) == Some(bytes.as_slice()) {
             continue;
         }
         if let Some(parent) = path.parent() {
             create_dir_all(parent)?;
         }
-        staged.push(stage_private_write(&path, &bytes)?);
+        // These two are ordinary project files, not owner-only state.
+        let mode = if [".pi/settings.json", ".pi/pi-lsp.json"]
+            .iter()
+            .any(|relative| path == root.join(relative))
+        {
+            Mode::Project
+        } else {
+            Mode::Private
+        };
+        staged.push(BatchWrite::stage(path, bytes, existing, mode)?);
     }
-    let count = staged.len();
-    for write in staged {
-        commit_write(write)?;
+    commit_batch(staged, commit)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("lgtm-batch-{}-{name}", std::process::id()));
+            fs::create_dir_all(&path).expect("scratch directory");
+            Self(path)
+        }
+
+        /// One replaced file, one created file, then a second replaced file.
+        fn writes(&self) -> Vec<(PathBuf, Vec<u8>)> {
+            fs::write(self.0.join("first"), "old first").expect("first");
+            fs::write(self.0.join("last"), "old last").expect("last");
+            ["first", "created", "last"]
+                .map(|name| (self.0.join(name), format!("new {name}").into_bytes()))
+                .into()
+        }
+
+        fn read(&self, name: &str) -> Option<String> {
+            fs::read_to_string(self.0.join(name)).ok()
+        }
+
+        /// Run the batch, failing the numbered commits, after `before` each one.
+        fn run(&self, failing: &[usize], mut before: impl FnMut(usize)) -> InitError {
+            let writes = self.writes();
+            #[cfg(unix)]
+            set_mode(&self.0.join("first"), 0o640);
+            let mut call = 0;
+            write_batch_with(&self.0, writes, &mut |staged| {
+                call += 1;
+                before(call);
+                if failing.contains(&call) {
+                    return Err(InitError::Write {
+                        path: staged.final_path.clone(),
+                        source: std::io::Error::other("injected"),
+                    });
+                }
+                commit_write(staged)
+            })
+            .expect_err("batch must fail")
+        }
     }
-    Ok(count)
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[test]
+    fn a_failed_commit_restores_replaced_files_and_removes_created_ones() {
+        let scratch = Scratch::new("restore");
+        let error = scratch.run(&[3], |_| {});
+        assert!(matches!(error, InitError::Write { .. }), "{error}");
+        assert_eq!(scratch.read("first").as_deref(), Some("old first"));
+        assert_eq!(scratch.read("created"), None);
+        assert_eq!(scratch.read("last").as_deref(), Some("old last"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = fs::metadata(scratch.0.join("first")).expect("metadata");
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+        }
+        assert_eq!(fs::read_dir(&scratch.0).expect("entries").count(), 2);
+    }
+
+    #[test]
+    fn a_failed_second_settings_write_restores_the_first() {
+        let scratch = Scratch::new("planned");
+        let settings = scratch.0.join(".pi/settings.json");
+        let lsp = scratch.0.join(".pi/pi-lsp.json");
+        fs::create_dir_all(scratch.0.join(".pi")).expect("Pi directory");
+        fs::write(&settings, r#"{"theme":"dark"}"#).expect("settings");
+        // A flat server map is rewritten whatever servers this machine has.
+        let owned = r#"{"owner":{"command":["owner-lsp"],"extensions":[".own"]}}"#;
+        fs::write(&lsp, owned).expect("LSP config");
+        let mut writes = Vec::new();
+        plan_pi_settings(
+            &scratch.0,
+            &scratch.0,
+            AbsentPiSettings::Create,
+            &mut writes,
+        )
+        .expect("plan");
+        assert_eq!(writes.len(), 2);
+        let mut call = 0;
+        write_batch_with(&scratch.0, writes, &mut |staged| {
+            call += 1;
+            if call == 2 {
+                return Err(InitError::Write {
+                    path: staged.final_path.clone(),
+                    source: std::io::Error::other("injected"),
+                });
+            }
+            commit_write(staged)
+        })
+        .expect_err("second write fails");
+        assert_eq!(
+            fs::read_to_string(settings).expect("settings"),
+            r#"{"theme":"dark"}"#
+        );
+        assert_eq!(fs::read_to_string(lsp).expect("LSP config"), owned);
+    }
+
+    #[test]
+    fn a_failed_second_commit_restores_the_first() {
+        let scratch = Scratch::new("second");
+        scratch.run(&[2], |_| {});
+        assert_eq!(scratch.read("first").as_deref(), Some("old first"));
+        assert_eq!(scratch.read("created"), None);
+    }
+
+    #[test]
+    fn a_failed_restore_names_every_file_that_keeps_new_content() {
+        let scratch = Scratch::new("unrestored");
+        let message = scratch.run(&[3, 4], |_| {}).to_string();
+        for name in ["first", "created"] {
+            let path = scratch.0.join(name);
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert_eq!(scratch.read(name), Some(format!("new {name}")));
+        }
+        let (_, unrestored) = message.split_once("not restored: ").expect("list");
+        assert!(!unrestored.contains(&scratch.0.join("last").display().to_string()));
+        assert!(message.contains("lgtm refresh"), "{message}");
+    }
+
+    #[test]
+    fn rollback_leaves_and_reports_a_file_changed_after_its_commit() {
+        let scratch = Scratch::new("changed");
+        let first = scratch.0.join("first");
+        let message = scratch
+            .run(&[3], |call| {
+                if call == 3 {
+                    fs::write(&first, "owner edit").expect("concurrent edit");
+                }
+            })
+            .to_string();
+        assert_eq!(scratch.read("first").as_deref(), Some("owner edit"));
+        assert!(
+            message.contains("changed after it was written"),
+            "{message}"
+        );
+    }
 }

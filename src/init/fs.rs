@@ -366,6 +366,124 @@ pub(super) fn commit_write(mut staged: StagedWrite) -> Result<(), InitError> {
     })
 }
 
+/// The rename step of a batch, injectable so that tests can make it fail.
+pub(super) type Commit<'a> = dyn FnMut(StagedWrite) -> Result<(), InitError> + 'a;
+
+/// The mode a batch write ends up with on Unix.
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    /// Owner only, as for backups.
+    Private,
+    /// As `init` writes project files: an existing mode, else 0644.
+    Project,
+}
+
+/// A staged write together with what is needed to undo it.
+pub(super) struct BatchWrite {
+    staged: StagedWrite,
+    written: Written,
+}
+
+struct Written {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    /// Absent when the batch creates the file.
+    previous: Option<(Vec<u8>, std::fs::Permissions)>,
+}
+
+impl BatchWrite {
+    /// Stage `bytes` over `path`, which currently holds `previous`.
+    pub(super) fn stage(
+        path: PathBuf,
+        bytes: Vec<u8>,
+        previous: Option<String>,
+        mode: Mode,
+    ) -> Result<Self, InitError> {
+        let previous = match previous {
+            None => None,
+            Some(contents) => {
+                let metadata =
+                    std::fs::symlink_metadata(&path).map_err(|source| InitError::Read {
+                        path: path.clone(),
+                        source,
+                    })?;
+                Some((contents.into_bytes(), metadata.permissions()))
+            }
+        };
+        Ok(Self {
+            staged: match mode {
+                Mode::Private => stage_private_write(&path, &bytes)?,
+                Mode::Project => stage_write(&path, &bytes)?,
+            },
+            written: Written {
+                path,
+                bytes,
+                previous,
+            },
+        })
+    }
+}
+
+/// Commit every write, or restore the ones already committed and return why.
+pub(super) fn commit_batch(
+    writes: Vec<BatchWrite>,
+    commit: &mut Commit<'_>,
+) -> Result<usize, InitError> {
+    let mut committed = Vec::with_capacity(writes.len());
+    for write in writes {
+        if let Err(cause) = commit(write.staged) {
+            return Err(roll_back(committed, commit, cause));
+        }
+        committed.push(write.written);
+    }
+    Ok(committed.len())
+}
+
+fn roll_back(committed: Vec<Written>, commit: &mut Commit<'_>, cause: InitError) -> InitError {
+    let (replaced, created): (Vec<_>, Vec<_>) = committed
+        .into_iter()
+        .partition(|written| written.previous.is_some());
+    let mut unrestored = Vec::new();
+    for written in replaced.iter().rev() {
+        if let Err(reason) = restore(written, commit) {
+            unrestored.push(format!("{} ({reason})", written.path.display()));
+        }
+    }
+    // A created file may be the only backup of a replacement that stayed.
+    let keep_created = !unrestored.is_empty();
+    for written in created.iter().rev() {
+        let outcome = if keep_created {
+            Err("kept, it may be a backup".to_string())
+        } else {
+            restore(written, commit)
+        };
+        if let Err(reason) = outcome {
+            unrestored.push(format!("{} ({reason})", written.path.display()));
+        }
+    }
+    if unrestored.is_empty() {
+        return cause;
+    }
+    InitError::PartialWrite {
+        cause: cause.to_string(),
+        paths: unrestored.join(", "),
+    }
+}
+
+fn restore(written: &Written, commit: &mut Commit<'_>) -> Result<(), String> {
+    let path = &written.path;
+    let current = read_if_exists(path).map_err(|error| error.to_string())?;
+    if current.as_deref().map(str::as_bytes) != Some(written.bytes.as_slice()) {
+        return Err("changed after it was written; left as it is".to_string());
+    }
+    let Some((bytes, permissions)) = &written.previous else {
+        return std::fs::remove_file(path).map_err(|error| error.to_string());
+    };
+    let staged = stage_private_write(path, bytes).map_err(|error| error.to_string())?;
+    commit(staged).map_err(|error| error.to_string())?;
+    std::fs::set_permissions(path, permissions.clone()).map_err(|error| error.to_string())
+}
+
 /// Build a hard-to-guess, collision-resistant temp file name for a target file.
 ///
 /// Combines the target name, PID, nanoseconds since the epoch, and a

@@ -1,0 +1,98 @@
+diff --git a/extension.ts b/extension.ts
+index 85ad4fb..24c4778 100644
+--- a/extension.ts
++++ b/extension.ts
+@@ -19,7 +19,6 @@ const MAX_BINARY_BYTES = 128 * 1024 * 1024;
+ const NORMAL_TIMEOUT_MS = 10_000;
+ const POLICY_INPUT_MARKER = "lgtm-pi-policy-input-v1";
+ const NOTICE_PROTOCOL = "lgtm-pi-heuristic-notices";
+-const NOTICE_TIMEOUT_MS = 1_500;
+ const MAX_NOTICE_COORDINATE = 1_000_000_000;
+ const FAILURE_ENTRY = "lgtm";
+ const MAX_NOTIFIED_FAILURES = 32;
+@@ -401,7 +400,7 @@ function appendFailure(pi, ctx, eventType, reason, sessionState, generation) {
+   sessionState.notifiedFailures.add(warningKey);
+   try {
+     // Presentation is optional; a classifier never changes this failure or its gate decision.
+-    void presentGateNotices(pi, ctx, eventType, { identity: null, items: [{
++    presentGateNotices(pi, ctx, eventType, { identity: null, items: [{
+       kind: "unverified", ruleId: `pi-${warningKey}`, path: null, line: null, candidateId: null,
+     }] }, sessionState, sessionState.controller.signal);
+   } catch {
+@@ -589,51 +588,30 @@ function validNoticeResponse(eventType, response) {
+   });
+ }
+ 
+-async function presentGateNotices(pi, ctx, eventType, notices, state, signal) {
+-  const generation = state.generation;
++function presentGateNotices(pi, ctx, eventType, notices, state, signal) {
++  // A replaced session aborts its signal, so stale notices are never shown.
++  if (signal?.aborted) return;
+   const key = createHash("sha256").update(JSON.stringify([eventType, notices])).digest("hex");
+   if (state.noticeKeys.has(key)) return;
+-  if (state.noticeKeys.size >= 256) state.noticeKeys.delete(state.noticeKeys.keys().next().value);
+-  const owner = {};
+-  state.noticeKeys.set(key, owner);
+-  let delivered = false;
+-  const fallback = () => {
+-    if (generation !== state.generation || signal?.aborted) return;
+-    delivered = true;
++  const diagnostic = notices.items.length === 1 && notices.items[0].kind === "unverified"
++    && notices.items[0].ruleId.startsWith("pi-") ? notices.items[0].ruleId.slice(3) : undefined;
++  if (!diagnostic) {
+     try {
+-      const diagnostic = notices.items.length === 1 && notices.items[0].kind === "unverified"
+-        && notices.items[0].ruleId.startsWith("pi-") ? notices.items[0].ruleId.slice(3) : undefined;
+-      if (diagnostic) {
+-        ctx.ui?.notify(`LGTM Pi hook is unverified (${diagnostic}). Check LGTM session entries; after updating LGTM, run lgtm refresh and /reload.`, "warning");
+-      } else {
+-        pi.appendEntry("lgtm-heuristic-notices", { event: eventType, key, count: notices.items.length, visibility: "warning" });
+-        ctx.ui?.notify(`LGTM: ${notices.items.length} nonblocking review notice(s). See session entries.`, "warning");
+-      }
++      pi.appendEntry("lgtm-heuristic-notices", { event: eventType, key, count: notices.items.length, visibility: "warning" });
+     } catch {
+-      // Optional presentation cannot deny an operation or manufacture evidence.
++      // A missing session entry must not hide the notice itself.
+     }
+-  };
+-  let timer;
++  }
+   try {
+-    if (ctx.isProjectTrusted?.() !== true || typeof pi.events?.emit !== "function") return fallback();
+-    let done;
+-    const completed = new Promise((resolve) => {
+-      done = (presented = true) => { delivered = presented; resolve(presented); };
+-    });
+-    const request = { protocol: NOTICE_PROTOCOL, version: 1, event: eventType,
+-      notices: cloneJson(notices), ctx, signal, handled: false, done };
+-    pi.events.emit("jev-auto:gate", request);
+-    if (request.handled !== true) return fallback();
+-    const finished = await Promise.race([completed, new Promise((resolve) => {
+-      timer = setTimeout(() => resolve(false), NOTICE_TIMEOUT_MS);
+-    })]);
+-    if (!finished) fallback();
++    ctx.ui?.notify(diagnostic
++      ? `LGTM Pi hook is unverified (${diagnostic}). Check LGTM session entries; after updating LGTM, run lgtm refresh and /reload.`
++      : `LGTM: ${notices.items.length} nonblocking review notice(s). See session entries.`, "warning");
+   } catch {
+-    fallback();
+-  } finally {
+-    clearTimeout(timer);
+-    if (!delivered && generation === state.generation && state.noticeKeys.get(key) === owner) state.noticeKeys.delete(key);
++    // Optional presentation cannot deny an operation; an unshown notice is retried.
++    return;
+   }
++  if (state.noticeKeys.size >= 256) state.noticeKeys.delete(state.noticeKeys.keys().next().value);
++  state.noticeKeys.set(key, true);
+ }
+ 
+ function validToolResultContentItem(item) {
+@@ -749,7 +727,7 @@ async function handle(pi, eventType, event, ctx, sessionState) {
+       appendFailure(pi, ctx, eventType, "child_diagnostics", sessionState, generation);
+     }
+     if (result.response?.notices) {
+-      await presentGateNotices(pi, ctx, eventType, result.response.notices, sessionState, signal);
++      presentGateNotices(pi, ctx, eventType, result.response.notices, sessionState, signal);
+       return eventType === "tool_result" ? mergeToolResult(event, undefined, ctx) : undefined;
+     }
+     return eventType === "tool_result" ? mergeToolResult(event, result.response, ctx) : undefined;

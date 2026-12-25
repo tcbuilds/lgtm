@@ -2742,3 +2742,221 @@ fn failed_coverage_is_reported_by_explicit_check_without_hook_denial() {
     let record = latest_evidence(&repo);
     assert_eq!(record["coverage"][0]["status"], "failed");
 }
+
+#[cfg(target_os = "linux")]
+const EVIDENCE_PATH: &str = ".lgtm/evidence/evidence.jsonl";
+#[cfg(target_os = "linux")]
+const EVIDENCE_LIMIT_BYTES: usize = 5 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const EVIDENCE_SENTINEL: &str = "EVIDENCE-SENTINEL-96";
+#[cfg(target_os = "linux")]
+const BOUNDED_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+enum BadEvidence {
+    Directory,
+    OutsideSymlink,
+    Fifo,
+    Unreadable,
+}
+
+// Regular-file capture cannot fill a pipe, so the deadline is the only wait.
+#[cfg(target_os = "linux")]
+fn run_deadline_full_check(repo: &TempRepo) -> Output {
+    use std::os::unix::process::CommandExt;
+
+    let capture = TempRepo::new();
+    let create = |name: &str| std::fs::File::create(capture.path().join(name)).expect("capture");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args(["check", "--tier", "full"])
+        .current_dir(repo.path())
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(create("stdout"))
+        .stderr(create("stderr"))
+        .spawn()
+        .expect("full check starts");
+    let deadline = std::time::Instant::now() + BOUNDED_CHECK_DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("full check status") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: the unreaped child leads the process group created for it above.
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+            child.wait().expect("timed-out check is reaped");
+            panic!("full check exceeded {BOUNDED_CHECK_DEADLINE:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let read = |name: &str| std::fs::read(capture.path().join(name)).expect("captured stream");
+    Output {
+        status,
+        stdout: read("stdout"),
+        stderr: read("stderr"),
+    }
+}
+
+// One full-tier required command that records its run and exits as requested.
+#[cfg(target_os = "linux")]
+fn required_command_repo(exit_code: u8) -> TempRepo {
+    let repo = TempRepo::new();
+    repo.write("src/app.rs", "pub fn value() -> u8 { 1 }\n");
+    repo.write(
+        "bin/required-check",
+        &format!("#!/bin/sh\nprintf x >> \"$1\"\nexit {exit_code}\n"),
+    );
+    let executable = repo.path().join("bin/required-check");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("fixture executable");
+    repo.write(
+        ".lgtm/config.json",
+        &json!({
+            "version": "2",
+            "profile": "default",
+            "workspaces": [{
+                "id": "tests",
+                "language": "shell",
+                "root": ".",
+                "commands": [{
+                    "argv": [executable, repo.path().join("command-runs")],
+                    "cwd": ".",
+                    "timeout_seconds": 10,
+                    "tier": "full",
+                    "purpose": "test",
+                    "source": "fixture",
+                    "confidence": "high"
+                }],
+                "coverage": []
+            }],
+            "disabled_rules": [],
+            "severity_overrides": {}
+        })
+        .to_string(),
+    );
+    std::fs::create_dir_all(repo.path().join(".lgtm/evidence")).expect("evidence directory");
+    repo
+}
+
+// Returns false when this process can read a mode 000 file, such as under root.
+#[cfg(target_os = "linux")]
+fn plant_bad_evidence(repo: &TempRepo, shape: BadEvidence, outside: &TempRepo) -> bool {
+    let evidence = repo.path().join(EVIDENCE_PATH);
+    match shape {
+        BadEvidence::Directory => std::fs::create_dir(&evidence).expect("evidence directory"),
+        BadEvidence::OutsideSymlink => {
+            outside.write("target", EVIDENCE_SENTINEL);
+            std::os::unix::fs::symlink(outside.path().join("target"), &evidence)
+                .expect("evidence symlink");
+        }
+        BadEvidence::Fifo => {
+            let path = std::ffi::CString::new(evidence.as_os_str().as_bytes()).expect("C path");
+            // SAFETY: `path` is a valid NUL-terminated string for the duration of the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+        }
+        BadEvidence::Unreadable => {
+            repo.write(EVIDENCE_PATH, EVIDENCE_SENTINEL);
+            std::fs::set_permissions(&evidence, std::fs::Permissions::from_mode(0o000))
+                .expect("unreadable evidence");
+            return std::fs::File::open(&evidence).is_err();
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn assert_no_sentinel(output: &Output, context: &str) {
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains(EVIDENCE_SENTINEL), "{context}: {text}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_evidence_rejected(shape: BadEvidence, command_exit: u8, reason: &str) {
+    let repo = required_command_repo(command_exit);
+    let outside = TempRepo::new();
+    let context = format!("{shape:?}, command exit {command_exit}");
+    if !plant_bad_evidence(&repo, shape, &outside) {
+        eprintln!("skipping: {context}: mode 000 does not deny this user");
+        return;
+    }
+
+    let output = run_deadline_full_check(&repo);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{context}: {stderr}");
+    assert!(
+        stderr.contains("check failed: entity=hook reason=") && stderr.contains(reason),
+        "{context}: {stderr}"
+    );
+    // Empty stdout rules out `lgtm: passed` and every other success summary.
+    assert!(stdout.is_empty(), "{context}: {stdout}");
+    assert_eq!(repo.read("command-runs"), "x", "{context}");
+    assert_no_sentinel(&output, &context);
+    if let BadEvidence::OutsideSymlink = shape {
+        assert_eq!(outside.read("target"), EVIDENCE_SENTINEL, "{context}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_check_never_succeeds_when_evidence_cannot_be_persisted() {
+    const NOT_REGULAR: &str = "evidence path is not a regular file";
+    let cases = [
+        (BadEvidence::Directory, 7, NOT_REGULAR),
+        (BadEvidence::OutsideSymlink, 7, NOT_REGULAR),
+        (BadEvidence::Fifo, 7, NOT_REGULAR),
+        (BadEvidence::Unreadable, 7, "open evidence"),
+        (BadEvidence::Directory, 0, NOT_REGULAR),
+        (BadEvidence::OutsideSymlink, 0, NOT_REGULAR),
+        (BadEvidence::Fifo, 0, NOT_REGULAR),
+        (BadEvidence::Unreadable, 0, "open evidence"),
+    ];
+    for (shape, command_exit, reason) in cases {
+        assert_evidence_rejected(shape, command_exit, reason);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_check_rotates_oversized_evidence_and_still_reports_the_failure() {
+    let repo = required_command_repo(7);
+    let filler = format!("{EVIDENCE_SENTINEL}\n");
+    repo.write(
+        EVIDENCE_PATH,
+        &filler.repeat(EVIDENCE_LIMIT_BYTES / filler.len() + 1),
+    );
+
+    let output = run_deadline_full_check(&repo);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(2), "{stdout}");
+    assert!(
+        stdout.contains("required-repository-commands") && stdout.contains("exit status 7"),
+        "{stdout}"
+    );
+    assert_no_sentinel(&output, "oversized evidence");
+    let evidence = repo.read(EVIDENCE_PATH);
+    assert!(evidence.len() <= EVIDENCE_LIMIT_BYTES);
+    assert!(!evidence.contains(EVIDENCE_SENTINEL));
+    assert_eq!(latest_evidence(&repo)["commands"][0]["exit_code"], 7);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_check_with_passing_command_and_normal_evidence_succeeds() {
+    let repo = required_command_repo(0);
+
+    let output = run_deadline_full_check(&repo);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert!(stdout.starts_with("lgtm: "), "{stdout}");
+    assert!(!stdout.contains("lgtm check failed"), "{stdout}");
+    assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+    assert_eq!(repo.read("command-runs"), "x");
+    assert_eq!(latest_evidence(&repo)["commands"][0]["exit_code"], 0);
+}

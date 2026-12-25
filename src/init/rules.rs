@@ -179,7 +179,48 @@ const TEMPLATES: &[(&str, &str)] = &[
 
 /// Compact always-loaded guidance shared by non-Claude global harnesses.
 pub(super) fn entry_document() -> String {
-    strip_frontmatter(TEMPLATES[0].1).trim().to_string()
+    // The owner lints this generated file and cannot fix it, so the block is
+    // laid out here; the shared template also feeds the other agents' output.
+    // The headings comment is parser metadata that has to stay on one line.
+    strip_frontmatter(TEMPLATES[0].1)
+        .split("\n\n")
+        .filter(|block| !block.starts_with("<!-- lgtm-normative-headings: "))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .trim()
+        // Rule titles are level four and need a level-three parent.
+        .replacen(
+            "<!-- lgtm-rule: ",
+            "### Enforced Rules\n\n<!-- lgtm-rule: ",
+            1,
+        )
+        .lines()
+        .map(wrap_list_item)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Wrap a long `- ` item with indented continuation lines; other lines pass.
+fn wrap_list_item(line: &str) -> String {
+    const COLUMNS: usize = 80;
+    if !line.starts_with("- ") || line.chars().count() <= COLUMNS {
+        return line.to_string();
+    }
+    let mut wrapped = String::new();
+    let mut width = 0;
+    for word in line.split(' ') {
+        let length = word.chars().count();
+        if width > 0 && width + 1 + length > COLUMNS {
+            wrapped.push_str("\n  ");
+            width = 2;
+        } else if width > 0 {
+            wrapped.push(' ');
+            width += 1;
+        }
+        wrapped.push_str(word);
+        width += length;
+    }
+    wrapped
 }
 
 /// Outcome of a rules-only installation.

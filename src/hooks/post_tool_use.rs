@@ -1,10 +1,12 @@
 //! PostToolUse hook: run fast checks on the file an edit just touched.
 
+use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::process::ExitCode;
 
+use super::diff_baseline::DiffBaseline;
 use crate::adapter::{self, ClaudeAdapter, HookAdapter, HookEvent, HookResponse};
 use crate::checks::tiers::{self, Check, Hook};
 use crate::checks::{EnforcementResult, Status};
@@ -65,7 +67,7 @@ fn run_inner(
     if adapter.harness_name() == "pi" && hook_input.tool_name.as_deref() == Some("Read") {
         return run_pi_read_guidance(&root, &hook_input, output, adapter);
     }
-    let (edited_file, mut results) = if hook_input.tool_name.as_deref() == Some("Bash") {
+    let (edited_file, touched, mut results) = if hook_input.tool_name.as_deref() == Some("Bash") {
         let command = hook_input
             .tool_input
             .as_ref()
@@ -87,13 +89,24 @@ fn run_inner(
             .iter()
             .filter_map(|path| resolve_target(&root, path))
             .collect::<Vec<_>>();
-        (None, scan_paths(&root, &existing))
+        let results = scan_paths(&root, &existing);
+        // Deleted paths have nothing to scan but are still this call's changes.
+        (None, Some(paths.into_iter().collect()), results)
     } else {
         let Some(file_path) = edited_file(&hook_input) else {
             return ExitCode::SUCCESS;
         };
-        scan_target(&root, &file_path)
+        let (edited, results) = scan_target(&root, &file_path);
+        let touched = edited.as_deref().map(|path| relative_paths(&root, path));
+        (edited, touched, results)
     };
+    if let Some(touched) = touched {
+        results.extend(evaluate_diff(
+            &root,
+            hook_input.session_id.as_deref(),
+            &touched,
+        ));
+    }
     let (_, registry, overrides, waivers, compatibility, _) =
         match crate::policy::load_profiled_registry(&root) {
             Ok(profile) => profile,
@@ -109,6 +122,11 @@ fn run_inner(
             "version missing; legacy compatibility accepted, run lgtm init",
             false,
         );
+    }
+    // Pi exits nonzero on unverified, and a missing test is only a review signal
+    // until the slice is complete.
+    if adapter.fail_open_on_error() {
+        crate::checks::diff::defer_missing_association(&mut results);
     }
     crate::policy::profile::apply_resolved_results(&registry, &mut results);
     crate::policy::overrides::apply_results(&overrides, &mut results);
@@ -220,7 +238,7 @@ fn scan_paths(root: &Path, paths: &[String]) -> Vec<EnforcementResult> {
     for check in tiers::checks(tiers::for_hook(Hook::PostToolUse)) {
         match check {
             Check::Secrets if !paths.is_empty() => {
-                let mut result = gitleaks::scan(paths);
+                let mut result = gitleaks::scan_in_root(root, paths, None);
                 if result.locations.is_empty() {
                     result.locations = paths
                         .iter()
@@ -233,24 +251,8 @@ fn scan_paths(root: &Path, paths: &[String]) -> Vec<EnforcementResult> {
                 results.push(result);
             }
             Check::Secrets => {}
-            Check::Diff => {
-                let touched = paths
-                    .iter()
-                    .filter_map(|path| {
-                        Path::new(path)
-                            .strip_prefix(root)
-                            .ok()
-                            .map(|path| path.to_string_lossy().into_owned())
-                    })
-                    .collect();
-                results.extend(crate::checks::diff::evaluate_at(
-                    root,
-                    &touched,
-                    None,
-                    None,
-                    crate::checks::diff::Stage::PostToolUse,
-                ));
-            }
+            // Needs the session baseline, so `evaluate_diff` runs it.
+            Check::Diff => {}
             Check::Ruff => {
                 let python: Vec<_> = paths
                     .iter()
@@ -279,6 +281,35 @@ fn scan_paths(root: &Path, paths: &[String]) -> Vec<EnforcementResult> {
     }
     results
 }
+fn relative_paths(root: &Path, path: &str) -> BTreeSet<String> {
+    Path::new(path)
+        .strip_prefix(root)
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
+        .into_iter()
+        .collect()
+}
+
+fn evaluate_diff(
+    root: &Path,
+    session_id: Option<&str>,
+    touched: &BTreeSet<String>,
+) -> Vec<EnforcementResult> {
+    let baseline = super::diff_baseline::read_diff_baseline(root, session_id);
+    let foreign = matches!(baseline, DiffBaseline::OtherSession);
+    let mut results = crate::checks::diff::evaluate_at(
+        root,
+        touched,
+        baseline.recorded().as_ref(),
+        None,
+        crate::checks::diff::Stage::PostToolUse,
+    );
+    if foreign {
+        crate::checks::diff::skip_foreign_baseline(&mut results);
+    }
+    results
+}
+
 fn handle_results(
     output: &mut impl Write,
     adapter: &dyn HookAdapter,
@@ -299,13 +330,19 @@ fn handle_results(
             false,
         );
     }
-    for result in results.iter().filter(|result| {
-        (adapter.harness_name() != "pi" || result.severity == Severity::Error)
-            && (result.status == Status::Warning
-                || (result.status == Status::Failed && result.severity != Severity::Error))
-    }) {
-        let reason = review_reason(result);
-        diagnostic("review", &result.rule_id, &reason, false);
+    if adapter.harness_name() == "pi" {
+        // Any stderr here would mark a working check as failed in Pi.
+        if let Some(reason) = crate::checks::pi_finding_feedback(results) {
+            return emit_reason(output, adapter, reason);
+        }
+    } else {
+        for result in results.iter().filter(|result| {
+            result.status == Status::Warning
+                || (result.status == Status::Failed && result.severity != Severity::Error)
+        }) {
+            let reason = review_reason(result);
+            diagnostic("review", &result.rule_id, &reason, false);
+        }
     }
     if failures.is_empty() {
         let items = crate::checks::pi_heuristic_notices(results);
@@ -358,6 +395,10 @@ fn emit_feedback(
         .map(|result| feedback_reason(result))
         .collect::<Vec<_>>()
         .join("\n");
+    emit_reason(output, adapter, reason)
+}
+
+fn emit_reason(output: &mut impl Write, adapter: &dyn HookAdapter, reason: String) -> ExitCode {
     let encoded = match adapter.encode_response(
         HookEvent::PostToolUse,
         HookResponse::PostToolFeedback { reason },

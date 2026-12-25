@@ -5,8 +5,7 @@ use super::report::Finding;
 
 const RULE_ID: &str = "no-committed-secrets";
 const CHECK_ID: &str = "gitleaks.detect";
-const INSTALL_REMEDIATION: &str =
-    "install gitleaks (see https://github.com/gitleaks/gitleaks) or run `lgtm doctor`";
+const INSTALL_REMEDIATION: &str = "install gitleaks (see https://github.com/gitleaks/gitleaks) or fix the reported problem (for example an invalid .gitleaks.toml or .gitleaksignore), then rerun; `lgtm doctor` checks the installation";
 const MAX_RULE_ID_LEN: usize = 64;
 
 pub(super) fn passed() -> EnforcementResult {

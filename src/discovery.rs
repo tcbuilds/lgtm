@@ -227,6 +227,8 @@ fn ignored_dir(name: &str) -> bool {
             | ".svn"
             | ".lgtm"
             | ".claude"
+            // Pi installs project packages under `.pi/npm`; none is a workspace.
+            | ".pi"
             | "node_modules"
             | "target"
             | "dist"

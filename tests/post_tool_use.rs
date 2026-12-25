@@ -254,3 +254,438 @@ fn malformed_stdin_exits_zero_with_diagnostic() {
         "malformed stdin must be diagnosed in the standard shape: {stderr}"
     );
 }
+
+/// Repository-root `.gitleaks.toml` and `.gitleaksignore` discovery through the
+/// real hook binary (issues #87 and #118).
+#[cfg(unix)]
+mod repository_config {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+
+    use super::{LEDGER, TempRepo, gitleaks_available};
+
+    const HOOK_TIMEOUT: Duration = Duration::from_secs(20);
+    const SENTINEL: &str = "LGTMFAKESENTINEL_DO_NOT_ECHO";
+
+    // Declares no rules of its own, so it is accepted only for extending.
+    const ROOT_CONFIG: &str = "[extend]\n# ROOT_CONFIG\n";
+    const WORKSPACE_CONFIG: &str = r#"{"version":"2","profile":"default","workspaces":[],"disabled_rules":[],"severity_overrides":{}}"#;
+
+    // Records the working directory and arguments of each `detect`, and reports
+    // a finding only when handed the repository root's config.
+    const FAKE_GITLEAKS: &str = r#"#!/bin/sh
+[ "$1" = version ] && { echo test-1.0; exit 0; }
+{ pwd -P; printf '%s\n' "$@"; } >> "$0.log"
+report=''; source=''; config=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --report-path) report=$2 ;;
+    --source) source=$2 ;;
+    --config) config=$2 ;;
+  esac
+  shift
+done
+echo LGTMFAKESENTINEL_DO_NOT_ECHO
+echo LGTMFAKESENTINEL_DO_NOT_ECHO >&2
+if [ -n "$config" ] && grep -q ROOT_CONFIG "$config"; then
+  printf '[{"RuleID":"marker","Description":"test finding","File":"%s","StartLine":1,"Secret":"LGTMFAKESENTINEL_DO_NOT_ECHO","Match":"LGTMFAKESENTINEL_DO_NOT_ECHO"}]' "$source" > "$report"
+  exit 2
+fi
+printf '[]' > "$report"
+"#;
+
+    struct Fixture {
+        repo: TempRepo,
+        tools: TempRepo,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let repo = TempRepo::new();
+            repo.write(".git/HEAD", "ref: refs/heads/main\n");
+            repo.write("sub/c.txt", "LGTMFAKEMARKER_1\n");
+            repo.write("nested/keep", "");
+            let tools = TempRepo::new();
+            tools.write("fake-gitleaks/gitleaks", FAKE_GITLEAKS);
+            std::fs::set_permissions(
+                tools.path().join("fake-gitleaks/gitleaks"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .expect("fake executable");
+            tools.write("decoy/.gitleaks.toml", "# DECOY\n");
+            tools.write("decoy/.gitleaksignore", "sub/c.txt:marker:1\n");
+            Self { repo, tools }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.repo.path().canonicalize().expect("canonical root")
+        }
+
+        /// Run the hook from an unrelated directory holding decoy files.
+        fn hook(&self, payload_cwd: &Path, file: &Path) -> Output {
+            let path = format!(
+                "{}:/usr/bin:/bin",
+                self.tools.path().join("fake-gitleaks").display()
+            );
+            run_bounded(&self.tools.path().join("decoy"), &path, payload_cwd, file)
+        }
+
+        /// Working directory and arguments of the scans since the last call.
+        fn invocations(&self) -> Vec<String> {
+            let log = self.tools.path().join("fake-gitleaks/gitleaks.log");
+            let lines = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(log);
+            lines.lines().map(str::to_string).collect()
+        }
+
+        /// The secret-scan record written since the last call, and the ledger.
+        fn secret_record(&self) -> (Value, String) {
+            self.secret_record_in("")
+        }
+
+        /// The same for a hook whose root is `directory` inside the repository.
+        fn secret_record_in(&self, directory: &str) -> (Value, String) {
+            let path = self.repo.path().join(directory).join(LEDGER);
+            let ledger = std::fs::read_to_string(&path).expect("ledger written");
+            std::fs::remove_file(path).expect("ledger reset");
+            let record = ledger
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).expect("record is JSON"))
+                .find(|record| record["result"]["rule_id"] == json!("no-committed-secrets"))
+                .expect("a secret-scan record");
+            (record["result"].clone(), ledger)
+        }
+    }
+
+    fn run_bounded(process_dir: &Path, path: &str, payload_cwd: &Path, file: &Path) -> Output {
+        let stdin = json!({
+            "session_id": "sess-root",
+            "hook_event_name": "PostToolUse",
+            "cwd": payload_cwd,
+            "tool_name": "Write",
+            "tool_input": { "file_path": file },
+        })
+        .to_string();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(["hook", "post-tool-use"])
+            .current_dir(process_dir)
+            .env("PATH", path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("lgtm binary should spawn");
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(stdin.as_bytes())
+            .expect("payload written");
+        let deadline = Instant::now() + HOOK_TIMEOUT;
+        while child.try_wait().expect("hook status").is_none() {
+            if Instant::now() >= deadline {
+                child.kill().expect("stalled hook killed");
+                child.wait().expect("stalled hook reaped");
+                panic!("hook exceeded {HOOK_TIMEOUT:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().expect("hook output");
+        assert_eq!(output.status.code(), Some(0), "post-tool-use exits 0");
+        output
+    }
+
+    fn value_of<'a>(arguments: &'a [String], flag: &str) -> Option<&'a str> {
+        let index = arguments.iter().position(|argument| argument == flag)?;
+        arguments.get(index + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn root_and_nested_payloads_use_the_same_repository_files() {
+        let fixture = Fixture::new();
+        fixture.repo.write(".gitleaks.toml", ROOT_CONFIG);
+        fixture.repo.write(".gitleaksignore", "");
+        let root = fixture.root();
+        let file = root.join("sub/c.txt");
+
+        for payload_cwd in [root.clone(), root.join("nested")] {
+            let output = fixture.hook(&payload_cwd, &file);
+            let arguments = fixture.invocations();
+            let (result, ledger) = fixture.secret_record();
+            let label = payload_cwd.display();
+
+            assert_eq!(arguments[0], root.to_str().expect("utf-8"), "{label}");
+            assert_eq!(value_of(&arguments, "--source"), Some("sub/c.txt"));
+            assert_eq!(
+                value_of(&arguments, "--config"),
+                root.join(".gitleaks.toml").to_str(),
+                "{label}"
+            );
+            assert_eq!(
+                value_of(&arguments, "--gitleaks-ignore-path"),
+                root.join(".gitleaksignore").to_str(),
+                "{label}"
+            );
+            assert!(arguments.iter().any(|argument| argument == "--redact"));
+            assert_eq!(result["status"], json!("failed"), "{label}");
+            assert_eq!(result["locations"][0]["file"], json!(file), "{label}");
+            for text in [
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+                ledger,
+            ] {
+                assert!(!text.contains(SENTINEL), "{label}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn unusable_root_config_is_unverified_without_scanning() {
+        type Arrange = fn(&Path) -> bool;
+        let cases: [(&str, Arrange); 6] = [
+            ("empty", |config| std::fs::write(config, "").is_ok()),
+            ("title only", |config| {
+                std::fs::write(config, "title = 'ROOT_CONFIG'\n").is_ok()
+            }),
+            ("misspelled rules table", |config| {
+                std::fs::write(config, "# ROOT_CONFIG\n[[rule]]\nid = 'a'\n").is_ok()
+            }),
+            ("directory", |config| std::fs::create_dir(config).is_ok()),
+            ("fifo", |config| {
+                Command::new("mkfifo")
+                    .arg(config)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            }),
+            ("unreadable", |config| {
+                std::fs::write(config, "# ROOT_CONFIG\n").expect("config written");
+                std::fs::set_permissions(config, std::fs::Permissions::from_mode(0o000))
+                    .expect("mode set");
+                true
+            }),
+        ];
+        for (label, arrange) in cases {
+            let fixture = Fixture::new();
+            let root = fixture.root();
+            let config = root.join(".gitleaks.toml");
+            assert!(arrange(&config), "{label}: fixture");
+            if label == "unreadable" && std::fs::File::open(&config).is_ok() {
+                eprintln!("skipping unreadable case: this user can read any file");
+                continue;
+            }
+            for payload_cwd in [root.clone(), root.join("nested")] {
+                let output = fixture.hook(&payload_cwd, &root.join("sub/c.txt"));
+                let (result, _) = fixture.secret_record();
+
+                assert_eq!(result["status"], json!("unverified"), "{label}");
+                assert!(
+                    result["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains(".gitleaks.toml")),
+                    "{label}: {result}"
+                );
+                assert!(fixture.invocations().is_empty(), "{label}: detect ran");
+                assert!(!String::from_utf8_lossy(&output.stdout).contains("passed"));
+            }
+        }
+    }
+
+    #[test]
+    fn unreadable_edited_file_is_unverified_without_scanning() {
+        let fixture = Fixture::new();
+        fixture.repo.write(".gitleaks.toml", ROOT_CONFIG);
+        let file = fixture.root().join("sub/c.txt");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).expect("mode set");
+        if std::fs::File::open(&file).is_ok() {
+            eprintln!("skipping unreadable case: this user can read any file");
+            return;
+        }
+
+        fixture.hook(&fixture.root(), &file);
+        let (result, _) = fixture.secret_record();
+
+        assert_eq!(result["status"], json!("unverified"), "{result}");
+        assert!(fixture.invocations().is_empty(), "detect ran");
+    }
+
+    #[test]
+    fn nested_workspace_inherits_the_git_root_config_unless_it_is_a_repository() {
+        for (marker, contents, status, source) in [
+            (
+                ".lgtm/config.json",
+                WORKSPACE_CONFIG,
+                "failed",
+                "nested/n.txt",
+            ),
+            (".git/HEAD", "ref: refs/heads/main\n", "passed", "n.txt"),
+        ] {
+            let fixture = Fixture::new();
+            fixture.repo.write(".gitleaks.toml", ROOT_CONFIG);
+            fixture.repo.write(&format!("nested/{marker}"), contents);
+            fixture.repo.write("nested/n.txt", "LGTMFAKEMARKER_1\n");
+            let root = fixture.root();
+            let path = format!(
+                "{}:/usr/bin:/bin",
+                fixture.tools.path().join("fake-gitleaks").display()
+            );
+
+            run_bounded(
+                &root,
+                &path,
+                &root.join("nested"),
+                &root.join("nested/n.txt"),
+            );
+            let arguments = fixture.invocations();
+            let (result, _) = fixture.secret_record_in("nested");
+
+            assert_eq!(result["status"], json!(status), "{marker}: {result}");
+            assert_eq!(value_of(&arguments, "--source"), Some(source), "{marker}");
+            let config = root.join(".gitleaks.toml");
+            let expected = (status == "failed").then(|| config.to_str()).flatten();
+            assert_eq!(value_of(&arguments, "--config"), expected, "{marker}");
+        }
+    }
+
+    #[test]
+    fn path_outside_the_root_is_not_scanned_with_its_config() {
+        let fixture = Fixture::new();
+        fixture.repo.write(".gitleaks.toml", ROOT_CONFIG);
+        let outside = fixture.tools.path().join("decoy/outside.txt");
+        std::fs::write(&outside, "LGTMFAKEMARKER_1\n").expect("outside file");
+
+        fixture.hook(&fixture.root(), &outside);
+        let (result, _) = fixture.secret_record();
+
+        assert_eq!(result["status"], json!("unverified"));
+        assert!(
+            result["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("outside the repository"))
+        );
+        assert!(fixture.invocations().is_empty(), "detect ran");
+    }
+
+    #[test]
+    fn real_gitleaks_honors_root_files_and_never_passes_an_unscanned_file() {
+        if !gitleaks_available() {
+            eprintln!("skipping: gitleaks not installed");
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.repo.write(
+            ".gitleaks.toml",
+            "[[rules]]\nid = \"marker\"\nregex = '''LGTMFAKEMARKER_[0-9]+'''\n\n[allowlist]\npaths = ['''^state/''']\n",
+        );
+        fixture
+            .repo
+            .write(".gitleaksignore", "sub/c.txt:marker:1\n");
+        fixture.repo.write("state/s.txt", "LGTMFAKEMARKER_1\n");
+        fixture.repo.write("sub/d.txt", "LGTMFAKEMARKER_1\n");
+        let root = fixture.root();
+        let nested = root.join("nested");
+        let path = std::env::var("PATH").expect("PATH is set");
+
+        for (file, status) in [
+            ("state/s.txt", "passed"),
+            ("sub/c.txt", "passed"),
+            ("sub/d.txt", "failed"),
+        ] {
+            run_bounded(&nested, &path, &nested, &root.join(file));
+            let (result, _) = fixture.secret_record();
+
+            assert_eq!(result["status"], json!(status), "{file}: {result}");
+        }
+
+        // A nested workspace root still gets the Git root's custom rule.
+        fixture
+            .repo
+            .write("nested/.lgtm/config.json", WORKSPACE_CONFIG);
+        fixture.repo.write("nested/n.txt", "LGTMFAKEMARKER_1\n");
+        run_bounded(&root, &path, &nested, &nested.join("n.txt"));
+        let (result, _) = fixture.secret_record_in("nested");
+        assert_eq!(result["status"], json!("failed"), "workspace: {result}");
+
+        let unreadable = root.join("sub/d.txt");
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+            .expect("mode set");
+        if std::fs::File::open(&unreadable).is_err() {
+            run_bounded(&root, &path, &root, &unreadable);
+            let (result, _) = fixture.secret_record();
+            assert_eq!(result["status"], json!("unverified"), "{result}");
+        }
+
+        for config in ["", "title = 'a'\n", "[[rule]]\nid = 'marker'\n"] {
+            fixture.repo.write(".gitleaks.toml", config);
+            run_bounded(&root, &path, &root, &root.join("state/s.txt"));
+            let (result, _) = fixture.secret_record();
+            assert_eq!(
+                result["status"],
+                json!("unverified"),
+                "{config:?}: {result}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_later_edit_does_not_repeat_an_earlier_missing_test() {
+    let repo = TempRepo::new();
+    repo.write(
+        ".lgtm/config.json",
+        r#"{"version":"2","profile":"default","workspaces":[],"disabled_rules":[],"severity_overrides":{}}"#,
+    );
+    repo.write(".gitignore", ".lgtm/evidence/\n");
+    repo.write("src/a.rs", "pub fn value() -> u8 {\n    1\n}\n");
+    repo.write("d.md", "# Title\n");
+    for args in [
+        &["init", "-q"][..],
+        &["config", "maintenance.auto", "false"],
+        &["config", "user.email", "tests@users.noreply.github.com"],
+        &["config", "user.name", "LGTM tests"],
+        &["add", "."],
+        &["commit", "-qm", "fixture"],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?}");
+    }
+    let edit = |path: &str, content: &str| {
+        let payload = |event: &str| {
+            json!({
+                "hook_event_name": event,
+                "session_id": "claude-session",
+                "cwd": repo.path(),
+                "tool_name": "Write",
+                "tool_input": {"file_path": repo.path().join(path)},
+            })
+            .to_string()
+        };
+        let mut pre = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(["hook", "pre-tool-use"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("pre-tool-use spawns");
+        pre.stdin
+            .take()
+            .expect("stdin")
+            .write_all(payload("PreToolUse").as_bytes())
+            .expect("payload");
+        assert!(pre.wait().expect("pre-tool-use exits").success());
+        repo.write(path, content);
+        run_hook(&payload("PostToolUse"))
+    };
+    let (_, _, first) = edit("src/a.rs", "pub fn value() -> u8 {\n    2\n}\n");
+    assert!(first.contains("new-behavior-tests-required"), "{first}");
+    let (code, _, second) = edit("d.md", "# Title\n\nMore.\n");
+    assert_eq!(code, 0);
+    assert!(!second.contains("new-behavior-tests-required"), "{second}");
+}

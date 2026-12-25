@@ -7,9 +7,10 @@
 //! `HOME`, so registration-capable commands record their installation under the
 //! temp root instead of the developer's real installation registry.
 
+use std::fs;
 use std::process::Command;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod common;
@@ -36,6 +37,7 @@ fn run_init_dry_run(repo: &TempRepo) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--dry-run"])
         .current_dir(repo.path())
+        .env("HOME", repo.path())
         .output()
         .expect("lgtm init dry-run should execute")
 }
@@ -54,6 +56,8 @@ fn run_init_pi(repo: &TempRepo) -> std::process::Output {
         .args(["init", "--agent", "pi", "--accept-guesses"])
         .current_dir(repo.path())
         .env("HOME", repo.path())
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
         .output()
         .expect("Pi init should execute")
 }
@@ -62,6 +66,7 @@ fn run_init_pi_dry_run(repo: &TempRepo) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--agent", "pi", "--dry-run"])
         .current_dir(repo.path())
+        .env("HOME", repo.path())
         .output()
         .expect("Pi dry-run should execute")
 }
@@ -74,6 +79,7 @@ fn run_migrate(repo: &TempRepo, dry_run: bool) -> std::process::Output {
     }
     command
         .current_dir(repo.path())
+        .env("HOME", repo.path())
         .output()
         .expect("lgtm config migration should execute")
 }
@@ -1338,12 +1344,13 @@ fn pi_init_merges_only_compact_guidance_and_is_idempotent() {
     assert_eq!(repo.read("AGENTS.md"), first_agents);
 }
 
+#[cfg(unix)]
 #[test]
 fn pi_init_installs_package_and_lsp_configuration_idempotently() {
     let repo = TempRepo::new();
+    let bin = tool_path(false);
 
-    let first = run_init_pi(&repo);
-    assert!(first.status.success(), "Pi init must succeed");
+    init_pi_with_path(&repo, &bin);
     let settings = repo.read_json(".pi/settings.json");
     assert_eq!(
         settings["packages"],
@@ -1356,8 +1363,14 @@ fn pi_init_installs_package_and_lsp_configuration_idempotently() {
             "npm:pi-web-search",
             "npm:@narumitw/pi-github-pr",
             "npm:@narumitw/pi-goal",
-            "npm:@upstash/context7-pi"
+            "npm:@upstash/context7-pi",
+            "npm:pi-intercom",
+            "npm:pi-execution-time"
         ])
+    );
+    assert_eq!(
+        settings["defaultTools"],
+        json!(["+codemode", "+grep", "+find", "+ls"])
     );
     let lsp = repo.read_json(".pi/pi-lsp.json");
     assert_eq!(lsp["timeout"], json!(30000));
@@ -1366,15 +1379,16 @@ fn pi_init_installs_package_and_lsp_configuration_idempotently() {
 
     let settings_bytes = repo.read(".pi/settings.json");
     let lsp_bytes = repo.read(".pi/pi-lsp.json");
-    let second = run_init_pi(&repo);
-    assert!(second.status.success(), "Pi re-init must succeed");
+    init_pi_with_path(&repo, &bin);
     assert_eq!(repo.read(".pi/settings.json"), settings_bytes);
     assert_eq!(repo.read(".pi/pi-lsp.json"), lsp_bytes);
 }
 
+#[cfg(unix)]
 #[test]
 fn pi_init_merges_existing_package_and_lsp_configuration() {
     let repo = TempRepo::new();
+    let bin = tool_path(false);
     repo.write(
         ".pi/settings.json",
         r#"{"theme":"dark","packages":["npm:@narumitw/pi-lsp@0.49.6","custom-package"]}"#,
@@ -1384,8 +1398,7 @@ fn pi_init_merges_existing_package_and_lsp_configuration() {
         r#"{"timeout":12345,"servers":{"custom":{"command":["custom-lsp"],"extensions":[".custom"]},"rust-analyzer":{"command":["rustup","run","stable","rust-analyzer"],"extensions":[".rs"]}}}"#,
     );
 
-    let output = run_init_pi(&repo);
-    assert!(output.status.success(), "Pi init must succeed");
+    init_pi_with_path(&repo, &bin);
     let settings = repo.read_json(".pi/settings.json");
     assert_eq!(settings["theme"], json!("dark"));
     assert_eq!(
@@ -1405,6 +1418,999 @@ fn pi_init_merges_existing_package_and_lsp_configuration() {
         json!(["rustup", "run", "stable", "rust-analyzer"])
     );
     assert!(lsp["servers"]["pyright"].is_object());
+}
+
+#[cfg(unix)]
+fn marksman_route() -> serde_json::Value {
+    json!({
+        "command": ["marksman", "server"],
+        "extensions": [".md", ".markdown"],
+        "pushDiagnosticsGraceMs": 3000
+    })
+}
+
+// A PATH holding nothing but stand-ins for the shipped language servers, with
+// `marksman` optional, so the result does not depend on this machine.
+#[cfg(unix)]
+fn tool_path(with_marksman: bool) -> TempRepo {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shipped: serde_json::Value =
+        serde_json::from_str(include_str!("../templates/pi/pi-lsp.json")).expect("LSP template");
+    let bin = TempRepo::new();
+    for (name, server) in shipped["servers"].as_object().expect("servers") {
+        if name == "marksman" && !with_marksman {
+            continue;
+        }
+        let program = server["command"][0].as_str().expect("program");
+        bin.write(program, "#!/bin/sh\n");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.path().join(program), executable).expect("chmod");
+    }
+    bin
+}
+
+#[cfg(unix)]
+fn init_pi_with_path(repo: &TempRepo, bin: &TempRepo) {
+    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args(["init", "--agent", "pi", "--accept-guesses"])
+        .current_dir(repo.path())
+        .env("HOME", repo.path())
+        .env("PATH", bin.path())
+        .output()
+        .expect("Pi init should execute");
+    assert!(output.status.success(), "{output:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_routes_only_installed_servers_and_adds_later_installs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempRepo::new();
+    let bin = TempRepo::new();
+    let install = |program: &str| {
+        bin.write(program, "#!/bin/sh\n");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.path().join(program), executable).expect("chmod");
+    };
+    let routed = || {
+        let lsp = repo.read_json(".pi/pi-lsp.json");
+        let servers = lsp["servers"].as_object().expect("servers").clone();
+        servers.keys().cloned().collect::<Vec<_>>()
+    };
+
+    init_pi_with_path(&repo, &bin);
+    assert!(!repo.exists(".pi/pi-lsp.json"), "no server, no file");
+
+    install("ruff");
+    bin.write("gopls", "not executable");
+    init_pi_with_path(&repo, &bin);
+    assert_eq!(routed(), ["ruff"]);
+
+    install("pyright-langserver");
+    init_pi_with_path(&repo, &bin);
+    assert_eq!(routed(), ["pyright", "ruff"]);
+
+    std::fs::remove_file(bin.path().join("ruff")).expect("uninstall");
+    init_pi_with_path(&repo, &bin);
+    assert_eq!(routed(), ["pyright", "ruff"], "existing routes are kept");
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_routes_markdown_to_an_installed_marksman() {
+    let repo = TempRepo::new();
+
+    init_pi_with_path(&repo, &tool_path(true));
+
+    let lsp = repo.read_json(".pi/pi-lsp.json");
+    assert_eq!(lsp["servers"]["marksman"], marksman_route());
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_adds_no_marksman_route_without_the_command() {
+    let repo = TempRepo::new();
+
+    init_pi_with_path(&repo, &tool_path(false));
+
+    let lsp = repo.read_json(".pi/pi-lsp.json");
+    assert_eq!(lsp["servers"].get("marksman"), None);
+    assert!(lsp["servers"]["pyright"].is_object());
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_reinit_keeps_an_owner_marksman_route_byte_for_byte() {
+    for installed in [true, false] {
+        let repo = TempRepo::new();
+        let bin = tool_path(installed);
+        init_pi_with_path(&repo, &bin);
+        let mut lsp = repo.read_json(".pi/pi-lsp.json");
+        lsp["servers"]["marksman"] = json!({"command":["owner-marksman"],"extensions":[]});
+        let owned = serde_json::to_string(&lsp).expect("serializes");
+        repo.write(".pi/pi-lsp.json", &owned);
+
+        init_pi_with_path(&repo, &bin);
+
+        assert_eq!(repo.read(".pi/pi-lsp.json"), owned, "{installed}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_skips_marksman_when_the_owner_already_routes_markdown() {
+    let bin = tool_path(true);
+    for extension in [".md", "md", ".markdown", "markdown"] {
+        let repo = TempRepo::new();
+        let owner = json!({"command":["owner-markdown-lsp"],"extensions":[extension]});
+        repo.write(
+            ".pi/pi-lsp.json",
+            &json!({"servers":{"owner-markdown": owner}}).to_string(),
+        );
+
+        init_pi_with_path(&repo, &bin);
+
+        let lsp = repo.read_json(".pi/pi-lsp.json");
+        assert_eq!(lsp["servers"]["owner-markdown"], owner, "{extension}");
+        assert_eq!(lsp["servers"].get("marksman"), None, "{extension}");
+        assert!(lsp["servers"]["pyright"].is_object(), "{extension}");
+    }
+}
+
+#[test]
+fn pi_init_adds_default_tools_without_overriding_owner_choices() {
+    let all = json!(["+codemode", "+grep", "+find", "+ls"]);
+    let native = json!(["+grep", "+find", "+ls"]);
+    let disabled = json!(["-builtin:codemode"]);
+    // (case, extensions, existing defaultTools, expected defaultTools)
+    let cases = [
+        ("missing", None, None, all.clone()),
+        ("empty", None, Some(json!([])), json!([])),
+        (
+            "earlier release",
+            None,
+            Some(json!(["+codemode"])),
+            all.clone(),
+        ),
+        (
+            "partial deltas",
+            None,
+            Some(json!(["-bash", "+find"])),
+            json!(["-bash", "+find", "+codemode", "+grep", "+ls"]),
+        ),
+        (
+            "removed codemode",
+            None,
+            Some(json!(["-codemode"])),
+            json!(["-codemode", "+grep", "+find", "+ls"]),
+        ),
+        (
+            "removals and additions",
+            None,
+            Some(json!(["+ls", "-find"])),
+            json!(["+ls", "-find", "+codemode", "+grep"]),
+        ),
+        (
+            "existing powershell",
+            None,
+            Some(json!(["+powershell"])),
+            json!(["+powershell", "+codemode", "+grep", "+find", "+ls"]),
+        ),
+        (
+            "custom list",
+            None,
+            Some(json!(["read", "bash"])),
+            json!(["read", "bash", "+codemode"]),
+        ),
+        (
+            "mixed custom list",
+            None,
+            Some(json!(["+grep", "read"])),
+            json!(["+grep", "read", "+codemode"]),
+        ),
+        (
+            "custom without codemode",
+            None,
+            Some(json!(["read", "-codemode"])),
+            json!(["read", "-codemode"]),
+        ),
+        ("disabled, missing", Some(&disabled), None, native.clone()),
+        (
+            "disabled, earlier release",
+            Some(&disabled),
+            Some(json!(["+codemode"])),
+            json!(["+codemode", "+grep", "+find", "+ls"]),
+        ),
+        (
+            "disabled, custom list",
+            Some(&disabled),
+            Some(json!(["read"])),
+            json!(["read"]),
+        ),
+    ];
+    for (case, extensions, tools, expected) in cases {
+        let repo = TempRepo::new();
+        let mut existing = json!({"theme":"dark"});
+        if let Some(extensions) = extensions {
+            existing["extensions"] = extensions.clone();
+        }
+        if let Some(tools) = tools {
+            existing["defaultTools"] = tools;
+        }
+        repo.write(".pi/settings.json", &existing.to_string());
+
+        assert!(run_init_pi(&repo).status.success(), "{case}");
+        let settings = repo.read_json(".pi/settings.json");
+        assert_eq!(settings["defaultTools"], expected, "{case}");
+        assert_eq!(settings["theme"], "dark", "{case}");
+
+        let once = repo.read(".pi/settings.json");
+        assert!(run_init_pi(&repo).status.success(), "{case}");
+        assert_eq!(repo.read(".pi/settings.json"), once, "{case}");
+    }
+}
+
+#[test]
+fn pi_init_does_not_reenable_tools_the_owner_excluded_globally() {
+    let all = ["+codemode", "+grep", "+find", "+ls"];
+    let natives_only = json!(["+grep", "+find", "+ls"]);
+    // (case, global settings, project defaultTools, expected project defaultTools)
+    let cases = [
+        ("no global file", None, None, Some(json!(all))),
+        (
+            "no global list",
+            Some(r#"{"theme":"x"}"#),
+            None,
+            Some(json!(all)),
+        ),
+        (
+            "global additions",
+            Some(r#"{"defaultTools":["+grep","+codemode"]}"#),
+            None,
+            Some(json!(all)),
+        ),
+        (
+            "global removals",
+            Some(r#"{"defaultTools":["-grep","-ls"]}"#),
+            None,
+            Some(json!(["+codemode", "+find"])),
+        ),
+        (
+            "global codemode removal",
+            Some(r#"{"defaultTools":["-codemode"]}"#),
+            None,
+            Some(natives_only.clone()),
+        ),
+        ("global empty", Some(r#"{"defaultTools":[]}"#), None, None),
+        (
+            "global empty keeps project",
+            Some(r#"{"defaultTools":[]}"#),
+            Some(json!(["+grep"])),
+            Some(json!(["+grep"])),
+        ),
+        (
+            "global custom",
+            Some(r#"{"defaultTools":["read"]}"#),
+            None,
+            Some(json!(["+codemode"])),
+        ),
+        (
+            "global custom without codemode",
+            Some(r#"{"defaultTools":["read","-codemode"]}"#),
+            None,
+            None,
+        ),
+        (
+            "global disabled codemode",
+            Some(r#"{"extensions":["-builtin:codemode"]}"#),
+            None,
+            Some(natives_only),
+        ),
+        (
+            "project entry outlives global removal",
+            Some(r#"{"defaultTools":["-grep"]}"#),
+            Some(json!(["+grep"])),
+            Some(json!(["+grep", "+codemode", "+find", "+ls"])),
+        ),
+        ("invalid JSON", Some("{not json"), None, Some(json!(all))),
+        (
+            "wrong root type",
+            Some(r#"["-grep"]"#),
+            None,
+            Some(json!(all)),
+        ),
+        (
+            "wrong list type",
+            Some(r#"{"defaultTools":"read"}"#),
+            None,
+            Some(json!(all)),
+        ),
+        (
+            "non-string entry",
+            Some(r#"{"defaultTools":["-grep",1]}"#),
+            None,
+            Some(json!(all)),
+        ),
+    ];
+    for (case, global, tools, expected) in cases {
+        let home = TempRepo::new();
+        let repo = TempRepo::new();
+        if let Some(global) = global {
+            home.write(".pi/agent/settings.json", global);
+        }
+        if let Some(tools) = tools {
+            repo.write(
+                ".pi/settings.json",
+                &json!({"defaultTools":tools}).to_string(),
+            );
+        }
+        let init = || init_pi_with_home(&repo, &home);
+
+        assert!(init().status.success(), "{case}");
+        let settings = repo.read_json(".pi/settings.json");
+        assert_eq!(settings.get("defaultTools"), expected.as_ref(), "{case}");
+        if let Some(global) = global {
+            assert_eq!(home.read(".pi/agent/settings.json"), global, "{case}");
+        }
+
+        let once = repo.read(".pi/settings.json");
+        assert!(init().status.success(), "{case}");
+        assert_eq!(repo.read(".pi/settings.json"), once, "{case}");
+    }
+}
+
+#[test]
+fn pi_init_adds_the_worker_default_only_when_nobody_decided_about_it() {
+    let inherit = json!({"agentOverrides":{"worker":{"tools":"inherit"}}});
+    let added = Some(inherit.clone());
+    // (case, global `subagents`, project `subagents`, expected project `subagents`)
+    let cases = [
+        ("clean", None, None, added.clone()),
+        (
+            "other keys and roles",
+            None,
+            Some(json!({"defaultModel":"m", "agentOverrides":{"reviewer":{"tools":["read"]}}})),
+            Some(json!({"defaultModel":"m", "agentOverrides":{
+                "reviewer":{"tools":["read"]}, "worker":{"tools":"inherit"}}})),
+        ),
+        (
+            "own worker tools",
+            None,
+            Some(json!({"agentOverrides":{"worker":{"tools":["read"]}}})),
+            Some(json!({"agentOverrides":{"worker":{"tools":["read"]}}})),
+        ),
+        (
+            "worker without tools",
+            None,
+            Some(json!({"agentOverrides":{"worker":{"model":"m"}}})),
+            Some(json!({"agentOverrides":{"worker":{"model":"m"}}})),
+        ),
+        (
+            "project disables builtins",
+            None,
+            Some(json!({"disableBuiltins":true})),
+            Some(json!({"disableBuiltins":true})),
+        ),
+        (
+            "global disables builtins",
+            Some(json!({"disableBuiltins":true})),
+            None,
+            None,
+        ),
+        (
+            "global worker tools",
+            Some(json!({"agentOverrides":{"worker":{"tools":["read"]}}})),
+            None,
+            None,
+        ),
+        (
+            "global worker tools false",
+            Some(json!({"agentOverrides":{"worker":{"tools":false}}})),
+            None,
+            None,
+        ),
+        (
+            "global worker exclusions",
+            Some(json!({"agentOverrides":{"worker":{"excludeTools":["bash"]}}})),
+            None,
+            None,
+        ),
+        (
+            "global worker disabled",
+            Some(json!({"agentOverrides":{"worker":{"disabled":true}}})),
+            None,
+            None,
+        ),
+        (
+            "global worker inherits",
+            Some(inherit.clone()),
+            None,
+            added.clone(),
+        ),
+        (
+            "global worker model and other role",
+            Some(json!({"agentOverrides":{
+                "worker":{"model":"m"}, "reviewer":{"disabled":true}}})),
+            None,
+            added.clone(),
+        ),
+        (
+            "non-object global subagents",
+            Some(json!("off")),
+            None,
+            None,
+        ),
+        (
+            "non-object global overrides",
+            Some(json!({"agentOverrides":[]})),
+            None,
+            None,
+        ),
+        (
+            "null global provider overrides",
+            Some(json!({"agentOverridesByProvider":null})),
+            None,
+            None,
+        ),
+        (
+            "empty global override objects",
+            Some(json!({"agentOverrides":{}, "agentOverridesByProvider":{}})),
+            None,
+            added,
+        ),
+        (
+            "non-object subagents",
+            None,
+            Some(json!("off")),
+            Some(json!("off")),
+        ),
+        (
+            "non-object overrides",
+            None,
+            Some(json!({"agentOverrides":[]})),
+            Some(json!({"agentOverrides":[]})),
+        ),
+        (
+            "non-object worker",
+            None,
+            Some(json!({"agentOverrides":{"worker":null}})),
+            Some(json!({"agentOverrides":{"worker":null}})),
+        ),
+    ];
+    for (case, global, project, expected) in cases {
+        let home = TempRepo::new();
+        let repo = TempRepo::new();
+        if let Some(global) = global {
+            let settings = json!({"subagents":global}).to_string();
+            home.write(".pi/agent/settings.json", &settings);
+        }
+        if let Some(project) = project {
+            let settings = json!({"subagents":project}).to_string();
+            repo.write(".pi/settings.json", &settings);
+        }
+        let init = || init_pi_with_home(&repo, &home);
+
+        assert!(init().status.success(), "{case}");
+        let settings = repo.read_json(".pi/settings.json");
+        assert_eq!(settings.get("subagents"), expected.as_ref(), "{case}");
+
+        let once = repo.read(".pi/settings.json");
+        assert!(init().status.success(), "{case}");
+        assert_eq!(repo.read(".pi/settings.json"), once, "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_leaves_a_worker_the_owner_may_have_defined_or_limited() {
+    let agent = |name: &str| format!("---\nname: {name}\ndescription: d\n---\nBody\n");
+    let provider = |role: &str, value: Value| {
+        json!({"subagents":{"agentOverridesByProvider":{"openai":{role:value}}}}).to_string()
+    };
+    let scan = |directories: Value| json!({"subagents":{"agentScanDirs":directories}}).to_string();
+    let oversized = format!("---\nfiller: {}\nname: scout\n---\n", "x".repeat(70_000));
+    let long_body = format!("{}{}", agent("scout"), "x".repeat(70_000));
+    let user = ".pi/agent/settings.json";
+    let project = ".pi/settings.json";
+    let limit = json!({"tools":["read"]});
+    // (case, written under HOME, path, contents, whether the default is added)
+    let mut cases = vec![
+        (
+            "project provider worker",
+            false,
+            project,
+            provider("worker", json!({})),
+            false,
+        ),
+        (
+            "project provider other role",
+            false,
+            project,
+            provider("scout", limit.clone()),
+            true,
+        ),
+        (
+            "global provider tools",
+            true,
+            user,
+            provider("worker", limit.clone()),
+            false,
+        ),
+        (
+            "global provider disabled",
+            true,
+            user,
+            provider("worker", json!({"disabled":true})),
+            false,
+        ),
+        (
+            "global provider exclusions",
+            true,
+            user,
+            provider("worker", json!({"excludeTools":[]})),
+            false,
+        ),
+        (
+            "global provider inherits",
+            true,
+            user,
+            provider("worker", json!({"tools":"inherit"})),
+            true,
+        ),
+        (
+            "global provider other role",
+            true,
+            user,
+            provider("scout", limit),
+            true,
+        ),
+        (
+            "project scan directories",
+            false,
+            project,
+            scan(json!(["x"])),
+            false,
+        ),
+        (
+            "global scan directories",
+            true,
+            user,
+            scan(json!(["x"])),
+            false,
+        ),
+        ("empty project scan", false, project, scan(json!([])), true),
+        ("empty global scan", true, user, scan(json!([])), true),
+        ("linked name", true, ".agents/a.md", String::new(), false),
+        (
+            "quoted name",
+            false,
+            ".pi/agents/a.md",
+            agent("\"worker\""),
+            false,
+        ),
+        (
+            "indented name",
+            false,
+            ".pi/agents/a.md",
+            agent("\n  worker"),
+            false,
+        ),
+        (
+            "CRLF name",
+            false,
+            ".pi/agents/a.md",
+            agent("worker").replace('\n', "\r\n"),
+            false,
+        ),
+        (
+            "commented value",
+            false,
+            ".pi/agents/a.md",
+            agent("\n  # note\n  worker"),
+            false,
+        ),
+        (
+            "commented out name",
+            false,
+            ".pi/agents/a.md",
+            agent("\n  # worker\n  scout"),
+            true,
+        ),
+        (
+            "similar name",
+            false,
+            ".pi/agents/a.md",
+            agent("worker-two"),
+            true,
+        ),
+        (
+            "name in body",
+            false,
+            ".pi/agents/a.md",
+            format!("{}name: worker\n", agent("scout")),
+            true,
+        ),
+        (
+            "chain file",
+            false,
+            ".pi/agents/a.chain.md",
+            agent("worker"),
+            true,
+        ),
+        (
+            "other extension",
+            false,
+            ".pi/agents/worker.txt",
+            agent("worker"),
+            true,
+        ),
+        (
+            "nested agent",
+            false,
+            ".pi/agents/team/worker.md",
+            agent("worker"),
+            true,
+        ),
+        (
+            "oversized frontmatter",
+            false,
+            ".pi/agents/a.md",
+            oversized,
+            false,
+        ),
+        ("long body", false, ".pi/agents/a.md", long_body, true),
+    ];
+    for (in_home, directory) in [
+        (false, ".pi/agents"),
+        (false, ".agents"),
+        (true, ".pi/agent/agents"),
+        (true, ".agents"),
+    ] {
+        let file = |name: &str| -> &'static str { format!("{directory}/{name}").leak() };
+        cases.push((
+            "worker file name",
+            in_home,
+            file("worker.md"),
+            String::new(),
+            false,
+        ));
+        cases.push((
+            "worker frontmatter",
+            in_home,
+            file("a.md"),
+            agent("worker"),
+            false,
+        ));
+        cases.push(("another agent", in_home, file("a.md"), agent("scout"), true));
+    }
+    for (case, in_home, path, contents, added) in cases {
+        let home = TempRepo::new();
+        let repo = TempRepo::new();
+        let target = if in_home { &home } else { &repo };
+        if case == "linked name" {
+            target.write("elsewhere/source", &agent("worker"));
+            fs::create_dir_all(target.path().join(".agents")).expect("agent directory");
+            std::os::unix::fs::symlink(
+                target.path().join("elsewhere/source"),
+                target.path().join(path),
+            )
+            .expect("agent link");
+        } else {
+            target.write(path, &contents);
+        }
+
+        assert_worker_default(&repo, &home, added, &format!("{case}: {path}"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_skips_the_worker_default_when_agents_cannot_be_fully_inspected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (files, added) in [(256, true), (257, false)] {
+        let home = TempRepo::new();
+        let repo = TempRepo::new();
+        for index in 0..files {
+            repo.write(&format!(".agents/{index}.txt"), "");
+        }
+        assert_worker_default(&repo, &home, added, &format!("{files} entries"));
+    }
+
+    // Init itself refuses an unreadable project directory, so this one is under HOME.
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    home.write(".agents/.keep", "");
+    let directory = home.path().join(".agents");
+    let mode = |mode| fs::set_permissions(&directory, fs::Permissions::from_mode(mode));
+    mode(0o000).expect("make unreadable");
+    // Privileged users can read the directory anyway, which proves nothing.
+    if fs::read_dir(&directory).is_err() {
+        assert_worker_default(&repo, &home, false, "unreadable directory");
+    }
+    mode(0o700).expect("restore");
+}
+
+#[cfg(unix)]
+fn assert_worker_default(repo: &TempRepo, home: &TempRepo, added: bool, case: &str) {
+    let output = init_pi_with_home(repo, home);
+    assert!(output.status.success(), "{case}: {output:?}");
+    let settings = repo.read_json(".pi/settings.json");
+    let worker = &settings["subagents"]["agentOverrides"]["worker"];
+    assert_eq!(*worker == json!({"tools":"inherit"}), added, "{case}");
+    assert!(added || worker.is_null(), "{case}");
+    assert_repeat_keeps_bytes(repo, home, case);
+}
+
+#[cfg(unix)]
+fn assert_repeat_keeps_bytes(repo: &TempRepo, home: &TempRepo, case: &str) {
+    let once = repo.read(".pi/settings.json");
+    assert!(
+        init_pi_with_home(repo, home).status.success(),
+        "{case}: repeat"
+    );
+    assert_eq!(repo.read(".pi/settings.json"), once, "{case}: repeat");
+}
+
+fn init_pi_with_home(repo: &TempRepo, home: &TempRepo) -> std::process::Output {
+    init_pi_command(repo, home)
+        .output()
+        .expect("Pi init should execute")
+}
+
+// The developer's shell must not move Pi's directories under these tests.
+fn init_pi_command(repo: &TempRepo, home: &TempRepo) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lgtm"));
+    command
+        .args(["init", "--agent", "pi", "--accept-guesses"])
+        .current_dir(repo.path())
+        .env("HOME", home.path())
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS");
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_skips_the_worker_default_when_default_tools_would_narrow_the_worker() {
+    // (defaultTools as the owner wrote it, whether the worker default is added)
+    let mut cases = vec![
+        (json!([]), false),
+        (json!(["read", "grep"]), false),
+        (json!(["+grep", "read"]), false),
+        (json!("read"), false),
+        (json!(["+grep", 1]), false),
+        (json!(["-codemode"]), true),
+        (json!(["-powershell", "-tool_search"]), true),
+        (json!(["+codemode", "+powershell"]), true),
+    ];
+    for tool in ["read", "grep", "find", "ls", "bash", "edit", "write"] {
+        cases.push((json!([format!("-{tool}")]), false));
+    }
+    for (tools, added) in cases {
+        for global in [false, true] {
+            // A malformed project list fails init before any write.
+            let malformed = !tools
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string));
+            if malformed && !global {
+                continue;
+            }
+            let home = TempRepo::new();
+            let repo = TempRepo::new();
+            let settings = json!({"defaultTools":tools}).to_string();
+            if global {
+                home.write(".pi/agent/settings.json", &settings);
+            } else {
+                repo.write(".pi/settings.json", &settings);
+            }
+            assert_worker_default(&repo, &home, added, &format!("global {global}: {tools}"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_adds_the_worker_default_only_beside_harmless_global_entries() {
+    let worker = |entry: &Value| json!({"agentOverrides":{"worker":entry}});
+    let provider = |entry: &Value| json!({"agentOverridesByProvider":{"openai":{"worker":entry}}});
+    let mut cases = vec![(json!("worker"), false), (json!(null), false)];
+    for key in [
+        "excludeTools",
+        "disabled",
+        "extensions",
+        "subagentOnlyExtensions",
+        "toolBudget",
+        "allowedAgents",
+        "allowNestedSubagents",
+        "unknownKey",
+    ] {
+        cases.push((json!({ key: false }), false));
+    }
+    for entry in [
+        json!({}),
+        json!({"description":"d"}),
+        json!({"model":"m"}),
+        json!({"defaultProvider":"p"}),
+        json!({"fast":true}),
+        json!({"thinking":"high"}),
+        json!({"tools":"inherit", "model":"m"}),
+    ] {
+        cases.push((entry, true));
+    }
+    for (entry, added) in cases {
+        for subagents in [worker(&entry), provider(&entry)] {
+            let home = TempRepo::new();
+            let repo = TempRepo::new();
+            let settings = json!({"subagents":subagents}).to_string();
+            home.write(".pi/agent/settings.json", &settings);
+            assert_worker_default(&repo, &home, added, &settings);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_reads_global_settings_as_pi_does_and_skips_the_worker_when_it_cannot() {
+    let limit = r#"{"subagents":{"agentOverrides":{"worker":{"disabled":true}}}}"#;
+    let oversized = format!(r#"{{"theme":"{}"}}"#, "x".repeat(256 * 1024));
+    let cases = [
+        ("malformed", "{not json".to_string(), false),
+        ("not an object", "[]".to_string(), false),
+        ("oversized", oversized, false),
+        ("BOM limit", format!("\u{feff}{limit}"), false),
+        ("BOM harmless", "\u{feff}{}".to_string(), true),
+        ("empty", String::new(), true),
+    ];
+    for (case, contents, added) in cases {
+        let home = TempRepo::new();
+        let repo = TempRepo::new();
+        home.write(".pi/agent/settings.json", &contents);
+        assert_worker_default(&repo, &home, added, case);
+    }
+
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    home.write(".pi/agent/settings.json/child", "");
+    assert_worker_default(&repo, &home, false, "a directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_honors_a_linked_global_settings_file_without_changing_it() {
+    let limits =
+        r#"{"defaultTools":["-grep"],"subagents":{"agentOverrides":{"worker":{"disabled":true}}}}"#;
+    let home = TempRepo::new();
+    let repo = TempRepo::new();
+    home.write("dotfiles/settings.json", limits);
+    let target = home.path().join("dotfiles/settings.json");
+    let link = home.path().join(".pi/agent/settings.json");
+    fs::create_dir_all(link.parent().expect("parent")).expect("agent directory");
+    std::os::unix::fs::symlink(&target, &link).expect("link");
+
+    assert_worker_default(&repo, &home, false, "linked file");
+    assert_eq!(
+        repo.read_json(".pi/settings.json")["defaultTools"],
+        json!(["+codemode", "+find", "+ls"])
+    );
+    assert_eq!(fs::read_link(&link).expect("still a link"), target);
+    assert_eq!(home.read("dotfiles/settings.json"), limits);
+
+    fs::remove_file(&target).expect("leave the link dangling");
+    let repo = TempRepo::new();
+    assert_worker_default(&repo, &home, false, "dangling file");
+}
+
+#[test]
+fn pi_init_leaves_globally_pinned_or_filtered_packages_undeclared() {
+    let defaults = [
+        "npm:pi-intercom",
+        "npm:pi-execution-time",
+        "npm:@upstash/context7-pi",
+    ];
+    // (case, global entry, default package, whether the project declares it)
+    let cases = [
+        ("pinned", json!("npm:pi-intercom@0.1.0"), defaults[0], false),
+        (
+            "pinned object",
+            json!({"source":"npm:pi-intercom@0.1.0"}),
+            defaults[0],
+            false,
+        ),
+        (
+            "filtered",
+            json!({"source":"npm:pi-execution-time", "extensions":[]}),
+            defaults[1],
+            false,
+        ),
+        (
+            "pinned context7",
+            json!("npm:@upstash/context7-pi@0.1.0"),
+            defaults[2],
+            false,
+        ),
+        (
+            "filtered context7",
+            json!({"source":"npm:@upstash/context7-pi", "skills":[]}),
+            defaults[2],
+            false,
+        ),
+        ("plain", json!("npm:pi-intercom"), defaults[0], true),
+        (
+            "plain object",
+            json!({"source":"npm:pi-intercom"}),
+            defaults[0],
+            true,
+        ),
+        ("plain context7", json!(defaults[2]), defaults[2], true),
+        ("other package", json!("npm:other@1.0.0"), defaults[0], true),
+    ];
+    for (case, entry, package, declared) in cases {
+        let home = TempRepo::new();
+        let repo = TempRepo::new();
+        let global = json!({"packages":[entry]}).to_string();
+        home.write(".pi/agent/settings.json", &global);
+
+        assert!(init_pi_with_home(&repo, &home).status.success(), "{case}");
+        let settings = repo.read_json(".pi/settings.json");
+        let packages = settings["packages"].as_array().expect("packages");
+        for default in defaults {
+            let expected = default != package || declared;
+            assert_eq!(
+                packages.contains(&json!(default)),
+                expected,
+                "{case}: {default}"
+            );
+        }
+        assert_eq!(home.read(".pi/agent/settings.json"), global, "{case}");
+        let once = repo.read(".pi/settings.json");
+        assert!(init_pi_with_home(&repo, &home).status.success(), "{case}");
+        assert_eq!(repo.read(".pi/settings.json"), once, "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_skips_the_worker_default_when_the_environment_moves_agents() {
+    for name in ["PI_CODING_AGENT_DIR", "PI_SUBAGENT_EXTRA_AGENT_DIRS"] {
+        for (value, added) in [("/elsewhere", false), ("", true)] {
+            let home = TempRepo::new();
+            let repo = TempRepo::new();
+            let output = init_pi_command(&repo, &home)
+                .env(name, value)
+                .output()
+                .expect("Pi init should execute");
+            assert!(output.status.success(), "{name}={value}: {output:?}");
+            let settings = repo.read_json(".pi/settings.json");
+            let worker = &settings["subagents"]["agentOverrides"]["worker"];
+            assert_eq!(!worker.is_null(), added, "{name}={value}");
+            assert_eq!(settings["defaultTools"][0], "+codemode", "{name}={value}");
+        }
+    }
+}
+
+#[test]
+fn pi_init_keeps_owner_versions_and_filters_of_default_packages() {
+    let repo = TempRepo::new();
+    let owned = [
+        json!("npm:pi-intercom@0.19.0"),
+        json!({"source":"npm:pi-execution-time@0.3.0", "extensions":[]}),
+    ];
+    repo.write(".pi/settings.json", &json!({"packages":owned}).to_string());
+
+    assert!(run_init_pi(&repo).status.success());
+    let settings = repo.read_json(".pi/settings.json");
+    let packages = settings["packages"].as_array().expect("packages");
+    assert_eq!(packages[..2], owned);
+    for name in ["pi-intercom", "pi-execution-time"] {
+        let count = packages
+            .iter()
+            .filter(|package| package.to_string().contains(name))
+            .count();
+        assert_eq!(count, 1, "{name}");
+    }
 }
 
 #[test]
@@ -1642,4 +2648,19 @@ fn real_init_registers_under_the_temp_home_and_cleanup_removes_the_record() {
             "{case} temp cleanup must remove the registration"
         );
     }
+}
+
+#[test]
+fn pi_reinit_replaces_an_earlier_managed_block_and_keeps_owner_text() {
+    let repo = TempRepo::new();
+    repo.write(
+        "AGENTS.md",
+        "Owner intro.\n\n<!-- lgtm-pi-guidance:start -->\nEarlier managed text.\n<!-- lgtm-pi-guidance:end -->\n\nOwner outro.\n",
+    );
+    assert!(run_init_pi(&repo).status.success());
+    let updated = repo.read("AGENTS.md");
+    assert!(updated.starts_with("Owner intro.\n\n<!-- lgtm-pi-guidance:start -->\n"));
+    assert!(updated.ends_with("<!-- lgtm-pi-guidance:end -->\n\nOwner outro.\n"));
+    assert!(!updated.contains("Earlier managed text."));
+    assert!(updated.contains("### Enforced Rules"));
 }

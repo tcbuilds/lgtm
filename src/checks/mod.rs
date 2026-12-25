@@ -21,6 +21,7 @@ pub mod gitleaks;
 pub mod justification;
 pub mod languages;
 pub mod logging;
+pub mod markdown;
 pub mod modules;
 pub mod naming;
 pub mod ruff;
@@ -135,6 +136,73 @@ impl EnforcementResult {
     }
 }
 
+const MAX_PI_FEEDBACK_ITEMS: usize = 32;
+const MAX_PI_FEEDBACK_LINE_CHARS: usize = 2_048;
+
+/// Tool-result text for a Pi edit whose findings need more than a notice.
+///
+/// The extension reads any stderr as a failed hook and discards stdout on a
+/// nonzero exit, so an error-severity finding, or any finding beside an
+/// unverified result, travels as text. `None` leaves the other routes in charge.
+pub(crate) fn pi_finding_feedback(results: &[EnforcementResult]) -> Option<String> {
+    use crate::policy::Severity::Error;
+    let is_finding =
+        |result: &EnforcementResult| matches!(result.status, Status::Warning | Status::Failed);
+    let error_finding = results
+        .iter()
+        .any(|result| is_finding(result) && result.severity == Error);
+    let unverified = results
+        .iter()
+        .any(|result| result.status == Status::Unverified && result.severity == Error);
+    if !(error_finding || unverified && results.iter().any(is_finding)) {
+        return None;
+    }
+    // Error-level unverified results stay on stderr.
+    let mut listed: Vec<_> = results
+        .iter()
+        .filter(|result| {
+            is_finding(result) || (result.status == Status::Unverified && result.severity != Error)
+        })
+        .collect();
+    listed.sort_by_key(|result| result.severity != Error);
+    let omitted = listed.len().saturating_sub(MAX_PI_FEEDBACK_ITEMS);
+    let mut lines: Vec<_> = listed
+        .into_iter()
+        .take(MAX_PI_FEEDBACK_ITEMS)
+        .map(pi_feedback_line)
+        .collect();
+    if omitted > 0 {
+        lines.push(format!(
+            "PostToolUse feedback: {omitted} more findings omitted."
+        ));
+    }
+    Some(lines.join("\n"))
+}
+
+fn pi_feedback_line(result: &EnforcementResult) -> String {
+    let location = result.locations.first().map_or_else(String::new, |item| {
+        let line = item
+            .line
+            .map_or_else(String::new, |line| format!(":{line}"));
+        format!(" at {}{line}", item.file)
+    });
+    let unverified = if result.status == Status::Unverified {
+        " (unverified)"
+    } else {
+        ""
+    };
+    format!(
+        "PostToolUse feedback: the tool already ran; {}{unverified}{location}: {} {}",
+        result.rule_id,
+        result.message,
+        result.remediation.as_deref().unwrap_or_default()
+    )
+    .chars()
+    .filter(|character| !character.is_control())
+    .take(MAX_PI_FEEDBACK_LINE_CHARS)
+    .collect()
+}
+
 /// Select metadata only for findings that already do not block deterministic gates.
 pub(crate) fn pi_heuristic_notices(
     results: &[EnforcementResult],
@@ -172,6 +240,32 @@ pub(crate) fn pi_heuristic_notices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_feedback_counts_the_findings_it_omits() {
+        let finding = EnforcementResult {
+            rule_id: "rule".to_string(),
+            status: Status::Warning,
+            severity: crate::policy::Severity::Error,
+            message: "message".to_string(),
+            locations: Vec::new(),
+            remediation: None,
+            evidence: ResultEvidence {
+                check: "check".to_string(),
+                tool_version: None,
+                finding_descriptions: Vec::new(),
+            },
+        };
+        let full = pi_finding_feedback(&vec![finding.clone(); 32]).expect("feedback");
+        assert_eq!(full.lines().count(), 32);
+        assert!(!full.contains("omitted"));
+        let capped = pi_finding_feedback(&vec![finding; 35]).expect("feedback");
+        assert_eq!(capped.lines().count(), 33);
+        assert_eq!(
+            capped.lines().last(),
+            Some("PostToolUse feedback: 3 more findings omitted.")
+        );
+    }
 
     #[test]
     fn every_status_round_trips_through_json() {

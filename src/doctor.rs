@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::discovery::Workspace;
 
+mod tools;
+
+pub use tools::{ProbeEnvironment, tool_health};
+
 /// One language server relevant to a discovered repository language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanguageServer {
