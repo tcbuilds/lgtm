@@ -69,13 +69,7 @@ fi
 printf '[]' > "$report"
 exit 0
 "#;
-    repo.write("bin/gitleaks", script);
-    let path = repo.path().join("bin/gitleaks");
-    let mut permissions = std::fs::metadata(&path)
-        .expect("fake metadata")
-        .permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).expect("fake executable");
+    repo.write_executable("bin/gitleaks", script);
 }
 
 #[test]

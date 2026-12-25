@@ -1,7 +1,6 @@
 mod common;
 
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
@@ -17,13 +16,10 @@ use serde_json::json;
 fn fake_ruff_blocks_python_edit_and_persists_both_rules() {
     let repo = TempRepo::new();
     repo.write("src/app.py", "try:\n    work()\nexcept:\n    pass\n");
-    repo.write(
+    repo.write_executable(
         "bin/ruff",
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\nprintf '%s' '[{\"code\":\"E722\",\"filename\":\"src/app.py\",\"message\":\"bare except\",\"location\":{\"row\":3}}]'\nexit 1\n",
     );
-    let binary = repo.path().join("bin/ruff");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-        .expect("fake Ruff executable");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "post-tool-use"])
@@ -126,13 +122,10 @@ impl Drop for DescendantCleanup {
 fn escaped_ruff_descendant_makes_real_hook_unverified_and_is_reaped() {
     let repo = TempRepo::new();
     repo.write("src/app.py", "print('ok')\n");
-    repo.write(
+    repo.write_executable(
         "bin/ruff",
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\nmarker=\"$6.escaped-pid\"\n/usr/bin/setsid /bin/sh -c 'echo $$ > \"$1\"; exec /bin/sleep 120' ruff-descendant \"$marker\" &\ni=0\nwhile [ ! -s \"$marker\" ] && [ \"$i\" -lt 100 ]; do i=$((i + 1)); /bin/sleep 0.001; done\nprintf '%s' '[]'\nexit 0\n",
     );
-    let binary = repo.path().join("bin/ruff");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-        .expect("fake Ruff executable");
     let marker = repo.path().join("src/app.py.escaped-pid");
     let _cleanup = DescendantCleanup {
         marker: marker.clone(),
@@ -173,13 +166,10 @@ fn escaped_ruff_descendant_makes_real_hook_unverified_and_is_reaped() {
 fn clean_ruff_empty_json_passes_both_rules_through_real_hook() {
     let repo = TempRepo::new();
     repo.write("src/app.py", "print('ok')\n");
-    repo.write(
+    repo.write_executable(
         "bin/ruff",
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\nprintf '%s' '[]'\nexit 0\n",
     );
-    let binary = repo.path().join("bin/ruff");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-        .expect("fake Ruff executable");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "post-tool-use"])
@@ -213,13 +203,10 @@ fn clean_ruff_empty_json_passes_both_rules_through_real_hook() {
 fn ruff_retains_its_one_megabyte_bounded_capture_limit() {
     let repo = TempRepo::new();
     repo.write("src/app.py", "print('ok')\n");
-    repo.write(
+    repo.write_executable(
         "bin/ruff",
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\nprintf '['\n/usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\\000' ' '\nprintf ']'\n",
     );
-    let binary = repo.path().join("bin/ruff");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-        .expect("fake Ruff executable");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "post-tool-use"])
@@ -253,13 +240,10 @@ fn ruff_retains_its_one_megabyte_bounded_capture_limit() {
 fn ruff_inherits_the_hook_environment_without_narrowing_it() {
     let repo = TempRepo::new();
     repo.write("src/app.py", "print('ok')\n");
-    repo.write(
+    repo.write_executable(
         "bin/ruff",
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\n[ \"$LGTM_RUFF_ENV_SENTINEL\" = preserved ] || exit 1\nprintf '%s' '[]'\n",
     );
-    let binary = repo.path().join("bin/ruff");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-        .expect("fake Ruff executable");
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "post-tool-use"])
         .env("PATH", repo.path().join("bin"))
@@ -293,12 +277,7 @@ fn ruff_inherits_the_hook_environment_without_narrowing_it() {
 #[cfg(target_os = "linux")]
 fn run_version_probe_fixture(repo: &TempRepo, script: &str) {
     repo.write("src/app.py", "print('ok')\n");
-    repo.write("bin/ruff", script);
-    std::fs::set_permissions(
-        repo.path().join("bin/ruff"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .expect("fake Ruff executable");
+    repo.write_executable("bin/ruff", script);
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "post-tool-use"])
         .env("PATH", repo.path().join("bin"))
@@ -371,13 +350,10 @@ fn truncated_ruff_version_capture_invalidates_clean_scan() {
 fn truncated_ruff_capture_is_unverified_instead_of_parsed() {
     let repo = TempRepo::new();
     repo.write("src/app.py", "print('ok')\n");
-    repo.write(
+    repo.write_executable(
         "bin/ruff",
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'ruff 0.test'; exit 0; fi\nprintf '%s' '[]'\n/usr/bin/head -c 1100000 /dev/zero | /usr/bin/tr '\\000' ' '\n",
     );
-    let binary = repo.path().join("bin/ruff");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-        .expect("fake Ruff executable");
     let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "post-tool-use"])
         .env("PATH", repo.path().join("bin"))

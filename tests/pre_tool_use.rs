@@ -3,6 +3,8 @@ use std::process::{Command, Stdio};
 
 use serde_json::json;
 
+mod common;
+
 /// Run one PreToolUse hook request and return LGTM's permission response.
 ///
 /// The response is JSON null when LGTM stays silent, which is the expected
@@ -373,8 +375,6 @@ fn direct_compound_and_wrapped_git_commits_stay_permitted() {
 #[cfg(unix)]
 #[test]
 fn commit_does_not_invoke_configured_pre_commit_commands() {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = temp_repo("pre-commit");
     assert!(
         Command::new("git")
@@ -404,13 +404,10 @@ fn commit_does_not_invoke_configured_pre_commit_commands() {
 
     let marker = root.join("configured-command-ran.marker");
     let script = root.join("bin/verify-marker");
-    std::fs::create_dir_all(script.parent().expect("script parent")).expect("bin dir");
-    std::fs::write(
+    common::write_executable(
         &script,
-        format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
-    )
-    .expect("script");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).expect("executable");
+        &format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+    );
     std::fs::write(
         root.join(".lgtm/config.json"),
         json!({

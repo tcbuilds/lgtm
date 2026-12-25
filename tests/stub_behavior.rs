@@ -235,23 +235,10 @@ esac
 #[cfg(unix)]
 #[test]
 fn check_reports_a_finding_beside_a_file_gitleaks_cannot_scan() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = TempRepo::new();
     repo.write("a_first.py", "value = 1\n");
     repo.write("b_second.py", "value = 2\n");
-    repo.write("bin/gitleaks.source", PARTLY_BROKEN_GITLEAKS);
-    let binary = repo.path().join("bin/gitleaks");
-    // A `cp` child writes the executable: a write descriptor held here would be
-    // inherited by concurrent forks and make the exec fail as "Text file busy".
-    let copy = Command::new("cp")
-        .arg(repo.path().join("bin/gitleaks.source"))
-        .arg(&binary)
-        .status()
-        .expect("cp runs");
-    assert!(copy.success());
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700))
-        .expect("fake gitleaks executable");
+    repo.write_executable("bin/gitleaks", PARTLY_BROKEN_GITLEAKS);
     let inherited = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(
         std::iter::once(repo.path().join("bin")).chain(std::env::split_paths(&inherited)),

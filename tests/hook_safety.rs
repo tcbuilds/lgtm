@@ -1,7 +1,5 @@
 use std::io::Write;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -234,12 +232,10 @@ impl CheckFixture {
         let repo = TempRepo::new();
         let script = repo.path().join("check.sh");
         let marker = repo.path().join("check-marker");
-        repo.write(
+        repo.write_executable(
             "check.sh",
             &format!("#!/bin/sh\nprintf checked > \"$1\"\nexit {CONFIGURED_COMMAND_EXIT_CODE}\n"),
         );
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
-            .expect("configured command should be executable");
         repo.write(
             ".lgtm/config.json",
             &json!({
