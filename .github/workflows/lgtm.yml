@@ -369,6 +369,14 @@ jobs:
       - name: Install pinned Rust toolchain
         if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
         run: rustup toolchain install 1.93.0 --profile minimal
+      # This job builds with the default dev profile, so it cannot reuse the optimized linux-test cache.
+      # Saving removes every file outside Cargo's artifact folders, so coverage reports are not cached.
+      - name: Cache Rust dependencies for coverage
+        if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-coverage-v1
+          cache-bin: false
       - name: Measure generated Jev template coverage
         if: github.event_name == 'pull_request' || steps.trust.outputs.trusted-main-push == 'true'
         run: node scripts/jev-coverage.cjs
