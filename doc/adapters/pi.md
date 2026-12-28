@@ -486,6 +486,23 @@ provider and its credentials. Installing goal support does not start a goal.
 To roll back a package, select a tested version in Pi settings and reconcile the
 installation with Pi. An exact old LGTM default will be migrated again on refresh.
 
+### pi-subagents 0.91 migration
+
+Run `pi list` in the project to find both installation paths. Read the
+version in each pi-subagents `package.json`. The project copy takes precedence.
+To update only this extension, run `pi update --extension npm:pi-subagents`.
+Restart Pi and confirm the new tools are available in the target session.
+Remove `toolActivation`, `toolDescriptionMode`, and `waitTool` from the
+`subagents` section of project and user settings.
+
+Use `subagent_agents({})` to list agents. Use `subagent` only to start a child
+or a group of tasks. Use `subagent_workflow({ script, validate: true })` to
+check a script without launching it. When codemode hides these management
+tools, call them there, for example `return await tools.subagent_agents({})`.
+Use `subagent_status` for runs and questions, `subagent_reply` to answer, and
+`subagent_wait` directly to wait. Review tool permissions by operation.
+Do not give a worker delegation rights just to match the parent's tool list.
+
 ## User guide: shared guidance and codemode
 
 Run `lgtm init -g` to set up global guidance. LGTM puts the same engineering
