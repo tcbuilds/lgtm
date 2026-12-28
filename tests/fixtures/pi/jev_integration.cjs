@@ -52,12 +52,24 @@ function answer(_model, input) {
 }
 const params = { paths: ["app.rs"], questions: { validates: { type: "bool",
   instructions: "Does the file validate policy input?", criteria: { true: "Validation code", false: "No validation" } } } };
+// Pi reads every Usage field when summing nested calls; the model-facing shape stays compact.
+function assertUsage(usage, summary) {
+  if (!summary) return assert.equal(usage, undefined);
+  const { input, output, totalTokens, cost } = summary;
+  assert.deepEqual(Object.keys(summary).sort(), ["cost", "input", "output", "totalTokens"]);
+  assert.deepEqual(Object.keys(cost), ["total"]);
+  // Strict equality treats NaN as equal to itself, so finiteness is checked separately.
+  assert.ok([input, output, totalTokens, cost.total].every(Number.isFinite), "usage is not finite");
+  assert.deepEqual(usage, { input, output, cacheRead: 0, cacheWrite: 0, totalTokens,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost.total } }, "Pi usage is incomplete");
+}
 async function invoke(p = params, signal = context.signal) {
   const tool = tools.get("lgtm_jev_files");
   assert.ok(tool, "init must supply the Jev file tool without opt-in");
   const { preview, ...request } = p;
   const result = await tool.execute("query", { requestPath: writeRequest(request), ...(preview === undefined ? {} : { preview }) }, signal, () => {}, context);
   assert.ok(result.structuredContent);
+  assertUsage(result.usage, result.structuredContent.usage);
   assert.ok(!JSON.stringify(result).includes(body.trim()), "raw source reached the calling model");
   return result.structuredContent;
 }
@@ -229,6 +241,7 @@ async function proveRequestBounds() {
   assert.equal(tools.get("lgtm_jev_files").exposure, "codemode");
   let r = await invoke();
   assert.equal(r.status, "ok");
+  assert.deepEqual(r.usage, { input: 50, output: 0, totalTokens: 50, cost: { total: 0.0000021 } }, "classifier usage was not returned");
   assert.equal(r.files[0].answers.validates.probability, 0.95);
   assert.match(r.files[0].sha256, /^[a-f0-9]{64}$/);
   assert.equal(requests.at(-1).state.file.content, body);

@@ -7,11 +7,12 @@ binary and refresh registered managed hooks, then reload or restart running
 agents. Editing this checkout alone does not change installed hooks.
 
 The current release supports Python, TypeScript/JavaScript, Rust, Go, shell,
-Terraform, JVM, C#, C/C++, SQL, and mixed repositories on x86_64 Linux and macOS.
+Terraform, JVM, C#, C/C++, SQL, and mixed repositories. The v0.17.0 binary is
+available for x86_64 Linux only. There is no macOS archive for this version.
 
 ## Quick Install
 
-Linux and macOS:
+x86_64 Linux:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/tcbuilds/lgtm/main/scripts/install.sh | sh

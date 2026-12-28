@@ -359,6 +359,12 @@ const lgtmJevCommon = (() => {
     return typeof id === "string" && id.length > 0 && id.length <= 1024 && active.size < MAX_ACTIVE && !active.has(id);
   }
 
+  // Pi sums tool usage across nested calls and reads every Usage field, so a partial shape throws or yields NaN.
+  function piUsage({ input = 0, output = 0, totalTokens = 0, cost }) {
+    return { input, output, cacheRead: 0, cacheWrite: 0, totalTokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost?.total ?? 0 } };
+  }
+
   function register(pi, descriptor) {
     if (typeof pi.registerTool !== "function") return;
     try {
@@ -385,7 +391,7 @@ const lgtmJevCommon = (() => {
           }
           // Pi can refuse optional metadata persistence without disabling advisory tools.
           try { pi.appendEntry("lgtm-jev", result); } catch {}
-          return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, details: result, ...(result.usage ? { usage: result.usage } : {}) };
+          return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result, details: result, ...(result.usage ? { usage: piUsage(result.usage) } : {}) };
         },
       });
     } catch {

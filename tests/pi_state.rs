@@ -3,7 +3,7 @@ use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lgtm::pi_state::{PI_VERSION, PiEnforcementState, assess_at, record_attestation};
@@ -22,8 +22,20 @@ fn now_ms() -> u128 {
         .as_millis()
 }
 
+// Variables inherited from a Pi session would change what the extension and doctor see.
+fn isolated(program: &str) -> Command {
+    let mut command = Command::new(program);
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("PI_") || text.starts_with("LGTM_PI_NONCE_") {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
 fn init_project(repo: &TempRepo) {
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--agent", "pi", "--accept-guesses"])
         .current_dir(repo.path())
         .env("LGTM_HOOK_BINARY", env!("CARGO_BIN_EXE_lgtm"))
@@ -36,7 +48,12 @@ fn init_project(repo: &TempRepo) {
 /// Record an attestation through the real CLI hook with an isolated HOME, so
 /// verified Pi registration lands inside the test repo instead of the user home.
 fn run_pi_session_start_hook(repo: &TempRepo, payload: &Value) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let status = session_start_hook(repo, payload);
+    assert!(status.success(), "Pi session-start hook failed: {status}");
+}
+
+fn session_start_hook(repo: &TempRepo, payload: &Value) -> ExitStatus {
+    let mut child = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "session-start", "--adapter", "pi"])
         .current_dir(repo.path())
         .env("HOME", repo.path())
@@ -53,8 +70,7 @@ fn run_pi_session_start_hook(repo: &TempRepo, payload: &Value) {
     let deadline = Instant::now() + HOOK_DEADLINE;
     loop {
         if let Some(status) = child.try_wait().expect("hook status") {
-            assert!(status.success(), "Pi session-start hook failed: {status}");
-            return;
+            return status;
         }
         if Instant::now() >= deadline {
             child.kill().expect("hook kill after deadline");
@@ -66,6 +82,13 @@ fn run_pi_session_start_hook(repo: &TempRepo, payload: &Value) {
 }
 
 fn record(repo: &TempRepo, trusted: bool, tools_verified: bool) -> PathBuf {
+    let payload = attestation_payload(repo, trusted, tools_verified);
+    run_pi_session_start_hook(repo, &payload);
+    repo.path().join("pi-session.jsonl")
+}
+
+/// Write a session holding a runtime marker and return the matching hook payload.
+fn attestation_payload(repo: &TempRepo, trusted: bool, tools_verified: bool) -> Value {
     let session = repo.path().join("pi-session.jsonl");
     let extension =
         fs::read_to_string(repo.path().join(".pi/extensions/lgtm.ts")).expect("extension");
@@ -94,23 +117,19 @@ fn record(repo: &TempRepo, trusted: bool, tools_verified: bool) -> PathBuf {
     });
     let prefix = "{\"id\":\"old\",\"customType\":\"lgtm\",\"data\":{\"reason\":\"old\"}}\n";
     fs::write(&session, format!("{prefix}{marker}\n")).expect("session fixture writes");
-    run_pi_session_start_hook(
-        repo,
-        &json!({
-            "type": "session_start",
-            "scope": "project",
-            "trusted": trusted,
-            "toolContractsVerified": tools_verified,
-            "piVersion": PI_VERSION,
-            "sessionFile": session,
-            "sessionEntryId": "leaf",
-            "runtimeNonce": "nonce",
-            "binaryDigest": binary_digest,
-            "runtimeMarkerPosition": 57,
-            "sessionId": "session"
-        }),
-    );
-    session
+    json!({
+        "type": "session_start",
+        "scope": "project",
+        "trusted": trusted,
+        "toolContractsVerified": tools_verified,
+        "piVersion": PI_VERSION,
+        "sessionFile": session,
+        "sessionEntryId": "leaf",
+        "runtimeNonce": "nonce",
+        "binaryDigest": binary_digest,
+        "runtimeMarkerPosition": 57,
+        "sessionId": "session"
+    })
 }
 
 #[test]
@@ -198,7 +217,7 @@ fn replacing_attested_executable_bytes_downgrades_active_state() {
     let repo = TempRepo::new();
     let binary = repo.path().join("fake-lgtm");
     common::copy_executable(std::path::Path::new(env!("CARGO_BIN_EXE_lgtm")), &binary);
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--agent", "pi", "--accept-guesses"])
         .current_dir(repo.path())
         .env("LGTM_HOOK_BINARY", &binary)
@@ -369,7 +388,7 @@ fn global_attestation_wins_when_project_and_global_extensions_exist() {
     let root = TempRepo::new();
     init_project(&root);
     let home = TempRepo::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "-g"])
         .current_dir(root.path())
         .env("HOME", home.path())
@@ -411,7 +430,7 @@ fn global_attestation_wins_when_project_and_global_extensions_exist() {
         "runtimeMarkerPosition": 0,
         "sessionId": "global-session"
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let mut child = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["hook", "session-start", "--adapter", "pi"])
         .current_dir(root.path())
         .env("HOME", home.path())
@@ -439,7 +458,7 @@ fn global_attestation_wins_when_project_and_global_extensions_exist() {
 fn global_scope_is_reported_without_project_extension() {
     let root = TempRepo::new();
     let home = TempRepo::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "-g"])
         .current_dir(root.path())
         .env("HOME", home.path())
@@ -478,7 +497,7 @@ fn edited_project_extension_does_not_shadow_valid_global_extension() {
     let root = TempRepo::new();
     init_project(&root);
     let home = TempRepo::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "-g"])
         .current_dir(root.path())
         .env("HOME", home.path())
@@ -566,7 +585,7 @@ fn caller_flags_without_runtime_marker_remain_stale() {
 fn user_project_file_does_not_shadow_valid_global_extension() {
     let root = TempRepo::new();
     let home = TempRepo::new();
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "-g"])
         .current_dir(root.path())
         .env("HOME", home.path())
@@ -605,7 +624,7 @@ fn non_executable_embedded_binary_is_unloadable() {
     let repo = TempRepo::new();
     let binary = repo.path().join("fake-lgtm");
     common::write_executable(&binary, "#!/bin/sh\n");
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--agent", "pi", "--accept-guesses"])
         .current_dir(repo.path())
         .env("LGTM_HOOK_BINARY", &binary)
@@ -684,14 +703,22 @@ const definitions = [
   { name: "write", required: ["path", "content"], properties: { path: { type: "string" }, content: { type: "string" } } },
   { name: "edit", required: ["path", "edits"], properties: { path: { type: "string" }, edits: { type: "array", items: { type: "object", required: ["oldText", "newText"], properties: { oldText: { type: "string" }, newText: { type: "string" } } } } } },
 ];
+const registry = [...definitions];
+let listingFails = false, appendFails = false;
+// Only the runner's own process is a worker. A test passes a foreign PID instead.
+if (mode === "worker") process.env.PI_SUBAGENT_RUNNER_PID ??= String(process.pid);
+const active = definitions.map((tool) => tool.name);
 install({
   on: (name, handler) => { handlers[name] = handler; },
   appendEntry: (customType, data) => {
+    if (appendFails && customType === "lgtm-tools") throw new Error("cannot append");
     const entry = { type: "custom", id: "e" + entries.length, customType, data };
     entries.push(entry);
     if (fs.existsSync(sessionFile)) write(entry);
   },
-  getAllTools: () => definitions.map((tool) => ({ name: tool.name, sourceInfo: { source: "builtin", path: "builtin:" + tool.name }, parameters: { type: "object", required: tool.required, properties: tool.properties } })),
+  getActiveTools: () => { if (listingFails || mode === "no-active-tools") throw new Error("unavailable"); return [...active]; },
+  getPendingNamespaces: () => mode === "inventory" ? [{ namespace: { name: "github", description: "private" } }] : [],
+  getAllTools: () => registry.map((tool) => ({ name: tool.name, exposure: tool.exposure, description: "private", sourceInfo: { source: "builtin", path: "builtin:" + tool.name }, parameters: { type: "object", required: tool.required, properties: tool.properties } })),
 });
 const ctx = { cwd: process.cwd(), isProjectTrusted: () => true, ui: { notify: (message) => warnings.push(message) },
   sessionManager: { getSessionId: () => mode, getSessionFile: () => mode === "no-session" ? undefined : sessionFile, getEntries: () => entries } };
@@ -710,7 +737,9 @@ const otherSessionAttests = () => {
   assert.equal(other.status, 0, other.stderr);
   assert.equal(attested(), "other");
 };
-const markers = () => entries.filter((entry) => entry.customType === "lgtm-runtime").length;
+const dataOf = (customType) => entries.filter((entry) => entry.customType === customType).map((entry) => entry.data);
+const markers = () => dataOf("lgtm-runtime").length;
+const inventories = () => dataOf("lgtm-tools");
 const failures = () => entries.filter((entry) => entry.customType === "lgtm").map((entry) => entry.data.reason);
 (async () => {
   if (mode === "resume") startConversation();
@@ -739,7 +768,7 @@ const failures = () => entries.filter((entry) => entry.customType === "lgtm").ma
     if (mode === "failed-while-pending") {
       assert.equal(markers(), 0, "a failure before attesting is never forgiven");
     } else {
-      assert.deepEqual(entries.filter((entry) => entry.customType.startsWith("lgtm")).map((entry) => entry.customType),
+      assert.deepEqual(entries.filter((entry) => ["lgtm", "lgtm-runtime"].includes(entry.customType)).map((entry) => entry.customType),
         ["lgtm-runtime", "lgtm"], "the failure lands after the marker");
     }
     assert.ok(!fs.existsSync(attestation), "no evidence is written");
@@ -756,6 +785,10 @@ const failures = () => entries.filter((entry) => entry.customType === "lgtm").ma
       assert.deepEqual([reasons(), failures()], [[], []]);
       assert.equal(attested(), mode, "the settling session attests again");
       assert.equal(markers(), 2);
+      const [first, second] = inventories();
+      assert.deepEqual(inventories().map((data) => data.nonce), dataOf("lgtm-runtime").map((data) => data.nonce));
+      assert.equal(second.startedAtMs, first.startedAtMs, "a second marker keeps the load's start time");
+      assert.equal(entries.at(-1).customType, "lgtm-tools", "the new marker is followed by its inventory");
     } else {
       assert.deepEqual(reasons(), ["malformed_output", "nonzero"]);
       assert.equal(attested(), "other", "a failed session is not attested again");
@@ -780,6 +813,108 @@ const failures = () => entries.filter((entry) => entry.customType === "lgtm").ma
     assert.ok(!fs.existsSync(attestation));
     return;
   }
+  if (mode === "inventory") {
+    registry.push({ name: "search", exposure: "deferred" });
+    startConversation();
+    await emit("tool_call");
+    const [first] = inventories();
+    assert.deepEqual(Object.keys(first).sort(), ["nonce", "parentSessionId", "pending", "piVersion",
+      "protocolVersion", "root", "sessionId", "startedAtMs", "tools"]);
+    assert.equal(first.nonce, dataOf("lgtm-runtime")[0].nonce);
+    assert.deepEqual([first.protocolVersion, first.sessionId, first.parentSessionId, first.root, first.piVersion, first.pending],
+      [1, mode, null, process.cwd(), null, ["github"]]);
+    assert.deepEqual(first.tools, ["bash", "edit", "read", "search", "write"].map((name) =>
+      ({ name, exposure: name === "search" ? "deferred" : "direct", active: name !== "search" })));
+    await emit("tool_call");
+    assert.equal(inventories().length, 1, "an unchanged inventory is not repeated");
+    active.push("search");
+    await handlers.tool_call({ toolName: "search", input: {}, toolCallId: "search" }, ctx);
+    assert.equal(inventories().length, 2, "activating a tool is recorded, whichever tool is called");
+    assert.equal(inventories()[1].tools.find((tool) => tool.name === "search").active, true);
+    await emit("agent_settled");
+    assert.equal(inventories().length, 2);
+    return;
+  }
+  if (mode === "reload") {
+    startConversation();
+    await emit("tool_call");
+    await emit("agent_settled");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    fs.rmSync(sessionFile);
+    await emit("session_start");
+    await emit("tool_call");
+    assert.equal(inventories().length, 1, "nothing is recorded under the previous load's nonce");
+    startConversation();
+    await emit("tool_call");
+    await emit("agent_settled");
+    const [before, after] = inventories();
+    assert.equal(after.nonce, dataOf("lgtm-runtime")[1].nonce);
+    assert.notEqual(after.nonce, before.nonce);
+    assert.ok(after.startedAtMs > before.startedAtMs, "a reload restarts the clock");
+    return;
+  }
+  if (mode === "live-variable") {
+    const live = () => process.env.LGTM_PI_NONCE_live_variable;
+    const latest = () => dataOf("lgtm-runtime").at(-1).nonce;
+    assert.equal(live(), undefined, "nothing is live before a marker");
+    startConversation();
+    await emit("tool_call");
+    await emit("agent_settled");
+    assert.equal(live(), latest());
+    appendFails = true;
+    active.pop();
+    await emit("tool_call");
+    assert.equal(live(), undefined, "failed writes revoke stale proof");
+    appendFails = false;
+    await emit("tool_call");
+    assert.equal(live(), latest(), "a saved inventory restores proof");
+    await emit("session_shutdown");
+    assert.equal(live(), undefined, "shutdown withdraws the proof");
+    await emit("session_start");
+    assert.deepEqual([markers(), live()], [2, latest()]);
+    fs.rmSync(".lgtm/config.json");
+    await emit("session_start");
+    assert.deepEqual([markers(), live()], [2, undefined], "a load that returns early is not live");
+    return;
+  }
+  if (mode === "listing-fails") {
+    startConversation();
+    await emit("tool_call");
+    listingFails = true;
+    await emit("tool_call");
+    await emit("tool_call");
+    await emit("agent_settled");
+    assert.equal(inventories().length, 2, "the old list is withdrawn once");
+    const [listed, withdrawn] = inventories();
+    assert.deepEqual(withdrawn, { ...listed, tools: null });
+    listingFails = false;
+    await emit("tool_call");
+    assert.equal(inventories().length, 3);
+    assert.deepEqual(inventories()[2], listed, "recovery records the list again");
+    assert.deepEqual([warnings, failures()], [[], []]);
+    return;
+  }
+  if (mode === "bounds") {
+    while (registry.length < 512) registry.push({ name: "tool-" + registry.length });
+    startConversation();
+    await emit("tool_call");
+    assert.equal(inventories()[0].tools.length, 512);
+    registry.push({ name: "one-too-many" });
+    await emit("tool_call");
+    assert.equal(inventories()[1].tools, null, "an oversized list is withheld whole");
+    await emit("agent_settled");
+    return;
+  }
+  if (mode === "no-active-tools" || mode === "worker") {
+    startConversation();
+    assert.equal(await emit("tool_call"), undefined);
+    await emit("tool_result");
+    await emit("agent_settled");
+    assert.deepEqual([warnings, failures()], [[], []]);
+    assert.equal(inventories().length, mode === "worker" ? 1 : 0);
+    assert.ok(fs.existsSync(attestation));
+    return;
+  }
   if (mode === "changed") fs.appendFileSync(binary, '# changed\n');
   startConversation();
   const position = fs.statSync(sessionFile).size;
@@ -802,6 +937,11 @@ const failures = () => entries.filter((entry) => entry.customType === "lgtm").ma
 
 #[cfg(unix)]
 fn run_attestation_case(mode: &str) -> (TempRepo, PiEnforcementState) {
+    run_harness(mode, &[])
+}
+
+#[cfg(unix)]
+fn run_harness(mode: &str, variables: &[(&str, &str)]) -> (TempRepo, PiEnforcementState) {
     let repo = TempRepo::new();
     let binary = repo.path().join("hook-binary");
     // A small stand-in keeps the repeated executable digests fast.
@@ -817,7 +957,7 @@ fn run_attestation_case(mode: &str) -> (TempRepo, PiEnforcementState) {
         env!("CARGO_BIN_EXE_lgtm")
     );
     common::write_executable(&binary, &wrapper);
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
         .args(["init", "--agent", "pi", "--accept-guesses"])
         .current_dir(repo.path())
         .env("LGTM_HOOK_BINARY", &binary)
@@ -826,12 +966,13 @@ fn run_attestation_case(mode: &str) -> (TempRepo, PiEnforcementState) {
         .expect("Pi init runs");
     assert!(output.status.success(), "Pi init failed: {output:?}");
     repo.write("harness.cjs", ATTESTATION_HARNESS);
-    let output = Command::new("node")
+    let output = isolated("node")
         .arg("harness.cjs")
         .arg(repo.path().join(".pi/extensions/lgtm.ts"))
         .args([mode.as_ref(), binary.as_os_str()])
         .current_dir(repo.path())
         .env("HOME", repo.path())
+        .envs(variables.iter().copied())
         .output()
         .expect("attestation harness runs");
     assert!(
@@ -884,4 +1025,201 @@ fn a_session_attests_again_after_another_one_unless_it_had_a_failure() {
         let (_repo, state) = run_attestation_case(mode);
         assert_eq!(state, PiEnforcementState::Active, "{mode}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_tool_inventory_holds_only_names_and_states_and_is_appended_on_change() {
+    run_attestation_case("inventory");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_reload_never_records_tools_under_the_previous_nonce() {
+    run_attestation_case("reload");
+}
+
+#[cfg(unix)]
+#[test]
+fn more_than_512_tools_records_no_list() {
+    run_attestation_case("bounds");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_that_cannot_list_active_tools_records_nothing_and_stays_quiet() {
+    assert_eq!(
+        run_attestation_case("no-active-tools").1,
+        PiEnforcementState::Active
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_live_nonce_variable_lasts_only_as_long_as_its_extension_load() {
+    run_attestation_case("live-variable");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tool_list_that_can_no_longer_be_read_withdraws_the_recorded_one() {
+    run_attestation_case("listing-fails");
+}
+
+const CHILD_ATTESTATION: &str = ".lgtm/evidence/pi-child-attestation.json";
+const WORKER: [(&str, &str); 2] = [
+    ("PI_SUBAGENT_CHILD", "1"),
+    ("PI_SUBAGENT_PARENT_SESSION", "parent"),
+];
+
+#[cfg(unix)]
+fn recorded_parent_session(repo: &TempRepo) -> Value {
+    let session = repo.read("session-worker.jsonl");
+    let entry: Value = session
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("session line"))
+        .rfind(|entry| entry["customType"] == "lgtm-tools")
+        .expect("tool inventory");
+    entry["data"]["parentSessionId"].clone()
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_background_worker_links_itself_to_its_parent_session() {
+    let (worker, _) = run_harness("worker", &WORKER);
+    assert_eq!(recorded_parent_session(&worker), "parent");
+    let link = worker.read_json(CHILD_ATTESTATION);
+    assert_eq!(link["parent_session_id"], "parent");
+    assert_eq!(link["attestation"]["session_id"], "worker");
+    let session_file = link["attestation"]["session_file"]
+        .as_str()
+        .expect("worker session file");
+    assert!(session_file.ends_with("session-worker.jsonl"));
+    let mode = fs::metadata(worker.path().join(CHILD_ATTESTATION))
+        .expect("worker attestation metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let (other, _) = run_harness("worker", &WORKER[1..]);
+    assert_eq!(recorded_parent_session(&other), Value::Null);
+    assert!(!other.exists(CHILD_ATTESTATION));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pi_started_from_a_worker_shell_is_not_linked_to_the_parent() {
+    // No live process has PID 0, so the runner is always another process.
+    let mut inherited = WORKER.to_vec();
+    inherited.push(("PI_SUBAGENT_RUNNER_PID", "0"));
+    let (shell, _) = run_harness("worker", &inherited);
+    assert_eq!(recorded_parent_session(&shell), Value::Null);
+    assert!(!shell.exists(CHILD_ATTESTATION));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_invalid_parent_id_or_linked_worker_file_changes_no_worker_evidence() {
+    let repo = TempRepo::new();
+    init_project(&repo);
+    let mut payload = attestation_payload(&repo, true, true);
+    payload["parentSessionId"] = json!("p".repeat(256));
+    run_pi_session_start_hook(&repo, &payload);
+    let evidence = || {
+        [
+            repo.read(".lgtm/evidence/pi-attestation.json"),
+            repo.read(CHILD_ATTESTATION),
+        ]
+    };
+    let before = evidence();
+    for invalid in [json!(""), json!("p".repeat(257)), json!(7)] {
+        payload["parentSessionId"] = invalid.clone();
+        assert!(
+            !session_start_hook(&repo, &payload).success(),
+            "{invalid} was accepted"
+        );
+        assert_eq!(evidence(), before, "{invalid} changed evidence");
+    }
+
+    let target = repo.path().join("link-target.json");
+    fs::write(&target, "untouched").expect("link target");
+    let worker_file = repo.path().join(CHILD_ATTESTATION);
+    fs::remove_file(&worker_file).expect("remove worker attestation");
+    std::os::unix::fs::symlink(&target, &worker_file).expect("symlink worker attestation");
+    payload["parentSessionId"] = json!("parent");
+    run_pi_session_start_hook(&repo, &payload);
+    assert_eq!(repo.read("link-target.json"), "untouched");
+    assert!(
+        fs::symlink_metadata(&worker_file)
+            .expect("worker link")
+            .is_symlink()
+    );
+}
+
+// The nonce a still running extension would hold for this session.
+#[cfg(unix)]
+fn live_variable(repo: &TempRepo, session_id: &str) -> (String, String) {
+    let nonce = repo
+        .read(&format!("session-{session_id}.jsonl"))
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("session line"))
+        .rfind(|entry| entry["customType"] == "lgtm-runtime")
+        .and_then(|marker| marker["data"]["nonce"].as_str().map(str::to_owned))
+        .expect("runtime marker nonce");
+    let id = session_id.replace(|character: char| !character.is_ascii_alphanumeric(), "_");
+    (format!("LGTM_PI_NONCE_{id}"), nonce)
+}
+
+#[cfg(unix)]
+fn doctor_in_session(repo: &TempRepo, session_id: &str, live: Option<(String, String)>) -> String {
+    // An empty PATH keeps the report independent of the tools installed here.
+    let output = isolated(env!("CARGO_BIN_EXE_lgtm"))
+        .arg("doctor")
+        .envs(live)
+        .current_dir(repo.path())
+        .env("HOME", repo.path())
+        .env("PATH", repo.path().join("no-tools"))
+        .env("PI_SESSION_ID", session_id)
+        .env(
+            "PI_SESSION_FILE",
+            repo.path().join(format!("session-{session_id}.jsonl")),
+        )
+        .output()
+        .expect("doctor runs");
+    assert!(output.status.success(), "doctor failed: {output:?}");
+    String::from_utf8(output.stdout).expect("doctor prints UTF-8")
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_the_access_the_extension_recorded_for_its_session() {
+    let (repo, _) = run_attestation_case("inventory");
+    let report = doctor_in_session(&repo, "inventory", Some(live_variable(&repo, "inventory")));
+    for expected in [
+        "runtime tool access (Pi version unknown, this session; access only, not command health):\n",
+        "\n  active: bash, edit, read, search, write\n",
+        "\n  still connecting: github\n",
+        "\nbackground worker access: UNVERIFIED (no background worker is recorded",
+    ] {
+        assert!(report.contains(expected), "{expected:?} in {report}");
+    }
+
+    let (worker, _) = run_harness("worker", &WORKER);
+    let report = doctor_in_session(&worker, "worker", Some(live_variable(&worker, "worker")));
+    for expected in [
+        "runtime tool access (",
+        "\nbackground worker access: UNVERIFIED (this session is itself a background worker)",
+    ] {
+        assert!(report.contains(expected), "{expected:?} in {report}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_distrusts_a_complete_session_file_without_a_live_extension() {
+    let (repo, _) = run_attestation_case("inventory");
+    let report = doctor_in_session(&repo, "inventory", None);
+    let expected = "runtime tool access: UNVERIFIED (the LGTM extension is not active in this session's process)";
+    assert!(report.contains(expected), "{expected:?} in {report}");
+    assert!(!report.contains("\n  active: "), "{report}");
 }
