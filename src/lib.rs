@@ -4,7 +4,7 @@
 //! policy registry and compiler here lets integration tests exercise the same
 //! code paths the binary runs.
 
-pub mod adapter;
+pub  mod adapter;
 pub mod checks;
 pub mod compile;
 pub mod config_v2;
