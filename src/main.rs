@@ -1615,7 +1615,8 @@ fn run_doctor() -> ExitCode {
         Err(reason) => println!("config gates: invalid ({reason})"),
     }
     let environment = lgtm::doctor::ProbeEnvironment::from_process();
-    for line in lgtm::doctor::tool_health(Path::new("."), &environment) {
+    let host = lgtm::doctor::HostSession::from_process();
+    for line in lgtm::doctor::tool_health(Path::new("."), &environment, &host) {
         println!("{line}");
     }
     ExitCode::SUCCESS

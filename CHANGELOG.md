@@ -13,8 +13,11 @@ changes that require user action. Do not list planned work as a shipped feature.
 At release time, move these entries into a dated version section and link its
 notes in `doc/releases/`.
 
+## [v0.17.0](doc/releases/v0.17.0.md) — 2026-12-28
+
 ### Breaking changes
 
+- This release provides a binary for x86_64 Linux only. It has no macOS archive.
 - The automatic JEV Auto router and its gates helper are retired and no longer
   ship, so LGTM no longer makes a classifier request before each model step.
   `lgtm init`, `lgtm refresh`, and `lgtm update` back up to
@@ -66,7 +69,12 @@ notes in `doc/releases/`.
   the file is usually committed, teammates need the same servers.
 - `lgtm doctor` reports whether `rg`, `fd`, `codegraph`, `marksman`,
   `markdownlint`, `pwsh` (when enabled), and each configured language server
-  can be found, and says that a running session's tool access is unverified.
+  can be found. Run from a Pi session's bash tool, it now lists which tools
+  that session can use and which ones its last background worker lacks. This
+  needs a refreshed extension (`lgtm refresh`, then `/reload`). Without that
+  evidence, or when it is stale, doctor says `UNVERIFIED`. Only tool names and
+  states are recorded, in Pi's session file. See [tool health in
+  `lgtm doctor`](doc/adapters/pi.md#tool-health-in-lgtm-doctor).
 - The LGTM Pi extension now shows heuristic notices itself, each distinct set
   once per session, and records review notices as `lgtm-heuristic-notices`
   entries. They still cannot block a tool.
@@ -157,6 +165,10 @@ notes in `doc/releases/`.
   `foo-requirements.txt`, is no longer selected. `lgtm refresh` and
   `lgtm update` replace an untouched v0.16.0 `config.md` after saving it as a
   content-addressed `.bak`.
+- When one codemode script called several `lgtm_jev_*` tools and the classifier
+  had answered, every call after the first failed with "Cannot read properties
+  of undefined (reading 'input')". The tools now report complete usage to Pi, so
+  the calls succeed and session cost totals stay valid. Results are unchanged.
 
 ## [v0.16.0](doc/releases/v0.16.0.md) — 2026-11-08
 

@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 
 use crate::discovery::Workspace;
 
+mod runtime;
 mod tools;
 
+pub use runtime::HostSession;
 pub use tools::{ProbeEnvironment, tool_health};
 
 /// One language server relevant to a discovered repository language.

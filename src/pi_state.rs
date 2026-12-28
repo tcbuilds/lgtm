@@ -7,6 +7,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -20,6 +21,7 @@ const MAX_SESSION_LINE_BYTES: u64 = 256 * 1024;
 const MAX_SESSION_TAIL_BYTES: u64 = 256 * 1024;
 const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 const ATTESTATION_FILE: &str = ".lgtm/evidence/pi-attestation.json";
+const CHILD_ATTESTATION_FILE: &str = ".lgtm/evidence/pi-child-attestation.json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -71,10 +73,25 @@ pub struct PiAttestation {
     pub recorded_at_ms: u128,
 }
 
+// Kept apart from the parent record so that doctor can find the last background worker.
+#[derive(Debug, Serialize, Deserialize)]
+struct PiChildAttestation {
+    parent_session_id: String,
+    attestation: PiAttestation,
+}
+
+#[derive(Debug)]
+pub(crate) struct ChildLink {
+    pub(crate) runtime_nonce: String,
+    pub(crate) session_id: String,
+    pub(crate) session_file: PathBuf,
+}
+
 #[derive(Debug)]
 struct StaticExtension {
     scope: String,
     digest: String,
+    template_digest: String,
     binary: PathBuf,
     binary_digest: String,
     pi_version: String,
@@ -105,7 +122,7 @@ pub fn assess_at_for_session(
     requested_session_id: Option<&str>,
 ) -> PiStateReport {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let attestation_result = read_attestation(&root);
+    let attestation_result = read_attestation::<PiAttestation>(&root, ATTESTATION_FILE);
     let preferred_scope = attestation_result
         .as_ref()
         .ok()
@@ -244,6 +261,7 @@ pub fn record_attestation(root: &Path, payload: &Value) -> Result<(), String> {
     {
         return Err("loaded LGTM binary digest is missing or invalid".to_string());
     }
+    let parent_session_id = parent_session_id(payload)?;
     if !matches!(scope.as_str(), "project" | "global") {
         return Err("attestation scope is unsupported".to_string());
     }
@@ -279,12 +297,7 @@ pub fn record_attestation(root: &Path, payload: &Value) -> Result<(), String> {
     if !session_proves_current_runtime(&attestation) {
         return Err("Pi session evidence is missing or unverified".to_string());
     }
-    let bytes = serde_json::to_vec_pretty(&attestation)
-        .map_err(|error| format!("serialize Pi attestation ({error})"))?;
-    if bytes.len() as u64 > MAX_ATTESTATION_BYTES {
-        return Err("Pi attestation exceeds maximum size".to_string());
-    }
-    write_attestation(&root, &bytes)?;
+    write_attestation(&root, ATTESTATION_FILE, &attestation)?;
     if trusted && tool_contracts_verified {
         let home = home.ok_or("HOME is required to track the verified Pi installation")?;
         let scope = if attestation.scope == "global" {
@@ -299,7 +312,68 @@ pub fn record_attestation(root: &Path, payload: &Value) -> Result<(), String> {
         crate::init::pi_installations::register(&home, &path, binary, scope)
             .map_err(|error| format!("track verified Pi installation ({error})"))?;
     }
+    if let Some(parent_session_id) = parent_session_id {
+        let child = PiChildAttestation {
+            parent_session_id,
+            attestation,
+        };
+        // Diagnostic evidence must not invalidate the successful session hook.
+        if let Err(error) = write_attestation(&root, CHILD_ATTESTATION_FILE, &child) {
+            eprintln!("Pi worker comparison unavailable: {error}");
+        }
+    }
     Ok(())
+}
+
+fn parent_session_id(payload: &Value) -> Result<Option<String>, String> {
+    let parent = optional_string_field(payload, "parentSessionId")?;
+    if parent
+        .as_deref()
+        .is_some_and(|id| id.is_empty() || id.chars().count() > 256)
+    {
+        return Err("Pi parent session id is invalid".to_string());
+    }
+    Ok(parent)
+}
+
+/// The last background worker recorded for this parent session.
+pub(crate) fn child_link(
+    root: &Path,
+    parent_session_id: &str,
+) -> Result<Option<ChildLink>, String> {
+    let Some(child) = read_attestation::<PiChildAttestation>(root, CHILD_ATTESTATION_FILE)? else {
+        return Ok(None);
+    };
+    if child.parent_session_id != parent_session_id {
+        return Ok(None);
+    }
+    let attestation = child.attestation;
+    if attestation.schema_version != 1 {
+        return Err("Pi worker attestation schema version is unsupported".to_string());
+    }
+    let session_file = attestation
+        .session_file
+        .map(PathBuf::from)
+        .ok_or("Pi worker attestation has no session file")?;
+    if !session_file.is_absolute() {
+        return Err("Pi worker session path is not absolute".to_string());
+    }
+    Ok(Some(ChildLink {
+        runtime_nonce: attestation.runtime_nonce,
+        session_id: attestation.session_id,
+        session_file,
+    }))
+}
+
+/// Template and executable digests of the installed extension, only when it is canonical.
+pub(crate) fn installed_identity(
+    root: &Path,
+    home: Option<&Path>,
+    scope: &str,
+) -> Result<(String, String), String> {
+    let path = extension_for_scope(root, home, scope)?;
+    let extension = inspect_extension(&path, scope)?;
+    Ok((extension.template_digest, extension.binary_digest))
 }
 
 fn extension_for_scope(root: &Path, home: Option<&Path>, scope: &str) -> Result<PathBuf, String> {
@@ -411,6 +485,7 @@ fn inspect_extension(path: &Path, expected_scope: &str) -> Result<StaticExtensio
     Ok(StaticExtension {
         scope: expected_scope.to_string(),
         digest: digest(&contents),
+        template_digest: expected_digest,
         binary,
         binary_digest,
         pi_version,
@@ -452,8 +527,8 @@ pub(crate) fn validate_policy_files(root: &Path) -> Result<(), String> {
     crate::hooks::pre_tool_use::validate_policy_files(root)
 }
 
-fn read_attestation(root: &Path) -> Result<Option<PiAttestation>, String> {
-    let path = root.join(ATTESTATION_FILE);
+fn read_attestation<T: DeserializeOwned>(root: &Path, file: &str) -> Result<Option<T>, String> {
+    let path = root.join(file);
     let Some(file) = crate::fsutil::open_regular_file(&path)
         .map_err(|error| format!("open Pi attestation ({error})"))?
     else {
@@ -470,18 +545,23 @@ fn read_attestation(root: &Path) -> Result<Option<PiAttestation>, String> {
         .map_err(|error| format!("parse Pi attestation ({error})"))
 }
 
-fn write_attestation(root: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_attestation(root: &Path, file: &str, record: &impl Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|error| format!("serialize Pi attestation ({error})"))?;
+    if bytes.len() as u64 > MAX_ATTESTATION_BYTES {
+        return Err("Pi attestation exceeds maximum size".to_string());
+    }
     let lgtm_directory = root.join(".lgtm");
     ensure_directory(&lgtm_directory)?;
     let directory = lgtm_directory.join("evidence");
     ensure_directory(&directory)?;
-    let path = directory.join("pi-attestation.json");
+    let path = root.join(file);
     if let Ok(metadata) = fs::symlink_metadata(&path)
         && (metadata.file_type().is_symlink() || !metadata.is_file())
     {
         return Err("Pi attestation path is not a regular file".to_string());
     }
-    let temporary = directory.join(format!("pi-attestation.json.tmp-{}", std::process::id()));
+    let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -490,7 +570,7 @@ fn write_attestation(root: &Path, bytes: &[u8]) -> Result<(), String> {
         .open(&temporary)
         .map_err(|error| format!("stage Pi attestation ({error})"))?;
     if let Err(error) = file
-        .write_all(bytes)
+        .write_all(&bytes)
         .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.sync_all())
     {

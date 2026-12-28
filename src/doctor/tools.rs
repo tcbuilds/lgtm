@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::{ProbeStatus, probe_status};
+use super::{HostSession, ProbeStatus, probe_status, runtime};
 use crate::init::pi::{lsp_servers, settings_enable_tool};
 use crate::pi_state::resolve_initialized_root;
 
@@ -51,15 +51,15 @@ impl ProbeEnvironment {
 }
 
 /// The report lines `lgtm doctor` prints for the project containing `directory`.
-pub fn tool_health(directory: &Path, environment: &ProbeEnvironment) -> Vec<String> {
+pub fn tool_health(
+    directory: &Path,
+    environment: &ProbeEnvironment,
+    host: &HostSession,
+) -> Vec<String> {
     let root = resolve_initialized_root(directory).unwrap_or_else(|| directory.to_path_buf());
     let mut lines = command_lines(&root, environment);
     lines.extend(server_lines(&root, environment));
-    lines.push(
-        "runtime tool access: UNVERIFIED for parent and child Pi sessions (doctor cannot see a \
-         running session); ask the session, and a subagent it starts, to list their tools"
-            .to_string(),
-    );
+    lines.extend(runtime::access_lines(&root, host));
     lines
 }
 

@@ -202,9 +202,74 @@ initialized project that contains the current directory. A route with an empty
 comes with `rustup component add rust-analyzer`. Without a project file, pi-lsp
 uses a legacy `.pi/lsp.json`, its global file, or its own defaults; doctor does
 not inspect those. A configured or
-found command is not proof that a running session can call the tool. Doctor has
-no channel to a live Pi session, so parent and child tool access is reported as
-unverified; ask the session, and a subagent it starts, to list their tools.
+found command is not proof that a running session can call the tool.
+
+#### Live tool access
+
+To see what a running session has, ask the agent in that session to run
+`lgtm doctor` with its bash tool. Pi tells that tool which session it is in, and
+doctor reads what the LGTM extension noted there. Doctor starts nothing. In a
+plain terminal it can only report `UNVERIFIED`.
+
+Each tool of your session is listed in one group:
+
+- `active`: switched on now.
+- `deferred`: registered, but not switched on. Pi's `tool_search` tool, when it
+  is on, can find it and switch it on. Scripts in the `codemode` tool can also
+  call it when that tool is on.
+- `codemode-only`: not switched on by itself. Scripts in the `codemode` tool,
+  which is on, can call it.
+- `inactive`: registered, but not switched on, and in no group above or below.
+- `restricted`: not active, deferred, or codemode-only. The project's `.pi/settings.json` removes
+  it with a `-name` entry in `defaultTools`. Global settings are not checked
+  for this group.
+
+A `still connecting` line means that some tools had not arrived yet, so the lists
+may be short. Run doctor again later.
+
+Doctor then compares your session with the last recorded background worker (a
+subagent that runs in the background). A new worker replaces the previous one
+when LGTM verifies its session marker. If its tool list is missing or invalid,
+doctor reports `UNVERIFIED` instead of showing the older list.
+`parent-only` names tools that you have and the worker does
+not. `changed` names tools that both have, in different groups. Tools that only
+the worker has are not listed.
+
+`UNVERIFIED` means doctor could not prove the answer. It gives the reason and a
+next step. The common cases are:
+
+- No Pi session: run it from Pi's bash tool. A session that is not saved
+  (`--no-session`) cannot be checked.
+- The extension is not active in the running process, for example in a session
+  resumed with `pi --no-extensions`: start or reload Pi with the extension.
+- No worker recorded: start a background worker, then run doctor again. A
+  project keeps only one worker record, so another session's worker can replace
+  yours.
+- The worker started before the latest reload of your session: start a new
+  worker.
+- The session loaded a different extension or `lgtm` executable: run
+  `lgtm refresh`, then `/reload` in Pi.
+- You ran it inside a worker: run it in the parent session to compare.
+
+What is stored: the extension adds each tool's name, how Pi exposes it, and
+whether it is active to Pi's own session file. It also adds the names of
+connections still pending, and details to match the record: session ids, the
+project folder, the Pi version, and the start time. It never stores tool
+descriptions, arguments, or results. To find the worker, LGTM keeps
+`.lgtm/evidence/pi-child-attestation.json`, which has no tool list. A random
+value is also kept in the Pi process's environment (`LGTM_PI_NONCE_...`) and
+passed to its commands. It only proves that the record belongs to the running
+process. It is not a credential.
+
+Limits:
+
+- Only the last recorded background worker is compared.
+- Foreground subagents do not load the LGTM extension, so doctor never sees
+  them.
+- Doctor reports access only. It does not prove that a listed tool works.
+- Anyone on your machine who can edit the session file can fake the result.
+- Each change of the tool list, and each new verification when two sessions
+  share a project, adds one record of a few kilobytes to Pi's session file.
 
 Global setup uses the existing `lgtm init -g` command and writes the owned
 extension to `~/.pi/agent/extensions/lgtm.ts` alongside the other global harness
@@ -571,6 +636,15 @@ MCP tools are separate. With Pi's built-in MCP, a child gets only the tools that
 `inherit` worker does not get them. To give it MCP tools, replace `inherit` with
 your own list that includes those selectors. The `pi-mcp-adapter` package has
 different rules; see the `pi-subagents` agent documentation, "MCP tools".
+
+Two things were seen with Pi 1.10.0 and pi-subagents 0.90.0:
+
+- `mcp:<server>` gives the worker that server's tools as direct tools. It does
+  not give it `list_mcp_resources`, `list_mcp_resource_templates`, or
+  `read_mcp_resource`.
+- If the tools of a selected server do not register in the worker, the worker
+  fails to start, and the error names the missing tool. This happened with the
+  CodeGraph server, which worked in the parent session. The cause is not known.
 
 ## Jev advisory tools and request privacy
 

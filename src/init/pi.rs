@@ -66,6 +66,9 @@ const KNOWN_TEMPLATE_DIGESTS: &[&str] = &[
     // Project and global templates that attested before the session file existed.
     "cb65cd3a99d81a6dd9abaee4c87931f7c11ad22f8628972e3ec7d3c11c646b7b",
     "7148d747c9a3215c4a9913ba94d7dc03f5473c2fd34138d76efe82fb21b085ff",
+    // Project and global templates that did not record a tool inventory.
+    "e37f59bb5e32e52b2583e1015802921a30ce76545d0421b6bee3c48df3b06358",
+    "d6576986dca5ed47839fb0f5cca09eb71b7a9b1b3221abb05096cb2700fcdb6c",
 ];
 const JEV_COMMON_TEMPLATE: &str = include_str!("../../templates/pi/jev_common.js");
 const JEV_TEMPLATE: &str = include_str!("../../templates/pi/jev.js");
@@ -98,6 +101,10 @@ const NOTICE_PROTOCOL = "lgtm-pi-heuristic-notices";
 const MAX_NOTICE_COORDINATE = 1_000_000_000;
 const FAILURE_ENTRY = "lgtm";
 const MAX_NOTIFIED_FAILURES = 32;
+const TOOLS_ENTRY = "lgtm-tools";
+const MAX_INVENTORY_ITEMS = 512;
+const MAX_NAME_LENGTH = 128;
+const MAX_SESSION_ID_LENGTH = 256;
 const SCHEMA_ANNOTATIONS = ["description", "title", "$comment", "examples", "default", "deprecated", "readOnly", "writeOnly"];
 const TOOL_CONTRACTS = {
   read: { required: ["path"], properties: { path: "string", offset: "number", limit: "number" } },
@@ -349,7 +356,101 @@ function sessionId(ctx) {
   }
 }
 
-function runtimeAttestation(pi, ctx) {
+// Only the background runner itself names a parent. Processes started from its shell
+// inherit the variables, so the runner PID must be this process.
+function workerParentSessionId() {
+  const parent = process.env.PI_SUBAGENT_PARENT_SESSION;
+  return process.env.PI_SUBAGENT_CHILD === "1"
+    && process.env.PI_SUBAGENT_RUNNER_PID === String(process.pid) && typeof parent === "string"
+    && parent.length > 0 && parent.length <= MAX_SESSION_ID_LENGTH ? parent : null;
+}
+
+function isInventoryName(name) {
+  return typeof name === "string" && name.length > 0 && name.length <= MAX_NAME_LENGTH;
+}
+
+// Only names and states are kept. An oversized or malformed list is withheld whole
+// so that a reader never mistakes part of it for all of it.
+function toolInventory(pi) {
+  const tools = pi.getAllTools();
+  if (tools.length > MAX_INVENTORY_ITEMS) return null;
+  const active = new Set(pi.getActiveTools());
+  const inventory = tools.map((tool) => ({
+    name: tool.name,
+    // Hosts without exposure levels declare every tool directly.
+    exposure: tool.exposure ?? "direct",
+    active: active.has(tool.name),
+  }));
+  if (!inventory.every((tool) => isInventoryName(tool.name) && isInventoryName(tool.exposure))) return null;
+  return inventory.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
+}
+
+function pendingNamespaceNames(pi) {
+  return (pi.getPendingNamespaces?.() ?? [])
+    .map((pending) => pending?.namespace?.name)
+    .filter(isInventoryName)
+    .slice(0, MAX_INVENTORY_ITEMS)
+    .sort();
+}
+
+// Lets doctor report live tool access. Appends only when something changed.
+function recordTools(pi, ctx, sessionState) {
+  try {
+    const currentSessionId = sessionId(ctx);
+    if (!sessionState.nonce || sessionState.sessionId !== currentSessionId) return;
+    const root = resolveScopeRoot(ctx.cwd);
+    if (!root) return;
+    const inventory = {
+      protocolVersion: 1,
+      nonce: sessionState.nonce,
+      sessionId: currentSessionId,
+      parentSessionId: workerParentSessionId(),
+      root,
+      piVersion: sessionState.hostVersion,
+      startedAtMs: sessionState.startedAtMs,
+      pending: pendingNamespaceNames(pi),
+      tools: toolInventory(pi),
+    };
+    const serialized = JSON.stringify(inventory);
+    if (serialized === sessionState.lastInventory) return;
+    pi.appendEntry(TOOLS_ENTRY, inventory);
+    sessionState.lastInventory = serialized;
+    process.env[sessionState.nonceKey] = sessionState.nonce;
+  } catch {
+    // Deliberately silent: the inventory is diagnostic only and must never affect a
+    // tool or a hook. Doctor reports a missing entry as unverified, but would still
+    // accept an earlier list, so that one is withdrawn.
+    withdrawTools(pi, sessionState);
+  }
+}
+
+function withdrawTools(pi, sessionState) {
+  try {
+    if (!sessionState.lastInventory) return;
+    const last = JSON.parse(sessionState.lastInventory);
+    const withdrawn = { ...last, tools: null };
+    const serialized = JSON.stringify(withdrawn);
+    if (last.nonce !== sessionState.nonce || serialized === sessionState.lastInventory) return;
+    pi.appendEntry(TOOLS_ENTRY, withdrawn);
+    sessionState.lastInventory = serialized;
+  } catch {
+    // The file may still hold the old tools. Require a fresh write before reuse.
+    delete process.env[sessionState.nonceKey];
+    sessionState.lastInventory = undefined;
+  }
+}
+
+// Session files outlive processes, so doctor treats a marker as live only while
+// this process holds its nonce. The key is remembered because shutdown forgets
+// the session id before clearing.
+function setNonce(sessionState, id, nonce) {
+  if (sessionState.nonceKey) delete process.env[sessionState.nonceKey];
+  sessionState.nonce = nonce;
+  sessionState.nonceKey = nonce && `LGTM_PI_NONCE_${id.replace(/[^A-Za-z0-9]/g, "_")}`;
+  if (nonce) process.env[sessionState.nonceKey] = nonce;
+}
+
+function runtimeAttestation(pi, ctx, sessionState) {
   const currentSessionId = sessionId(ctx);
   if (!currentSessionId) throw new Error("session_id_unavailable");
   let trusted = false;
@@ -373,6 +474,7 @@ function runtimeAttestation(pi, ctx) {
       scope: SCOPE,
       sessionId: currentSessionId,
     });
+    setNonce(sessionState, currentSessionId, nonce);
     const sessionEntryId = ctx.sessionManager?.getEntries?.()
       .find((entry) => entry?.type === "custom"
         && entry.customType === "lgtm-runtime"
@@ -438,7 +540,7 @@ function sessionFilePending(ctx) {
   }
 }
 
-function buildPayload(eventType, event, ctx, pi) {
+function buildPayload(eventType, event, ctx, pi, sessionState) {
   const currentSessionId = sessionId(ctx);
   if (!currentSessionId) throw new Error("session_id_unavailable");
   const payload = {
@@ -449,7 +551,9 @@ function buildPayload(eventType, event, ctx, pi) {
   };
   if (eventType === "session_start") {
     payload.piVersion = PI_VERSION;
-    Object.assign(payload, runtimeAttestation(pi, ctx));
+    Object.assign(payload, runtimeAttestation(pi, ctx, sessionState));
+    const parentSessionId = workerParentSessionId();
+    if (parentSessionId) payload.parentSessionId = parentSessionId;
   } else if (eventType === "before_agent_start") {
     payload.prompt = event.prompt;
     payload.systemPrompt = event.systemPrompt;
@@ -810,7 +914,7 @@ async function handle(pi, eventType, event, ctx, sessionState) {
       sessionState.pendingRoot = root;
       return undefined;
     }
-    const payload = buildPayload(eventType, event, ctx, pi);
+    const payload = buildPayload(eventType, event, ctx, pi, sessionState);
     const result = await invoke(LGTM_BINARY, root, eventType, payload, signal);
     if (result.failure) {
       appendFailure(pi, ctx, eventType, result.failure, sessionState, generation);
@@ -839,6 +943,9 @@ function resetAttestation(sessionState) {
   sessionState.attestedRoot = undefined;
   // Set when the session will never be attested and the reason is already known.
   sessionState.abandoned = false;
+  // A replaced or reloaded session needs its own marker before it records tools.
+  setNonce(sessionState);
+  sessionState.lastInventory = undefined;
 }
 
 async function attest(pi, ctx, root, sessionState) {
@@ -850,7 +957,7 @@ async function attest(pi, ctx, root, sessionState) {
       reason = "session_evidence_unavailable";
       sessionState.abandoned = true;
     } else {
-      const payload = buildPayload("session_start", {}, ctx, pi);
+      const payload = buildPayload("session_start", {}, ctx, pi, sessionState);
       const result = await invoke(LGTM_BINARY, root, "session_start", payload, sessionState.controller.signal);
       reason = result.failure ?? (result.diagnostics ? "child_diagnostics" : undefined);
     }
@@ -936,9 +1043,16 @@ export default function lgtm(pi) {
     controller: new AbortController(),
     notifiedFailures: new Set(),
     noticeKeys: new Map(),
+    hostVersion: null,
   };
   resetAttestation(sessionState);
+  // Loaded once and never awaited. A host without the package leaves the version unknown.
+  import("@earendil-works/pi-coding-agent").then((host) => {
+    if (typeof host.VERSION === "string") sessionState.hostVersion = host.VERSION;
+  }, () => {});
   pi.on("session_start", (event, ctx) => {
+    // Kept per load, so that a second marker does not move the start time.
+    sessionState.startedAtMs = Date.now();
     registerLgtmJev(pi, () => sessionState.controller.signal);
     registerLgtmJevReview(pi, () => sessionState.controller.signal);
     registerLgtmJevScope(pi, () => sessionState.controller.signal);
@@ -959,6 +1073,7 @@ export default function lgtm(pi) {
   // hook, so that a failure from that hook lands after the new marker.
   pi.on("tool_call", (event, ctx) => {
     attestPending(pi, "tool_call", ctx, sessionState);
+    recordTools(pi, ctx, sessionState);
     return handle(pi, "tool_call", event, ctx, sessionState);
   });
   pi.on("tool_result", async (event, ctx) => {
@@ -968,7 +1083,11 @@ export default function lgtm(pi) {
     return jevNativeFailure(event) ?? response;
   });
   // Settled evidence depends on the attestation, and print mode exits next.
-  pi.on("agent_settled", (event, ctx) => settle(pi, event, ctx, sessionState));
+  pi.on("agent_settled", async (event, ctx) => {
+    const response = await settle(pi, event, ctx, sessionState);
+    recordTools(pi, ctx, sessionState);
+    return response;
+  });
 }
 
 // lgtm-pi-extension: end
