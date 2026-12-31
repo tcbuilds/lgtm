@@ -487,6 +487,8 @@ fn refresh_at(home: &Path, binary: &Path, cwd: Option<&Path>) -> Result<Outcomes
     // Registration stores canonical targets; HOME may use macOS /var aliases.
     let global_root = std::fs::canonicalize(home)
         .map_err(|error| format!("resolve installation HOME ({error})"))?;
+    let global_target = global_root.join(".pi/agent/extensions/lgtm.ts");
+    let snapshot = read_registry(&directory, binary, &global_target)?;
     let mut tally = Tally::default();
     let current = current_project::refresh(cwd, &global_root, home, binary, &mut tally);
     if current.report.is_ok()
@@ -494,7 +496,14 @@ fn refresh_at(home: &Path, binary: &Path, cwd: Option<&Path>) -> Result<Outcomes
     {
         tally.warn(current_project_warnings(home, target, binary));
     }
-    let others = refresh_others(home, &global_root, binary, current.target.as_deref(), tally);
+    let others = refresh_others(
+        home,
+        &global_root,
+        binary,
+        current.target.as_deref(),
+        tally,
+        snapshot,
+    );
     Ok((current.report, others))
 }
 
@@ -551,15 +560,26 @@ fn lacks_project_config(managed: &ManagedInstallation, global: bool) -> bool {
     !global && !managed.rules_only && !managed.root.join(".lgtm/config.json").is_file()
 }
 
+/// Refresh every registration in the snapshot except the current project's Pi
+/// installation, and an owned global extension that has none.
 fn refresh_others(
     home: &Path,
     global_root: &Path,
     binary: &Path,
     current: Option<&Path>,
     mut tally: Tally,
+    snapshot: RegistrySnapshot,
 ) -> Result<String, String> {
-    let global_target = global_root.join(".pi/agent/extensions/lgtm.ts");
-    if !refresh_registry(home, binary, &global_target, current, &mut tally)? {
+    let directory = registry(home);
+    for (_, installation) in snapshot.installations {
+        if current == Some(installation.target.as_path()) && is_pi_extension(&installation) {
+            continue;
+        }
+        check_refresh_deadline(&directory, snapshot.deadline)?;
+        refresh_record(installation, home, binary, &mut tally)?;
+    }
+    check_refresh_deadline(&directory, snapshot.deadline)?;
+    if !snapshot.global_registered {
         let migrated = refresh_legacy_global(global_root, binary)?;
         if migrated > 0 {
             tally.record(migrated);
@@ -582,43 +602,49 @@ fn refresh_others(
     Ok(summary)
 }
 
-/// Refresh every registration except the current project's Pi installation,
-/// and report whether the global extension is registered. Every record is read
-/// before the first is refreshed, so an invalid one stops them all.
-fn refresh_registry(
-    home: &Path,
+/// The registry as it was before a refresh changed anything.
+struct RegistrySnapshot {
+    /// Every record with its path, in the order to refresh them.
+    installations: Vec<(PathBuf, Installation)>,
+    /// Whether some record, whatever its executable, is the global extension's.
+    global_registered: bool,
+    /// When the whole refresh, including this read, must stop starting work.
+    deadline: Instant,
+}
+
+/// Read and check every record, so that an invalid registry stops a refresh
+/// before it changes the current project or any other.
+fn read_registry(
+    directory: &Path,
     binary: &Path,
     global_target: &Path,
-    current: Option<&Path>,
-    tally: &mut Tally,
-) -> Result<bool, String> {
-    let directory = registry(home);
-    let entries = match std::fs::read_dir(&directory) {
+) -> Result<RegistrySnapshot, String> {
+    let deadline = Instant::now() + REFRESH_BUDGET;
+    let entries = match std::fs::read_dir(directory) {
         Ok(entries) => Some(entries),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("read Pi installation registry ({error})")),
     };
-    let deadline = Instant::now() + REFRESH_BUDGET;
     let mut global_registered = false;
     let mut installations = Vec::new();
     for (index, entry) in entries.into_iter().flatten().enumerate() {
         if index >= MAX_INSTALLATIONS {
-            return Err(registry_full_reason(&directory));
+            return Err(registry_full_reason(directory));
         }
-        if Instant::now() >= deadline {
-            return Err(registry_timeout_reason(&directory, "refresh"));
-        }
+        check_refresh_deadline(directory, deadline)?;
         let path = entry
             .map_err(|error| format!("read Pi installation entry ({error})"))?
             .path();
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let installation = read_installation(&path)?;
+        let installation = read_installation(&path)
+            .and_then(|installation| {
+                check_identity(&installation, binary)?;
+                Ok(installation)
+            })
+            .map_err(|error| name_record(&path, error))?;
         global_registered |= installation.target == global_target;
-        if current == Some(installation.target.as_path()) && is_pi_extension(&installation) {
-            continue;
-        }
         installations.push((path, installation));
     }
     // An Antigravity record only reads the entry block in AGENTS.md, which another
@@ -627,13 +653,44 @@ fn refresh_registry(
         (is_explicit_antigravity(left), left_path)
             .cmp(&(is_explicit_antigravity(right), right_path))
     });
-    for (_, installation) in installations {
-        if Instant::now() >= deadline {
-            return Err(registry_timeout_reason(&directory, "refresh"));
-        }
-        refresh_record(installation, home, binary, tally)?;
+    check_refresh_deadline(directory, deadline)?;
+    Ok(RegistrySnapshot {
+        installations,
+        global_registered,
+        deadline,
+    })
+}
+
+/// Check that a record's adapter, root, and target agree. A record of another
+/// executable is preserved, so its adapter need not be known here.
+fn check_identity(installation: &Installation, binary: &Path) -> Result<(), String> {
+    if !uses_binary(installation, binary) {
+        return Ok(());
     }
-    Ok(global_registered)
+    match &installation.managed {
+        Some(managed) => recorded_selection(installation, managed).map(|_| ()),
+        None => extension_root(installation).map(|_| ()),
+    }
+}
+
+/// Name the record in an error that does not do so yet.
+fn name_record(path: &Path, error: String) -> String {
+    let record = path.display().to_string();
+    if error.contains(&record) {
+        return error;
+    }
+    format!("invalid Pi installation {record} ({error})")
+}
+
+fn check_refresh_deadline(directory: &Path, deadline: Instant) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        return Err(registry_timeout_reason(directory, "refresh"));
+    }
+    Ok(())
+}
+
+fn uses_binary(installation: &Installation, binary: &Path) -> bool {
+    std::fs::canonicalize(&installation.binary).ok().as_deref() == Some(binary)
 }
 
 fn is_explicit_antigravity(installation: &Installation) -> bool {
@@ -656,7 +713,7 @@ fn refresh_record(
     binary: &Path,
     tally: &mut Tally,
 ) -> Result<(), String> {
-    if std::fs::canonicalize(&installation.binary).ok().as_deref() != Some(binary) {
+    if !uses_binary(&installation, binary) {
         tally.preserved += 1;
         return Ok(());
     }

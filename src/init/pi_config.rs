@@ -1,6 +1,6 @@
 //! Merge-safe project configuration installed with the Pi adapter.
 
-use super::config::{SettingsOwner, index_json, plan_open_settings};
+use super::config::{SettingsOwner, index_json, plan_open_settings, replace_numbers};
 use super::*;
 
 const PI_LSP_TEMPLATE: &str = include_str!("../../templates/pi/pi-lsp.json");
@@ -217,9 +217,7 @@ fn global_customizes(global: &Map<String, Value>, identity: &str) -> bool {
 
 // Reads the owner's global settings as Pi does: through links and past a BOM. A
 // missing file is empty. `None` means something is there that cannot be
-// inspected, which is not this project's error and must not fail its setup. A
-// number too large for a native type is no such thing; only then do numbers in
-// the result stand for other values, and no caller reads one.
+// inspected, which is not this project's error and must not fail its setup.
 fn global_settings(home: &Path) -> Option<Map<String, Value>> {
     let path = home.join(".pi/agent/settings.json");
     let target = match std::fs::canonicalize(&path) {
@@ -238,8 +236,22 @@ fn global_settings(home: &Path) -> Option<Map<String, Value>> {
     if contents.trim().is_empty() {
         return Some(Map::new());
     }
-    // The ordinary parser goes first because, like Pi, it accepts a repeated key.
-    match serde_json::from_str(contents).or_else(|_| index_json(contents, &mut Vec::new())) {
+    parse_personal_preferences(contents)
+}
+
+// Only for looking up preferences, never for writing: as in Pi, the last of
+// several equal keys wins, and every number becomes 0, because one may not fit a
+// native type and no preference depends on a number's value. Files that LGTM
+// writes go through `index_json`, which refuses a repeated key.
+fn parse_personal_preferences(contents: &str) -> Option<Map<String, Value>> {
+    // Masking expects valid JSON, so check the owner's own text first.
+    serde_json::from_str::<serde::de::IgnoredAny>(contents).ok()?;
+    let masked = replace_numbers(contents.as_bytes(), |_, output| {
+        output.push(b'0');
+        Ok(())
+    })
+    .ok()?;
+    match serde_json::from_slice(&masked) {
         Ok(Value::Object(settings)) => Some(settings),
         _ => None,
     }
