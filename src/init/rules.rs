@@ -19,10 +19,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::fs::{
-    commit_write, create_dir_all, preflight_file_targets, preflight_targets, read_if_exists,
-    stage_private_write, stage_write,
-};
+use super::fs::{Mode, preflight_file_targets, preflight_targets, read_if_exists};
+use super::runner::{PlannedWrite, select_changes, stage_and_commit};
 use super::template_digests::LEGACY_TEMPLATE_DIGESTS;
 use super::{InitAgent, InitError};
 
@@ -235,14 +233,12 @@ pub struct Installed {
 /// One rule document that is ready to enter init's staged-write batch.
 pub(super) struct PlannedRuleWrite {
     pub(super) path: PathBuf,
-    pub(super) label: String,
     pub(super) contents: Vec<u8>,
     pub(super) backup: Option<PlannedRuleBackup>,
 }
 
 pub(super) struct PlannedRuleBackup {
     pub(super) path: PathBuf,
-    pub(super) label: String,
     pub(super) contents: Vec<u8>,
 }
 
@@ -264,6 +260,31 @@ pub(super) fn target_paths(root: &Path, agent: InitAgent) -> Vec<PathBuf> {
         }
         InitAgent::Codex => vec![root.join(AGENTS_FILE)],
     }
+}
+
+/// Move planned guidance into init's shared batch, each backup before its rule.
+pub(super) fn into_planned_writes(
+    root: &Path,
+    guidance: Vec<PlannedRuleWrite>,
+) -> Vec<PlannedWrite> {
+    let mut writes = Vec::with_capacity(guidance.len());
+    for write in guidance {
+        if let Some(backup) = write.backup {
+            writes.push(PlannedWrite::new(
+                root,
+                backup.path,
+                Some(backup.contents),
+                Mode::Private,
+            ));
+        }
+        writes.push(PlannedWrite::new(
+            root,
+            write.path,
+            Some(write.contents),
+            Mode::Project,
+        ));
+    }
+    writes
 }
 
 /// Plan missing guidance files without changing the repository.
@@ -315,7 +336,6 @@ fn plan_pi_guidance(
             } else {
                 planned.push(PlannedRuleWrite {
                     path: target.to_path_buf(),
-                    label: AGENTS_FILE.to_string(),
                     contents: merged.into_bytes(),
                     backup: None,
                 });
@@ -325,7 +345,6 @@ fn plan_pi_guidance(
         None => {
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: AGENTS_FILE.to_string(),
                 contents: managed.into_bytes(),
                 backup: None,
             });
@@ -352,7 +371,6 @@ fn plan_codex_document(
         Some(existing) if matches_legacy_template(AGENTS_FILE, existing.as_bytes()) => {
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: AGENTS_FILE.to_string(),
                 contents: contents.to_vec(),
                 backup: None,
             });
@@ -362,7 +380,6 @@ fn plan_codex_document(
         None => {
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: AGENTS_FILE.to_string(),
                 contents: contents.to_vec(),
                 backup: None,
             });
@@ -434,10 +451,9 @@ fn plan_one(
             outcome.unchanged.push(label);
         }
         Some(existing) => {
-            let backup = plan_rule_backup(target, &label, existing.as_bytes())?;
+            let backup = plan_rule_backup(target, existing.as_bytes())?;
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: label.clone(),
                 contents: contents.to_vec(),
                 backup,
             });
@@ -446,7 +462,6 @@ fn plan_one(
         None => {
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: label.clone(),
                 contents: contents.to_vec(),
                 backup: None,
             });
@@ -486,7 +501,6 @@ fn matches_legacy_template(path: &str, contents: &[u8]) -> bool {
 
 fn plan_rule_backup(
     target: &Path,
-    label: &str,
     existing: &[u8],
 ) -> Result<Option<PlannedRuleBackup>, InitError> {
     let digest = format!("{:x}", Sha256::digest(existing));
@@ -497,7 +511,6 @@ fn plan_rule_backup(
     match read_if_exists(&backup)? {
         None => Ok(Some(PlannedRuleBackup {
             path: backup,
-            label: format!("{label}.{digest}.bak"),
             contents: existing.to_vec(),
         })),
         Some(previous) if previous.as_bytes() == existing => Ok(None),
@@ -568,40 +581,8 @@ fn install_transaction(root: &Path, agent: InitAgent) -> Result<Installed, InitE
     preflight_targets(root, &target_refs)?;
     preflight_file_targets(&target_refs)?;
     let (planned, outcome) = plan(root, agent)?;
-    let backup_refs: Vec<&Path> = planned
-        .iter()
-        .filter_map(|write| write.backup.as_ref().map(|backup| backup.path.as_path()))
-        .collect();
-    preflight_targets(root, &backup_refs)?;
-    preflight_file_targets(&backup_refs)?;
-
-    for write in &planned {
-        if let Some(parent) = write.path.parent() {
-            create_dir_all(parent)?;
-        }
-        if let Some(backup) = write.backup.as_ref()
-            && let Some(parent) = backup.path.parent()
-        {
-            create_dir_all(parent)?;
-        }
-    }
-
-    let mut staged = Vec::new();
-    for write in &planned {
-        if let Some(backup) = write.backup.as_ref() {
-            staged.push((
-                stage_private_write(&backup.path, &backup.contents)?,
-                "backup",
-            ));
-        }
-        staged.push((
-            stage_write(&write.path, &write.contents)?,
-            write.label.as_str(),
-        ));
-    }
-    for (handle, _) in staged {
-        commit_write(handle)?;
-    }
+    let changes = select_changes(root, into_planned_writes(root, planned))?;
+    stage_and_commit(changes)?;
     Ok(outcome)
 }
 
