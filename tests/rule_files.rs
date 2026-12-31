@@ -284,6 +284,269 @@ fn malformed_yaml_polyglot_fields_are_rejected() {
 }
 
 #[test]
+fn folded_globs_do_not_absorb_or_become_other_fields() {
+    let fields = "paths:\n  - \"**/*.{rs,py}\"\ntrigger: glob\nglobs: >-\n  **/*.rs, **/*.py,\n  **/#x/*,\n  rules:/**, headings:/**\nheadings: [\"Heading\"]";
+    assert_loads(fields);
+    assert_loads(&fields.replace('\n', "\r\n"));
+    // Each of these would be rejected if the folded line were read as a field.
+    for line in ["paths:", "headings:", "rules:", "trigger: bogus"] {
+        assert_loads(&format!("globs: >-\n  a,\n  {line}"));
+    }
+}
+
+#[test]
+fn rules_parse_after_folded_globs_that_mention_them() {
+    let rule = load_registry().expect("embedded registry")[0].clone();
+    let rules = serde_json::to_string(&[&rule]).expect("rules JSON");
+    for key in ["rules", "\"rules\"", "'rules'"] {
+        let contents = format!(
+            "---\ndescription: x\ntrigger: glob\nglobs: >-\n  rules:/**\n{key}:\n  {rules}\n---\n"
+        );
+        let loaded = load_rule_files(&[("polyglot.md", &contents)]).expect(key);
+        assert_eq!(loaded, vec![rule.clone()], "{key}");
+    }
+}
+
+#[test]
+fn malformed_folds_and_block_indicators_are_rejected() {
+    for fold in [
+        " a",
+        "   a",
+        "\ta",
+        "  \ta",
+        "  a,\n\n  b",
+        "  a,\n   b",
+        "a",
+        "  ",
+    ] {
+        let fields = format!("globs: >-\n{fold}");
+        assert_rejected(load_yaml(&fields), "exactly two spaces", &fields);
+    }
+    for (fields, reason) in [
+        ("globs: >-\n  a\n  b", "after a comma"),
+        ("globs: >-\n  a,", "/globs"),
+        ("globs: >-", "at least one line"),
+        ("globs: >-\nheadings: []", "at least one line"),
+        ("trigger: >-\n  glob", "continuation"),
+    ] {
+        assert_rejected(load_yaml(fields), reason, fields);
+    }
+    for indicator in ["|", ">", "|-", ">+", "|+", ">2-"] {
+        let block = format!("globs: {indicator}\n  a");
+        assert_rejected(load_yaml(&block), "continuation", &block);
+        let bare = format!("globs: {indicator}");
+        assert_rejected(load_yaml(&bare), "must be a string", &bare);
+    }
+}
+
+#[test]
+fn yaml_values_need_a_space_after_the_colon() {
+    for fields in [
+        "globs:>-\n  **/*.rs",
+        "globs:a",
+        "globs:\"a\"",
+        "\"globs\":a",
+        "globs:\u{a0}a",
+        "trigger:glob\nglobs: a",
+        "trigger:manual",
+        "headings:[\"a\"]",
+        "paths:[\"a\"]",
+    ] {
+        assert_rejected(load_yaml(fields), "space between", fields);
+    }
+    assert_loads("globs:\ta");
+    assert_loads("globs : a");
+}
+
+#[test]
+fn yaml_keys_are_bare_or_in_matching_quotes() {
+    for key in [
+        "\"globs",
+        "globs\"",
+        "'globs",
+        "globs'",
+        "\"globs'",
+        "'globs\"",
+        "\"globs' ",
+        "\"\"globs\"\"",
+        "'\"globs\"'",
+        "\"",
+        "\"\"",
+        "''",
+        "",
+        "glo bs",
+        "globs #",
+    ] {
+        let fields = format!("{key}: a");
+        assert_rejected(load_yaml(&fields), "invalid frontmatter key", &fields);
+    }
+    for quote in ["\"", "'"] {
+        assert_loads(&format!(
+            "{quote}trigger{quote}: glob\n{quote}globs{quote}: >-\n  a,\n  b"
+        ));
+    }
+}
+
+#[test]
+fn quoted_yaml_keys_keep_their_values() {
+    for (fields, reason) in [
+        ("\"trigger\": sometimes", "/trigger"),
+        ("'globs': \"*.{rs\"", "/globs"),
+        ("\"paths\":\n  - \"\"", "/paths"),
+        ("\"headings\": [\"a\", \"a\"]", "/headings"),
+        ("'rules': []", "/rules"),
+    ] {
+        assert_rejected(load_yaml(fields), reason, fields);
+    }
+    assert_eq!(load_fixture("---\n\"description\": x\n---\n# body"), Ok(()));
+}
+
+#[test]
+fn duplicate_yaml_keys_are_rejected_after_normalization() {
+    for fields in [
+        "trigger: manual\ntrigger: manual",
+        "trigger: manual\n\"trigger\": manual",
+        "'trigger': manual\ntrigger: manual",
+        "\"trigger\": manual\n'trigger': manual",
+        "trigger: bogus\ntrigger: manual",
+        "globs: \"a\"\nglobs: >-\n  b",
+        "\"description\": again",
+    ] {
+        assert_rejected(load_yaml(fields), "duplicate frontmatter key", fields);
+    }
+    let quoted_text = "---\ndescription: \"Not trigger: bogus or globs: {\"\n---\n# body";
+    assert_eq!(load_fixture(quoted_text), Ok(()));
+}
+
+#[test]
+fn duplicate_json_keys_are_rejected_at_every_depth() {
+    for fields in [
+        r#""trigger":"bogus","trigger":"glob","globs":"**/*.rs""#,
+        r#""trigger":"glob","globs":"*.{rs","globs":"**/*.rs""#,
+        r#""trigger":"manual","trigger":"manual""#,
+        r#""trigger":"manual","tr\u0069gger":"manual""#,
+        r#""description":"again""#,
+        r#""rules":[{"id":"a","id":"b"}]"#,
+        r#""rules":[{"applies_to":{"languages":[],"languages":[]}}]"#,
+    ] {
+        let contents = format!("---\n{{\"description\":\"x\",{fields}}}\n---\n# body");
+        assert_rejected(
+            load_fixture(&contents),
+            "duplicate frontmatter key",
+            &contents,
+        );
+    }
+}
+
+#[test]
+fn single_line_yaml_strings_are_accepted() {
+    for value in [
+        r#""**/*.rs, **/*.py""#,
+        "'**/it''s/*'",
+        "src/*.rs, tests/*.rs",
+        "\"123\"",
+        "\"**/a # b: c\"",
+        "foo",
+        "1.2.3",
+        "v1.2.3",
+        "1.2.3-rc1",
+        "1-2",
+        "1e",
+        "1e5e6",
+        "0xZZ",
+        "0b12",
+        "1:99",
+        "2026-12",
+        "2026-12-31-notes",
+        "2026-12-31 notes",
+    ] {
+        assert_loads(&format!("globs: {value}"));
+    }
+}
+
+/// The loader hides decoded strings, so schema verdicts observe the decoding.
+#[test]
+fn double_quoted_yaml_escapes_are_decoded() {
+    assert_loads(r#"globs: "\x2a\x2A/\x2a.rs""#);
+    assert_loads(r#"globs: "\"\\\/\b\f\t\u002a""#);
+    assert_loads(r#"trigger: "m\x61n\u0075al""#);
+    // An escaped backslash before `x` is not a hexadecimal escape.
+    assert_loads(r#"globs: "\\x7b""#);
+    for fields in [
+        r#"globs: "\x7b""#,
+        r#"globs: "a\x0ab""#,
+        r#"globs: "a\nb""#,
+        r#"globs: "a\rb""#,
+    ] {
+        assert_rejected(load_yaml(fields), "/globs", fields);
+    }
+    for value in [
+        r#""\x""#,
+        r#""\x2""#,
+        r#""\x2g""#,
+        r#""\X2a""#,
+        r#""\q""#,
+        r#""\u12""#,
+        r#""a\""#,
+    ] {
+        let fields = format!("globs: {value}");
+        assert_rejected(load_yaml(&fields), "double-quoted string", &fields);
+    }
+}
+
+#[test]
+fn non_string_and_ambiguous_yaml_scalars_are_rejected() {
+    for key in ["trigger", "globs"] {
+        for value in [
+            "",
+            " ~",
+            " null",
+            " true",
+            " False",
+            " off",
+            " 12",
+            " +12",
+            " 1_000",
+            " 1.5",
+            " 1.",
+            " .5",
+            " -1.5e3",
+            " 1E-3",
+            " 0x1F",
+            " 0o17",
+            " 0b101",
+            " 1:30",
+            " 1:30:59.5",
+            " .inf",
+            " -.INF",
+            " .nan",
+            " 2026-12-31",
+            " 2026-12-31T10:48:17Z",
+            " 2026-12-31 10:48:17.5 +01:00",
+            " [\"a\"]",
+            " {a: b}",
+            " - a",
+            " *alias",
+            " &anchor a",
+            " !!str a",
+            " a: b",
+            " a # comment",
+        ] {
+            let fields = format!("{key}:{value}");
+            assert_rejected(load_yaml(&fields), "must be a string", &fields);
+        }
+        for value in ["\"a", "\"a\" b", "'a", "'a'b'", "'"] {
+            let fields = format!("{key}: {value}");
+            assert_rejected(load_yaml(&fields), "quoted string", &fields);
+        }
+        for value in ["\n  - \"a\"", " a,\n  b"] {
+            let fields = format!("{key}:{value}");
+            assert_rejected(load_yaml(&fields), "continuation", &fields);
+        }
+    }
+}
+
+#[test]
 fn malformed_json_polyglot_fields_are_rejected() {
     for (fields, reason) in [
         (
@@ -480,6 +743,10 @@ fn scoped_sources() -> impl Iterator<Item = (&'static str, &'static str)> {
 fn load_yaml(fields: &str) -> Result<(), String> {
     let contents = format!("---\ndescription: Polyglot fixture.\n{fields}\n---\n# body");
     load_fixture(&contents)
+}
+
+fn assert_loads(fields: &str) {
+    assert_eq!(load_yaml(fields), Ok(()), "{fields:?}");
 }
 
 fn load_json(fields: &serde_json::Value) -> Result<(), String> {
