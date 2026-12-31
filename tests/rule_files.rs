@@ -1,6 +1,8 @@
+use lgtm::init::ENTRY_DOCUMENT_MARKER;
 use lgtm::policy::frontmatter::{RULE_DOCUMENT_SOURCES, body, load_registry, load_rule_files};
 use lgtm::select::file_pattern_matches;
-use std::collections::BTreeMap;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,6 +12,16 @@ mod rule_scope;
 use rule_scope::patterns_cover;
 
 const RULE_MARKER_PREFIX: &str = "<!-- lgtm-rule: ";
+
+const ENTRY_SOURCE: &str = "templates/claude-rules/CLAUDE.md";
+const STATE_SOURCE: &str = "templates/claude-rules/rules/state-and-concurrency.md";
+
+/// Terminal group that only the state document's `globs` widen to `.*`.
+const STATE_EXTENSIONS: &str =
+    ".{rs,py,pyi,ts,tsx,js,jsx,mjs,cjs,go,java,kt,kts,cs,c,cc,cpp,cxx,h,hpp}";
+
+/// Antigravity's per-file size cap, exclusive.
+const MAX_RULE_FILE_BYTES: usize = 24_000;
 
 const ORIGINAL_SECTIONS: &[&str] = &[
     "Core Principles",
@@ -217,6 +229,194 @@ fn rule_files_have_reviewable_line_lengths() {
 }
 
 #[test]
+fn polyglot_fields_load_from_yaml_and_json() {
+    let yaml = [
+        "headings: [\"No trigger\"]",
+        "trigger: always_on",
+        "trigger: model_decision",
+        "trigger: manual",
+        "trigger: glob\nglobs: \"**/*.rs, **/*.py\"",
+        "trigger: glob\nglobs: '**/*.rs'",
+        "trigger: glob\nglobs: >-\n  **/*.rs, **/*.py,\n  **/*.go",
+        "globs: \"**/*.rs\"",
+    ];
+    for fields in yaml {
+        assert_eq!(load_yaml(fields), Ok(()), "{fields:?}");
+        let crlf = fields.replace('\n', "\r\n");
+        assert_eq!(load_yaml(&crlf), Ok(()), "{crlf:?}");
+    }
+    for fields in [
+        json!({}),
+        json!({"trigger": "always_on"}),
+        json!({"trigger": "model_decision"}),
+        json!({"trigger": "manual"}),
+        json!({"trigger": "glob", "globs": "**/*.rs, **/*.py"}),
+    ] {
+        assert_eq!(load_json(&fields), Ok(()), "{fields}");
+    }
+}
+
+#[test]
+fn malformed_yaml_polyglot_fields_are_rejected() {
+    for (fields, reason) in [
+        ("trigger: glob", "\"globs\" is a required property"),
+        ("trigger: sometimes", "/trigger"),
+        ("glob: \"**/*.rs\"", "unknown frontmatter key `glob`"),
+        ("globs: >-\n **/*.rs", "exactly two spaces"),
+        ("globs: >-\n   **/*.rs", "exactly two spaces"),
+        ("globs: >-\n\t**/*.rs", "exactly two spaces"),
+        ("globs: >-\n  **/*.rs,\n\n  **/*.py", "exactly two spaces"),
+        ("globs: >-\n  **/*.rs\n  **/*.py", "after a comma"),
+        ("globs: >-\n  **/*.{rs,py}", "/globs"),
+        ("globs:\n  - \"**/*.rs\"", "globs must be"),
+        ("globs: [\"**/*.rs\"]", "globs must be a string"),
+        ("globs: null", "globs must be a string"),
+        ("globs:", "globs must be a string"),
+        ("globs: true", "globs must be a string"),
+        ("globs: 42", "globs must be a string"),
+        ("trigger: [glob]", "trigger must be a string"),
+        ("trigger: null", "trigger must be a string"),
+        ("trigger: false", "trigger must be a string"),
+        ("trigger: 1", "trigger must be a string"),
+    ] {
+        assert_rejected(load_yaml(fields), reason, fields);
+    }
+}
+
+#[test]
+fn malformed_json_polyglot_fields_are_rejected() {
+    for (fields, reason) in [
+        (
+            json!({"trigger": "glob"}),
+            "\"globs\" is a required property",
+        ),
+        (json!({"trigger": "sometimes"}), "/trigger"),
+        (json!({"trigger": null}), "/trigger"),
+        (json!({"trigger": true}), "expected a string"),
+        (json!({"globs": null}), "/globs"),
+        (json!({"globs": ["**/*.rs"]}), "expected a string"),
+        (json!({"globs": 42}), "expected a string"),
+        (json!({"globs": "a\nb"}), "/globs"),
+        (json!({"glob": "**/*.rs"}), "unknown field `glob`"),
+    ] {
+        assert_rejected(load_json(&fields), reason, &fields.to_string());
+    }
+}
+
+#[test]
+fn braces_and_blank_glob_arms_are_rejected_in_both_forms() {
+    for globs in [
+        "", " ", ",a", "a,,b", "a, ,b", "a,", "a, ", "*.{rs", "*.rs}",
+    ] {
+        let yaml = format!("globs: \"{globs}\"");
+        assert_rejected(load_yaml(&yaml), "/globs", &yaml);
+        let json = json!({ "globs": globs });
+        assert_rejected(load_json(&json), "/globs", &json.to_string());
+    }
+}
+
+#[test]
+fn only_the_entry_document_is_always_on() {
+    assert_eq!(RULE_DOCUMENT_SOURCES.len(), 34);
+    let entry = source(ENTRY_SOURCE);
+    assert_eq!(frontmatter_field(entry, "trigger"), Some("always_on"));
+    assert_eq!(frontmatter_field(entry, "globs"), None);
+    assert_eq!(frontmatter_field(entry, "paths"), None);
+    let entry_body = body(entry).expect("entry body");
+    assert!(entry_body.lines().any(|line| line == ENTRY_DOCUMENT_MARKER));
+
+    let (mut rules, mut patterns) = (0, 0);
+    for (path, contents) in scoped_sources() {
+        if path.starts_with("templates/claude-rules/rules/patterns/") {
+            patterns += 1;
+        } else if path.starts_with("templates/claude-rules/rules/") {
+            rules += 1;
+        }
+        assert_eq!(
+            frontmatter_field(contents, "trigger"),
+            Some("glob"),
+            "{path}"
+        );
+        assert_eq!(frontmatter_field(contents, "globs"), Some(">-"), "{path}");
+    }
+    assert_eq!((rules, patterns), (25, 8));
+}
+
+#[test]
+fn rule_files_fit_the_cap_and_hide_polyglot_fields_from_the_body() {
+    for (path, contents) in RULE_DOCUMENT_SOURCES {
+        assert!(
+            contents.len() < MAX_RULE_FILE_BYTES,
+            "{path} is {} bytes",
+            contents.len()
+        );
+        let prose = body(contents).expect("rule body");
+        assert!(!prose.starts_with("---"), "{path} keeps a delimiter");
+        for field in ["trigger:", "globs:"] {
+            assert!(!prose.contains(field), "{path} leaks `{field}`");
+        }
+    }
+}
+
+#[test]
+fn shipped_globs_equal_the_expanded_native_paths() {
+    for (path, contents) in scoped_sources() {
+        let globs = folded_globs(contents);
+        assert!(!globs.contains(['{', '}', '\r', '\n']), "{path}");
+        let shipped: Vec<&str> = globs.split(", ").collect();
+        assert!(
+            shipped
+                .iter()
+                .all(|glob| !glob.is_empty() && glob.trim() == *glob && !glob.contains(',')),
+            "{path} has a blank or unseparated glob"
+        );
+        let distinct: BTreeSet<_> = shipped.iter().collect();
+        assert_eq!(distinct.len(), shipped.len(), "{path} repeats a glob");
+
+        let mut native = frontmatter_paths(contents);
+        assert!(!native.is_empty(), "{path} needs paths");
+        if path == STATE_SOURCE {
+            native = native.iter().map(|path| widen_state_path(path)).collect();
+        }
+        // The shipped count bounds the expansion, so excess arms fail early.
+        let expected = expand_braces(&native, shipped.len())
+            .unwrap_or_else(|| panic!("{path} paths expand past the shipped globs"));
+        assert_eq!(shipped, expected, "{path}");
+    }
+}
+
+#[test]
+fn state_globs_are_the_bounded_approximation() {
+    let contents = source(STATE_SOURCE);
+    let native = frontmatter_paths(contents);
+    let arms: Vec<usize> = native
+        .iter()
+        .map(|path| {
+            let widened = [widen_state_path(path)];
+            expand_braces(&widened, 94).expect("bounded arms").len()
+        })
+        .collect();
+    assert_eq!(arms, [20, 4, 5, 10, 14, 18, 23]);
+    assert_eq!(expand_braces(&native, 94), None, "exact paths must not fit");
+
+    let globs = folded_globs(contents);
+    let shipped: BTreeSet<&str> = globs.split(", ").collect();
+    assert_eq!(shipped.len(), 94);
+    let selects = |file| shipped.iter().any(|glob| file_pattern_matches(glob, file));
+    assert!(selects("src/worker.rs") && selects("src/state/mod.rs"));
+    assert!(!selects("src/lib.rs"));
+}
+
+#[test]
+fn test_expander_keeps_source_order_and_stops_at_its_limit() {
+    let patterns = ["{a,b}{-,_}x".to_string(), "y".to_string()];
+    let expected = ["a-x", "a_x", "b-x", "b_x", "y"].map(str::to_string);
+    assert_eq!(expand_braces(&patterns, 5), Some(expected.to_vec()));
+    assert_eq!(expand_braces(&patterns, 4), None);
+    assert_eq!(expand_braces(&["{a,b}".repeat(200)], 94), None);
+}
+
+#[test]
 fn repository_files_do_not_refer_to_the_retired_standards_filename() {
     let retired_name = ["coding", "Standards", ".md"].concat();
     for absolute in repository_files() {
@@ -268,6 +468,97 @@ fn source(path: &str) -> &'static str {
         .find(|(candidate, _)| *candidate == path)
         .map(|(_, contents)| *contents)
         .expect("source is embedded")
+}
+
+fn scoped_sources() -> impl Iterator<Item = (&'static str, &'static str)> {
+    RULE_DOCUMENT_SOURCES
+        .iter()
+        .copied()
+        .filter(|(path, _)| *path != ENTRY_SOURCE)
+}
+
+fn load_yaml(fields: &str) -> Result<(), String> {
+    let contents = format!("---\ndescription: Polyglot fixture.\n{fields}\n---\n# body");
+    load_fixture(&contents)
+}
+
+fn load_json(fields: &serde_json::Value) -> Result<(), String> {
+    let mut document = fields.clone();
+    document["description"] = json!("Polyglot fixture.");
+    load_fixture(&format!("---\n{document}\n---\n# body"))
+}
+
+fn load_fixture(contents: &str) -> Result<(), String> {
+    assert_eq!(body(contents).expect("fixture body"), "# body");
+    load_rule_files(&[("polyglot.md", contents)])
+        .map(|rules| assert!(rules.is_empty()))
+        .map_err(|error| error.to_string())
+}
+
+fn assert_rejected(result: Result<(), String>, reason: &str, fields: &str) {
+    let error = result.expect_err(fields);
+    assert!(error.contains("polyglot.md"), "{fields:?}: {error}");
+    assert!(error.contains(reason), "{fields:?}: {error}");
+}
+
+/// Return the text after a top-level key on its own line.
+fn frontmatter_field<'a>(contents: &'a str, key: &str) -> Option<&'a str> {
+    let (frontmatter, _) = contents.strip_prefix("---\n")?.split_once("\n---\n")?;
+    frontmatter
+        .lines()
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+        .map(str::trim)
+}
+
+/// Decode shipped `globs: >-` text independently of the production parser.
+fn folded_globs(contents: &str) -> String {
+    let (_, block) = contents
+        .split_once("\nglobs: >-\n")
+        .expect("folded globs block");
+    let lines: Vec<&str> = block
+        .lines()
+        .map_while(|line| line.strip_prefix("  "))
+        .collect();
+    let (last, wrapped) = lines.split_last().expect("at least one folded line");
+    assert!(wrapped.iter().all(|line| line.ends_with(',')));
+    assert!(!last.ends_with(','));
+    assert!(lines.iter().all(|line| line.trim() == *line));
+    lines.join(" ")
+}
+
+fn widen_state_path(path: &str) -> String {
+    let stem = path
+        .strip_suffix(STATE_EXTENSIONS)
+        .expect("state path ends with the exact extension group");
+    format!("{stem}.*")
+}
+
+/// Expand non-nested brace groups in source order, returning `None` before
+/// holding more than `limit` results.
+fn expand_braces(patterns: &[String], limit: usize) -> Option<Vec<String>> {
+    let mut expanded = Vec::new();
+    for pattern in patterns {
+        let mut partial = vec![String::new()];
+        let mut rest = pattern.as_str();
+        while let Some((prefix, group)) = rest.split_once('{') {
+            let (arms, tail) = group.split_once('}').expect("closed brace group");
+            assert!(!arms.contains('{'), "nested braces in {pattern}");
+            let arms: Vec<&str> = arms.split(',').collect();
+            if partial.len() * arms.len() > limit {
+                return None;
+            }
+            partial = partial
+                .iter()
+                .flat_map(|head| arms.iter().map(move |arm| format!("{head}{prefix}{arm}")))
+                .collect();
+            rest = tail;
+        }
+        if expanded.len() + partial.len() > limit {
+            return None;
+        }
+        expanded.extend(partial.into_iter().map(|head| head + rest));
+    }
+    Some(expanded)
 }
 
 fn frontmatter_paths(contents: &str) -> Vec<String> {
