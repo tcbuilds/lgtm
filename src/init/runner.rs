@@ -1,4 +1,4 @@
-use super::fs::{BatchWrite, Commit, Mode, commit_batch};
+use super::fs::{BatchWrite, Commit, Mode, commit_batch, preflight_dir_target};
 use super::pi_installations::{PreparedRegistration, RegistrationScope, prepare_registration};
 use super::*;
 
@@ -219,9 +219,7 @@ fn preflight_project(root: &Path, agent: InitAgent) -> Result<(), InitError> {
     files.extend(hooks_path(root, agent));
     files.extend(rules::target_paths(root, agent));
     let file_refs: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
-    // A path inside the evidence directory makes that directory an ancestor,
-    // which must be absent or a real directory.
-    preflight_targets(root, &[&evidence_dir(root).join("entry")])?;
+    preflight_dir_target(root, &evidence_dir(root))?;
     preflight_targets(root, &file_refs)?;
     preflight_file_targets(&file_refs)
 }

@@ -962,6 +962,42 @@ The supported built-in input paths captured by the fixture are:
 | `edit` | `path`, `edits[].oldText`, `edits[].newText` | none |
 | `write` | `path`, `content` | none |
 
+## Live rule-loading checklist
+
+Every step below is **pending**. Use an isolated Pi profile and a throwaway Git
+repository. Do not copy credentials or change your normal profile. For each step,
+record the LGTM and Pi versions, the `@the-forge-flow/pi-rules` version, and which
+rule files the session shows as loaded. A model's claim that it read a rule is not
+evidence, and a login failure proves nothing about support.
+
+Run `lgtm init` once in the repository, and use a fresh session for each file.
+
+| Open | Expect from `.claude/rules/` | Expect from `.claude/rules/patterns/` |
+| --- | --- | --- |
+| `src/lib.rs` | `rust.md` | `rust.md` |
+| `src/app.ts` | `typescript.md` | `typescript.md` |
+| `src/app.py` | `python.md` | `python.md` |
+| `src/state/store.rs` | `rust.md`, `state-and-concurrency.md` | `rust.md` |
+| `README.md` (control) | None of the files above | None of the files above |
+
+Rules that apply to every file, such as `security.md`, can load for the control
+too.
+
+- [ ] **Rule and pattern origins (pending):** read each file in the table and
+  record the path that each rule was loaded from. Keep what the
+  `@the-forge-flow/pi-rules` package loads apart from the text that the LGTM
+  extension adds to a `read` result; one does not prove the other.
+- [ ] **Neutral control (pending):** read the root `README.md` and expect no
+  language, pattern, or state rule from the table.
+- [ ] **No package warnings (pending):** in every session, expect zero
+  deprecated-`globs` warnings and zero parse errors from
+  `@the-forge-flow/pi-rules`. The rule files keep `globs` for Antigravity and
+  `paths` for Pi.
+
+The [Antigravity checklist](antigravity.md#live-verification-checklist) and the
+[Claude Code checklist](claude.md#live-rule-loading-checklist) cover the same
+installed files.
+
 ## Deferred claims
 
 M23.2 does not claim a hard Stop gate, provider payload coverage, or interception

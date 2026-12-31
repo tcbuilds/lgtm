@@ -77,5 +77,37 @@ Update and refresh only through an owner-approved rollout, then restart the
 agent as needed. Keep custom settings and existing backups. Rollback requires
 the matching prior binary and hook files; it restores the older behavior.
 
+## Live rule-loading checklist
+
+Every step below is **pending**. Use an isolated Claude Code profile and a
+throwaway Git repository. Do not copy credentials or change your normal profile.
+For each step, record the LGTM and Claude Code versions and which rule files the
+session shows as loaded. A model's claim that it read a rule is not evidence, and
+a login failure proves nothing about support.
+
+Run `lgtm init` once in the repository, and use a fresh session for each file.
+
+| Open | Expect from `.claude/rules/` | Expect from `.claude/rules/patterns/` |
+| --- | --- | --- |
+| `src/lib.rs` | `rust.md` | `rust.md` |
+| `src/app.ts` | `typescript.md` | `typescript.md` |
+| `src/app.py` | `python.md` | `python.md` |
+| `src/state/store.rs` | `rust.md`, `state-and-concurrency.md` | `rust.md` |
+| `README.md` (control) | None of the files above | None of the files above |
+
+Rules that apply to every file, such as `security.md`, can load for the control
+too.
+
+- [ ] **Rule and pattern origins (pending):** open each file in the table and
+  record the path that each rule was loaded from. Both columns must come from the
+  project's own directories, not from `$HOME/.claude/rules/`.
+- [ ] **Neutral control (pending):** open the root `README.md` and expect no
+  language, pattern, or state rule from the table.
+- [ ] **Rule text (pending):** expect the body of each rule only, without raw
+  frontmatter. The `trigger` and `globs` fields must have no visible effect.
+
+The [Antigravity checklist](antigravity.md#live-verification-checklist) and the
+[Pi checklist](pi.md#live-rule-loading-checklist) cover the same installed files.
+
 See [the architecture decision](../adr/0017-observer-hooks-and-explicit-checks.md)
 for scope and trade-offs.

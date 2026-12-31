@@ -3683,10 +3683,49 @@ fn a_long_owner_number_counts_in_full_towards_the_size_cap() {
 }
 
 #[test]
-fn a_repeated_key_that_would_lose_an_owner_number_is_refused() {
+fn a_repeated_key_is_refused_before_it_can_drop_owner_content() {
+    // The last two already hold LGTM's entries, so no merge would touch them.
+    let complete = bridge_with_entry().to_string();
+    let complete = complete.strip_suffix('}').expect("JSON object");
+    let cases = [
+        (r#"{"custom":1,"custom":2}"#.to_string(), "custom"),
+        (
+            r#"{"entries":[{"path":"docs/owner"}],"entries":[]}"#.to_string(),
+            "entries",
+        ),
+        (r#"{"exclude":false,"exclude":[]}"#.to_string(), "exclude"),
+        (
+            r#"{"custom":{"flag":true,"\u0066lag":false}}"#.to_string(),
+            "flag",
+        ),
+        (
+            r#"{"entries":[{"path":"docs/a","path":"docs/b"}]}"#.to_string(),
+            "path",
+        ),
+        (format!(r#"{complete},"custom":[[{{"a":1,"a":1}}]]}}"#), "a"),
+        (format!(r#"{complete},"entries":[]}}"#), "entries"),
+    ];
+    for (contents, key) in cases {
+        let project = Project::new();
+        project.repo.write(BRIDGE, &contents);
+        for selection in [DEFAULT, ANTIGRAVITY] {
+            let reason = format!("malformed: path=./{BRIDGE} reason=duplicate key `{key}`");
+            project.assert_refused(selection, BRIDGE, &reason);
+        }
+    }
+}
+
+#[test]
+fn equal_keys_of_separate_objects_and_repeated_items_are_kept() {
     let project = Project::new();
-    project.repo.write(BRIDGE, r#"{"custom":1,"custom":2}"#);
-    project.assert_refused(DEFAULT, BRIDGE, "repeated key");
+    let complete = bridge_with_entry().to_string();
+    let complete = complete.strip_suffix('}').expect("JSON object");
+    let owner = format!(
+        r#"{complete},"a":{{"a":{{"a":1}}}},"list":[{{"a":1}},{{"a":1}},18446744073709551617,18446744073709551617]}}"#
+    );
+    project.repo.write(BRIDGE, &owner);
+    project.succeed(DEFAULT);
+    assert_eq!(project.repo.read(BRIDGE), owner);
 }
 
 #[test]
@@ -3756,4 +3795,43 @@ fn a_workspace_below_the_agents_directory_is_still_discovered() {
         .map(|workspace| (workspace.root.as_path(), workspace.language.as_str()))
         .collect();
     assert_eq!(found, [(Path::new(".agents/tool"), "rust")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrelated_entry_in_the_evidence_directory_does_not_stop_init() {
+    for selection in [DEFAULT, CLAUDE, PI, ANTIGRAVITY, CODEX] {
+        let project = Project::new();
+        let link = project.repo.path().join(".lgtm/evidence/entry");
+        fs::create_dir_all(link.parent().expect("parent")).expect("evidence directory");
+        std::os::unix::fs::symlink("missing-target", &link).expect("link");
+        let before = project.snapshots();
+        project.succeed(&[selection, &["--dry-run"]].concat());
+        project.assert_untouched(&before, &format!("{selection:?} preview"));
+
+        project.succeed(selection);
+
+        let target = fs::read_link(&link).expect("the link stays");
+        assert_eq!(target, Path::new("missing-target"), "{selection:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_evidence_path_that_is_not_a_real_directory_is_refused() {
+    for selection in [DEFAULT, CLAUDE, PI, ANTIGRAVITY, CODEX] {
+        for culprit in [".lgtm/evidence", ".lgtm"] {
+            let file = Project::new();
+            file.repo.write(culprit, "owner\n");
+            file.assert_refused(selection, culprit, "not a directory");
+
+            // The link leads into HOME, whose snapshot then shows any write.
+            let linked = Project::new();
+            fs::create_dir(linked.home.path().join("elsewhere")).expect("link target");
+            let link = linked.repo.path().join(culprit);
+            fs::create_dir_all(link.parent().expect("parent")).expect("link parent");
+            std::os::unix::fs::symlink(linked.home.path().join("elsewhere"), &link).expect("link");
+            linked.assert_refused(selection, culprit, "symlink");
+        }
+    }
 }

@@ -3,9 +3,10 @@
 //! Owner content is kept as parsed JSON. Callers check the destination, read it
 //! under the size cap, decide whether a missing file may be created, and write.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use serde::de::IgnoredAny;
+use serde::de::{Deserialize, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 
 use super::{InitError, MAX_READ_BYTES};
@@ -132,9 +133,9 @@ fn entry_rule_conflicts(
     let entries = manifest.get("entries").and_then(Value::as_array);
     let mut conflicts = Vec::new();
     for (index, entry) in entries.into_iter().flatten().enumerate() {
-        let reason = if names_path(entry, roots, ENTRY_RULE_PATH) {
+        let reason = if names_path(entry, roots, scope, ENTRY_RULE_PATH) {
             "routes directly to"
-        } else if names_path(entry, roots, TOP_DIRECTORY)
+        } else if names_path(entry, roots, scope, TOP_DIRECTORY)
             && entry.get("include_only").is_some_and(lists_entry_rule)
         {
             "has an include_only filter that names"
@@ -166,6 +167,9 @@ fn validate_manifest<'a>(target: &Path, contents: &'a str) -> Result<OwnerManife
     // Check the whole document first, so that errors locate the owner's text.
     serde_json::from_str::<IgnoredAny>(contents).map_err(malformed)?;
     let (indexed, numbers) = index_numbers(contents.as_bytes()).map_err(malformed)?;
+    // A `Value` keeps only the last of several equal keys. This runs on the
+    // indexed text because a visitor may be unable to hold an owner's number.
+    serde_json::from_slice::<UniqueObjectKeys>(&indexed).map_err(malformed)?;
     let value = serde_json::from_slice(&indexed).map_err(malformed)?;
     let Value::Object(fields) = value else {
         return Err(InitError::SettingsNotObject {
@@ -181,6 +185,58 @@ fn validate_manifest<'a>(target: &Path, contents: &'a str) -> Result<OwnerManife
         return Err(wrong_type(target, filter.to_string()));
     }
     Ok(OwnerManifest { fields, numbers })
+}
+
+/// Any JSON value in which no object repeats a key, compared after unescaping.
+struct UniqueObjectKeys;
+
+impl<'de> Deserialize<'de> for UniqueObjectKeys {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueObjectKeys {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
+        while items.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Self, A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(key) = members.next_key::<String>()? {
+            if seen.contains(&key) {
+                // Escaped, so that a key cannot send control codes to a terminal.
+                let key = key.escape_debug();
+                return Err(A::Error::custom(format!("duplicate key `{key}`")));
+            }
+            seen.insert(key);
+            members.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
 }
 
 /// The first filter of an object that is present but not a list of strings.
@@ -237,8 +293,7 @@ fn index_numbers(document: &[u8]) -> Result<(Vec<u8>, Vec<&[u8]>), serde_json::E
 
 /// Put back the original tokens, each exactly once.
 fn restore_numbers(document: &[u8], numbers: &[&[u8]]) -> Result<Vec<u8>, serde_json::Error> {
-    let lost =
-        || serde::de::Error::custom("cannot keep every number exactly; look for a repeated key");
+    let lost = || serde_json::Error::custom("cannot keep every number exactly");
     let mut unused: Vec<Option<&[u8]>> = numbers.iter().copied().map(Some).collect();
     let restored = replace_numbers(document, |token, output| {
         let index: usize = serde_json::from_slice(token)?;
@@ -293,7 +348,7 @@ fn merge_entries(
 
     let mut has_top = false;
     for entry in entries.iter_mut() {
-        if names_path(entry, roots, TOP_DIRECTORY) {
+        if names_path(entry, roots, scope, TOP_DIRECTORY) {
             has_top = true;
             if scope.excludes_entry_rule() {
                 exclude_entry_rule(entry);
@@ -309,7 +364,7 @@ fn merge_entries(
     }
     if !entries
         .iter()
-        .any(|entry| names_path(entry, roots, PATTERNS_DIRECTORY))
+        .any(|entry| names_path(entry, roots, scope, PATTERNS_DIRECTORY))
     {
         entries.push(json!({"path": patterns}));
     }
@@ -388,12 +443,16 @@ fn absolute_directory(root: &Path, relative: &str) -> Result<String, InitError> 
     }
 }
 
-/// Compare spellings only: links and `..` are never resolved. A relative path
-/// is taken from the root, and either spelling of an aliased root matches.
-fn names_path(entry: &Value, roots: &[&Path], relative: &str) -> bool {
+/// Compare spellings only: links and `..` are never resolved. Either spelling of
+/// an aliased root matches. A relative path is taken from the project root; a
+/// personal manifest has none, so only an absolute path names a directory there.
+fn names_path(entry: &Value, roots: &[&Path], scope: BridgeScope, relative: &str) -> bool {
     let Some(path) = entry.get("path").and_then(Value::as_str) else {
         return false;
     };
+    if matches!(scope, BridgeScope::Global) && !Path::new(path).is_absolute() {
+        return false;
+    }
     roots.iter().any(|root| {
         let (named, wanted) = (root.join(path), root.join(relative));
         lexical_components(&named).eq(lexical_components(&wanted))
@@ -557,13 +616,21 @@ mod tests {
         for spelling in [
             format!("{HOME}/.claude/rules/"),
             format!("{HOME}//.claude/./rules"),
-            "./.claude/rules".to_string(),
+            format!("/.{HOME}/./.claude/rules"),
         ] {
             let mut entry = top();
             entry["path"] = json!(spelling);
             let manifest = json!({"entries": [patterns(), entry]});
             let plan = plan(Some(&manifest.to_string())).expect("plan");
             assert_eq!(plan, None, "{spelling}");
+        }
+        // A personal manifest has no project to resolve a relative path from.
+        for spelling in ["./.claude/rules", ".claude/rules"] {
+            let relative = json!({"path": spelling});
+            assert_eq!(
+                merged(&json!({"entries": [patterns(), relative]})),
+                json!({"entries": [patterns(), relative, top()]})
+            );
         }
     }
 

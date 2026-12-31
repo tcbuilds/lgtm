@@ -83,14 +83,16 @@ If `.agents/rules.json` exists, LGTM adds only what is missing:
 Init stops with an error, before it writes any project file, when the manifest:
 
 - is blank, is not valid JSON, or is not a JSON object;
+- repeats a key within one object, even one with a different escape, because only
+  the last value would survive;
 - has `entries` or `inherits` that are not lists of objects with a nonblank
   `path`, or filters that are not lists of strings;
 - is a symlink, is under a symlinked directory in the project, or is not a
   regular file;
 - is larger than 256 KiB (262,144 bytes), or would be after the merge.
 
-The error names the file and, for a wrong type, the field. It does not print the
-contents.
+The error names the file and, for a wrong type or a repeated key, that field or
+key. It does not print any values.
 
 ## Rule files
 
@@ -125,7 +127,9 @@ enforces: that is compiled into the binary
 ```
 
 LGTM writes your actual absolute path, never `~/`. The merge and safety rules are
-the same as for a project.
+the same as for a project, except that only an absolute path counts as naming one
+of these directories. LGTM keeps a relative entry such as `.claude/rules` as it is
+and adds its own two entries.
 
 This scope supplies path-scoped rules only. It excludes `standards.md` so that an
 initialized project does not get the standards twice. A project without its own
@@ -194,11 +198,20 @@ Use a fresh session for each step.
   `standards.md`.
 - [ ] **Filters (pending):** give the first entry both `include_only` and
   `exclude`, and record which one wins.
-- [ ] **State rule (pending):** open `src/worker.rs` and expect
-  `state-and-concurrency.md`, complete to its last heading and without raw
-  frontmatter. Open `src/lib.rs` and expect it not to load. Record what happens
-  for `state/README.md`.
+- [ ] **State rule (pending):** in separate sessions, edit `src/worker.rs` and a
+  code file in a nested `state/` directory, such as `src/state/store.rs`. For each,
+  expect `state-and-concurrency.md`, complete to its last heading and without raw
+  frontmatter.
+- [ ] **State rule controls (pending):** open the root `README.md` and `src/lib.rs`
+  and expect the state rule not to load. Then open `state/README.md` and record
+  what happens: the broader Antigravity pattern can match it.
 - [ ] **Personal scope (pending):** run `lgtm init -g` in the isolated profile and
-  open a Rust file in a project without `.agents/rules.json`. Expect both home
-  directories. Delete `~/.gemini/config/rules.json` and compare. Then check that
-  a project set up with `lgtm init` still shows the standards once.
+  open a Rust file in a project without `.agents/rules.json`. Expect rules from
+  both home directories.
+- [ ] **Personal scope control (pending):** delete
+  `$HOME/.gemini/config/rules.json` in that profile and open the same file. Expect
+  those rules not to load. **Then run `lgtm init -g` again and confirm that the
+  file is back.** The next step proves nothing without it.
+- [ ] **Both scopes together (pending):** with the personal file restored, open a
+  project set up with `lgtm init`. Confirm that both manifests exist, and expect
+  the standards once.

@@ -773,17 +773,21 @@ fn a_late_global_registration_failure_lists_the_installed_files() {
 #[test]
 fn a_conflicting_owner_standards_route_is_reported_by_every_global_command() {
     let cwd = caller_repository();
-    for (entry, reason) in [
+    for (directory, filters, reason) in [
         (
-            json!({"path": ".claude/rules/standards.md"}),
+            ".claude/rules/standards.md",
+            json!({}),
             "routes directly to",
         ),
         (
-            json!({"path": ".claude/rules", "include_only": ["standards.md"]}),
+            ".claude/rules",
+            json!({"include_only": ["standards.md"]}),
             "has an include_only filter that names",
         ),
     ] {
         let home = owner_home();
+        let mut entry = filters;
+        entry["path"] = json!(resolved_directory(home.path(), directory));
         let expected = format!(
             "warning: {} entries[0] {reason} standards.md; LGTM kept the entry. \
              The personal bridge excludes standards.md to avoid duplicating a project's \
@@ -1005,5 +1009,58 @@ fn a_home_that_cannot_be_resolved_is_refused_before_any_write() {
         ("file", "file"),
     ] {
         assert_home_refused(&tree, &tree.path().join(home), reason);
+    }
+}
+
+#[test]
+fn relative_entries_never_stand_for_the_personal_rule_directories() {
+    let home = owner_home();
+    let cwd = caller_repository();
+    let owner = [
+        json!({"path": ".claude/rules"}),
+        json!({"path": "./.claude/rules", "include_only": ["standards.md"]}),
+        json!({"path": ".claude/rules/standards.md"}),
+        json!({"path": ".claude/rules/patterns"}),
+    ];
+    home.write(MANIFEST, &json!({"entries": owner}).to_string());
+    let mut expected = owner.to_vec();
+    expected.extend([top_entry(home.path()), patterns_entry(home.path())]);
+    for args in [
+        &["init", "-g", "--dry-run"][..],
+        &["init", "-g"],
+        &["init", "-g"],
+        &["refresh"],
+    ] {
+        let stdout = succeed(cwd.path(), home.path(), args);
+        assert!(!stdout.contains("standards.md twice"), "{args:?}: {stdout}");
+        if !args.contains(&"--dry-run") {
+            assert_eq!(home.read_json(MANIFEST), json!({"entries": expected}));
+        }
+    }
+}
+
+#[test]
+fn a_repeated_manifest_key_is_refused_without_touching_home_or_the_caller() {
+    let home = owner_home();
+    let cwd = caller_repository();
+    let complete = json!({"entries": [top_entry(home.path()), patterns_entry(home.path())]});
+    let complete = complete.to_string();
+    let complete = complete.strip_suffix('}').expect("JSON object");
+    for (contents, key) in [
+        (
+            r#"{"entries":[{"path":"/owner"}],"entries":[]}"#.to_string(),
+            "entries",
+        ),
+        (r#"{"exclude":false,"exclude":[]}"#.to_string(), "exclude"),
+        (
+            r#"{"custom":{"flag":true,"\u0066lag":false}}"#.to_string(),
+            "flag",
+        ),
+        // Nothing is missing here, so no merge would touch the file.
+        (format!(r#"{complete},"custom":1,"custom":1}}"#), "custom"),
+    ] {
+        home.write(MANIFEST, &contents);
+        let reason = format!("reason=duplicate key `{key}`");
+        assert_refused(&home, &cwd, MANIFEST, &reason);
     }
 }

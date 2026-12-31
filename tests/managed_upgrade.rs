@@ -1100,7 +1100,7 @@ fn an_orphaned_guidance_marker_aborts_the_whole_batch() {
 }
 
 /// Contents that no tracked manifest may have, with the reason for each.
-fn invalid_manifests() -> [(&'static str, String, &'static str); 8] {
+fn invalid_manifests() -> [(&'static str, String, &'static str); 11] {
     let oversized = json!({"entries": [], "pad": "x".repeat(262_144)});
     [
         ("malformed", "{".to_string(), "malformed"),
@@ -1125,6 +1125,21 @@ fn invalid_manifests() -> [(&'static str, String, &'static str); 8] {
             "wrong root include_only",
             json!({"include_only": null}).to_string(),
             "field=include_only ",
+        ),
+        (
+            "repeated entries",
+            r#"{"entries":[{"path":"/owner"}],"entries":[]}"#.to_string(),
+            "duplicate key `entries`",
+        ),
+        (
+            "repeated filter",
+            r#"{"exclude":false,"exclude":[]}"#.to_string(),
+            "duplicate key `exclude`",
+        ),
+        (
+            "repeated escaped key",
+            r#"{"custom":{"flag":true,"\u0066lag":false}}"#.to_string(),
+            "duplicate key `flag`",
         ),
         ("oversized", oversized.to_string(), "exceeds maximum size"),
     ]
@@ -1482,4 +1497,22 @@ fn an_explicit_refresh_does_not_take_a_bare_marker_for_the_entry_rule() {
     );
     assert_eq!(repo.read("AGENTS.md"), document);
     assert_refresh_is_settled(&repo, &home, "marker only");
+}
+
+#[test]
+fn a_repeated_key_stops_a_refresh_that_needs_no_manifest_change() {
+    let repeat_key = |root: &TempRepo, manifest: &str| {
+        let complete = root.read(manifest);
+        let open = complete.trim_end().strip_suffix('}').expect("JSON object");
+        root.write(manifest, &format!(r#"{open},"custom":1,"custom":1}}"#));
+        root.write(RULE, OLD_RULE);
+    };
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(DEFAULT, &home, &repo);
+    repeat_key(&repo, BRIDGE);
+    assert_refresh_aborts(&repo, &home, "duplicate key `custom`", "project");
+
+    let home = global_init();
+    repeat_key(&home, GLOBAL_BRIDGE);
+    assert_refresh_aborts(&home, &home, "duplicate key `custom`", "personal");
 }
