@@ -7,8 +7,10 @@
 //! `HOME`, so registration-capable commands record their installation under the
 //! temp root instead of the developer's real installation registry.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -31,6 +33,16 @@ fn run_init(repo: &TempRepo) -> std::process::Output {
         .env("HOME", repo.path())
         .output()
         .expect("lgtm binary should execute")
+}
+
+/// Run `lgtm init` for Claude alone, for cases about that selection.
+fn run_init_claude(repo: &TempRepo) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args(["init", "--agent", "claude", "--accept-guesses"])
+        .current_dir(repo.path())
+        .env("HOME", repo.path())
+        .output()
+        .expect("Claude init should execute")
 }
 
 fn run_init_dry_run(repo: &TempRepo) -> std::process::Output {
@@ -2523,7 +2535,12 @@ fn claude_rules_only_still_writes_claude_rules_and_no_agents_md() {
 
 #[test]
 fn init_and_pi_refresh_shipped_rules_with_safe_backups_and_preserve_custom_files() {
-    for agent in ["claude", "pi"] {
+    let cases: [(&str, InitRun); 3] = [
+        ("default", run_init),
+        ("claude", run_init_claude),
+        ("pi", run_init_pi),
+    ];
+    for (agent, run) in cases {
         let repo = TempRepo::new();
         repo.write(
             ".claude/rules/rust.md",
@@ -2534,11 +2551,7 @@ fn init_and_pi_refresh_shipped_rules_with_safe_backups_and_preserve_custom_files
             repo.write("AGENTS.md", "# House rules\n");
         }
 
-        let output = if agent == "claude" {
-            run_init(&repo)
-        } else {
-            run_init_pi(&repo)
-        };
+        let output = run(&repo);
         assert!(output.status.success(), "{agent} init must succeed");
         assert_eq!(
             repo.read(".claude/rules/rust.md"),
@@ -2552,11 +2565,7 @@ fn init_and_pi_refresh_shipped_rules_with_safe_backups_and_preserve_custom_files
         );
         assert_eq!(repo.read(".claude/rules/custom.md"), "# Custom rule\n");
 
-        let second = if agent == "claude" {
-            run_init(&repo)
-        } else {
-            run_init_pi(&repo)
-        };
+        let second = run(&repo);
         assert!(second.status.success(), "{agent} re-init must succeed");
         assert_eq!(
             repo.read(&rust_rule_backup_path(
@@ -2601,8 +2610,9 @@ type InitRun = fn(&TempRepo) -> std::process::Output;
 /// registry, until that registry fills up and real `init` starts failing.
 #[test]
 fn real_init_registers_under_the_temp_home_and_cleanup_removes_the_record() {
-    let cases: [(&str, InitRun); 4] = [
-        ("claude", run_init),
+    let cases: [(&str, InitRun); 5] = [
+        ("default", run_init),
+        ("claude", run_init_claude),
         ("codex", run_init_codex),
         ("pi", run_init_pi),
         ("codex rules-only", |repo| {
@@ -2655,4 +2665,894 @@ fn pi_reinit_replaces_an_earlier_managed_block_and_keeps_owner_text() {
     assert!(updated.ends_with("<!-- lgtm-pi-guidance:end -->\n\nOwner outro.\n"));
     assert!(!updated.contains("Earlier managed text."));
     assert!(updated.contains("### Enforced Rules"));
+}
+
+const BRIDGE: &str = ".agents/rules.json";
+const PROJECT_EXTENSION: &str = ".pi/extensions/lgtm.ts";
+const GUIDANCE_START: &str = "<!-- lgtm-pi-guidance:start -->";
+const GUIDANCE_END: &str = "<!-- lgtm-pi-guidance:end -->";
+const DEFAULT: &[&str] = &["init"];
+const CLAUDE: &[&str] = &["init", "--agent", "claude"];
+const PI: &[&str] = &["init", "--agent", "pi"];
+const ANTIGRAVITY: &[&str] = &["init", "--agent", "antigravity"];
+const CODEX: &[&str] = &["init", "--agent", "codex"];
+/// The largest existing file init reads, in bytes.
+const READ_CAP: usize = 262_144;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Node {
+    Directory,
+    Link(PathBuf),
+    File(Vec<u8>),
+    /// A FIFO or other node that must not be opened.
+    Special,
+}
+
+/// Every path below a root with its permissions and content; links stay links.
+type Snapshot = BTreeMap<PathBuf, (fs::Permissions, Node)>;
+
+fn snapshot(root: &Path) -> Snapshot {
+    let mut entries = Snapshot::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path).expect("snapshot metadata");
+        let node = if metadata.is_symlink() {
+            Node::Link(fs::read_link(&path).expect("snapshot link"))
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(&path).expect("snapshot directory") {
+                pending.push(entry.expect("snapshot entry").path());
+            }
+            Node::Directory
+        } else if metadata.is_file() {
+            Node::File(fs::read(&path).expect("snapshot file"))
+        } else {
+            Node::Special
+        };
+        let relative = path.strip_prefix(root).expect("path below root");
+        entries.insert(relative.to_path_buf(), (metadata.permissions(), node));
+    }
+    entries
+}
+
+/// Compare snapshots by path, so that a failure does not print file contents.
+#[track_caller]
+fn assert_same(before: &Snapshot, after: &Snapshot, context: &str) {
+    let paths: BTreeSet<&PathBuf> = before.keys().chain(after.keys()).collect();
+    let changed: Vec<_> = paths
+        .into_iter()
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(changed.is_empty(), "{context}: changed {changed:?}");
+}
+
+/// Files created or modified between two snapshots.
+fn changed_files(before: &Snapshot, after: &Snapshot) -> BTreeSet<String> {
+    after
+        .iter()
+        .filter(|(path, entry)| {
+            matches!(entry.1, Node::File(_)) && before.get(*path) != Some(*entry)
+        })
+        .map(|(path, _)| path.to_str().expect("UTF-8 path").to_string())
+        .collect()
+}
+
+/// The paths on init's `files` line.
+fn reported_files(stdout: &str) -> BTreeSet<String> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("  files: "))
+        .unwrap_or_else(|| panic!("no files line in {stdout}"))
+        .split(", ")
+        .map(str::to_string)
+        .collect()
+}
+
+/// A clean Git repository with its own HOME, and a PATH that holds only
+/// stand-ins for shipped language servers.
+struct Project {
+    repo: TempRepo,
+    home: TempRepo,
+    bin: TempRepo,
+}
+
+impl Project {
+    fn new() -> Self {
+        let repo = TempRepo::new();
+        repo.write(".git/HEAD", "ref: refs/heads/main\n");
+        Self {
+            repo,
+            home: TempRepo::new(),
+            bin: TempRepo::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn with_language_server() -> Self {
+        let project = Self::new();
+        project.bin.write_executable("rust-analyzer", "#!/bin/sh\n");
+        project
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(args)
+            .current_dir(self.repo.path())
+            .env("HOME", self.home.path())
+            .env("PATH", self.bin.path())
+            .env_remove("LGTM_HOOK_BINARY")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
+            .output()
+            .expect("init should execute")
+    }
+
+    /// Run a command that must succeed, and return its stdout.
+    #[track_caller]
+    fn succeed(&self, args: &[&str]) -> String {
+        let output = self.run(args);
+        assert!(
+            output.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("stdout is UTF-8")
+    }
+
+    fn snapshots(&self) -> (Snapshot, Snapshot) {
+        (snapshot(self.repo.path()), snapshot(self.home.path()))
+    }
+
+    #[track_caller]
+    fn assert_untouched(&self, before: &(Snapshot, Snapshot), context: &str) {
+        let after = self.snapshots();
+        assert_same(&before.0, &after.0, &format!("{context}: project"));
+        assert_same(&before.1, &after.1, &format!("{context}: HOME"));
+    }
+
+    /// Project files other than Git's, split into the rule catalog and the rest.
+    fn installed(&self) -> (Vec<String>, BTreeSet<String>) {
+        changed_files(&Snapshot::new(), &snapshot(self.repo.path()))
+            .into_iter()
+            .filter(|path| !path.starts_with(".git/"))
+            .fold(Default::default(), |(mut catalog, mut rest), path| {
+                match path.strip_prefix(".claude/rules/") {
+                    Some(rule) => catalog.push(rule.to_string()),
+                    None => {
+                        rest.insert(path);
+                    }
+                }
+                (catalog, rest)
+            })
+    }
+
+    fn records(&self) -> Vec<Value> {
+        registry_records(&self.home)
+            .iter()
+            .map(|path| {
+                let text = fs::read_to_string(path).expect("record");
+                serde_json::from_str(&text).expect("record JSON")
+            })
+            .collect()
+    }
+
+    /// Check the only record against a target below the project and an adapter.
+    #[track_caller]
+    fn assert_only_record(&self, target: &str, agent: &str) -> Value {
+        let mut records = self.records();
+        assert_eq!(records.len(), 1, "exactly one record");
+        let record = records.remove(0);
+        let root = fs::canonicalize(self.repo.path()).expect("project root");
+        assert_eq!(record["version"], 1);
+        assert_eq!(record["global"], false);
+        assert_eq!(record["target"], json!(root.join(target)));
+        assert_eq!(record["managed"]["root"], json!(root));
+        assert_eq!(record["managed"]["agent"], agent);
+        assert_eq!(record["managed"]["rules_only"], false);
+        record
+    }
+
+    /// Whether a record lists a project file as guidance to refresh.
+    fn is_guidance(&self, record: &Value, relative: &str) -> bool {
+        let root = fs::canonicalize(self.repo.path()).expect("project root");
+        record["managed"]["guidance"]
+            .as_array()
+            .expect("guidance")
+            .contains(&json!(root.join(relative)))
+    }
+
+    /// Init and its preview must both fail with `reason` for `culprit`, and
+    /// leave the project and HOME exactly as they were.
+    #[track_caller]
+    fn assert_refused(&self, selection: &[&str], culprit: &str, reason: &str) {
+        let before = self.snapshots();
+        let preview = [selection, &["--dry-run"]].concat();
+        for args in [selection, &preview] {
+            let output = self.run(args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let context = format!("{args:?} with {culprit}, expecting {reason}: {stderr}");
+            assert_eq!(output.status.code(), Some(1), "{context}");
+            assert!(stderr.starts_with("init failed: "), "{context}");
+            assert!(stderr.contains(reason), "{context}");
+            let names_culprit = stderr
+                .split_whitespace()
+                .any(|word| word.trim_start_matches("path=") == format!("./{culprit}"));
+            assert!(names_culprit, "{context}");
+            self.assert_untouched(&before, &context);
+        }
+    }
+}
+
+fn paths(relative: &[&str]) -> BTreeSet<String> {
+    relative.iter().map(|path| path.to_string()).collect()
+}
+
+/// The manifest beside an `AGENTS.md` that already supplies the entry rule.
+fn bridge_with_entry() -> Value {
+    json!({"entries": [
+        {"path": ".claude/rules", "exclude": ["standards.md"]},
+        {"path": ".claude/rules/patterns"},
+    ]})
+}
+
+/// The manifest of a project where Antigravity loads the entry rule itself.
+fn bridge_without_entry() -> Value {
+    json!({"entries": [{"path": ".claude/rules"}, {"path": ".claude/rules/patterns"}]})
+}
+
+/// The default selection's project files outside the catalog, with a server.
+const DEFAULT_FILES: &[&str] = &[
+    ".agents/rules.json",
+    ".claude/settings.json",
+    ".gitignore",
+    ".lgtm/config.json",
+    ".lgtm/execpolicy.json",
+    ".pi/extensions/lgtm.ts",
+    ".pi/pi-lsp.json",
+    ".pi/settings.json",
+    "AGENTS.md",
+];
+
+#[cfg(unix)]
+#[test]
+fn bare_init_installs_claude_pi_and_antigravity_from_one_catalog() {
+    let project = Project::with_language_server();
+
+    project.succeed(DEFAULT);
+
+    // The exact file set rules out Codex files and copies of the catalog.
+    let (catalog, rest) = project.installed();
+    assert_eq!(rest, paths(DEFAULT_FILES));
+    assert_eq!(catalog.len(), 34, "{catalog:?}");
+    let patterns = catalog.iter().filter(|rule| rule.starts_with("patterns/"));
+    assert_eq!(patterns.count(), 8, "{catalog:?}");
+    assert!(catalog.contains(&"standards.md".to_string()));
+    assert!(project.repo.exists(".lgtm/evidence"));
+
+    assert_eq!(project.repo.read_json(BRIDGE), bridge_with_entry());
+    let lsp = project.repo.read_json(".pi/pi-lsp.json");
+    let servers = lsp["servers"].as_object().expect("servers");
+    assert_eq!(servers.keys().collect::<Vec<_>>(), ["rust-analyzer"]);
+    let agents = project.repo.read("AGENTS.md");
+    assert_eq!(agents.matches(GUIDANCE_START).count(), 1);
+    assert_eq!(agents.matches(GUIDANCE_END).count(), 1);
+
+    let record = project.assert_only_record(PROJECT_EXTENSION, "pi");
+    for guidance in [BRIDGE, "AGENTS.md", ".claude/rules/standards.md"] {
+        assert!(project.is_guidance(&record, guidance), "{guidance}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_second_bare_init_changes_no_byte_of_the_project_or_home() {
+    let project = Project::with_language_server();
+    project.succeed(DEFAULT);
+    let before = project.snapshots();
+
+    let second = project.succeed(DEFAULT);
+
+    assert!(second.contains("files: already up to date"), "{second}");
+    project.assert_untouched(&before, "second init");
+    assert_eq!(project.records().len(), 1);
+}
+
+#[test]
+fn bare_init_without_a_language_server_writes_no_server_file() {
+    let project = Project::new();
+
+    let preview = project.succeed(&["init", "--dry-run"]);
+    let install = project.succeed(DEFAULT);
+
+    assert!(!preview.contains("pi-lsp.json"), "{preview}");
+    assert!(!install.contains("pi-lsp.json"), "{install}");
+    let mut expected = paths(DEFAULT_FILES);
+    expected.remove(".pi/pi-lsp.json");
+    assert_eq!(project.installed().1, expected);
+}
+
+/// Preview, check that nothing moved, then install and compare the two.
+#[track_caller]
+fn assert_preview_matches_install(project: &Project, selection: &[&str], context: &str) {
+    let before = project.snapshots();
+    let preview = project.succeed(&[selection, &["--dry-run"]].concat());
+    assert!(preview.contains("note: dry-run: no files changed"));
+    project.assert_untouched(&before, context);
+
+    let install = project.succeed(selection);
+    let planned = reported_files(&preview);
+    assert_eq!(planned, reported_files(&install), "{context}");
+    let changed = changed_files(&before.0, &snapshot(project.repo.path()));
+    assert_eq!(planned, changed, "{context}");
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_lists_exactly_what_each_selection_writes() {
+    for selection in [DEFAULT, CLAUDE, PI, ANTIGRAVITY, CODEX] {
+        let fresh = Project::with_language_server();
+        assert_preview_matches_install(&fresh, selection, &format!("fresh {selection:?}"));
+    }
+
+    // Drift that needs both kinds of backup, and an owner manifest to merge.
+    let drifted = Project::with_language_server();
+    drifted.succeed(DEFAULT);
+    let current = drifted.repo.read(PROJECT_EXTENSION);
+    let older = current.replace(env!("CARGO_BIN_EXE_lgtm"), "/older/lgtm");
+    assert_ne!(older, current);
+    drifted.repo.write(PROJECT_EXTENSION, &older);
+    drifted.repo.write(".claude/rules/rust.md", "# Local\n");
+    drifted.repo.write(BRIDGE, r#"{"entries":[]}"#);
+    assert_preview_matches_install(&drifted, DEFAULT, "drifted");
+    assert_eq!(drifted.repo.read(".pi/extensions/lgtm.ts.bak"), older);
+    let rule_backup = rust_rule_backup_path("# Local\n");
+    assert_eq!(drifted.repo.read(&rule_backup), "# Local\n");
+
+    let collision = Project::with_language_server();
+    collision.repo.write(PROJECT_EXTENSION, "export {};\n");
+    assert_preview_matches_install(&collision, DEFAULT, "collision");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_explicit_agent_installs_only_its_own_files() {
+    const SHARED: &[&str] = &[".gitignore", ".lgtm/config.json", ".lgtm/execpolicy.json"];
+    let pi_files = [
+        PROJECT_EXTENSION,
+        ".pi/pi-lsp.json",
+        ".pi/settings.json",
+        "AGENTS.md",
+    ];
+    // Selection, files beside the shared ones, rule count, and record target.
+    let cases: [(&[&str], &[&str], usize, &str); 4] = [
+        (
+            CLAUDE,
+            &[".claude/settings.json"],
+            34,
+            ".claude/settings.json",
+        ),
+        (PI, &pi_files, 34, PROJECT_EXTENSION),
+        (ANTIGRAVITY, &[BRIDGE], 34, BRIDGE),
+        (
+            CODEX,
+            &[".codex/hooks.json", "AGENTS.md"],
+            0,
+            ".codex/hooks.json",
+        ),
+    ];
+    for (selection, own, rules, target) in cases {
+        let project = Project::with_language_server();
+        project.succeed(selection);
+
+        let (catalog, rest) = project.installed();
+        assert_eq!(rest, paths(&[SHARED, own].concat()), "{selection:?}");
+        assert_eq!(catalog.len(), rules, "{selection:?}");
+        let agent = selection.last().expect("agent");
+        project.assert_only_record(target, agent);
+        if selection == ANTIGRAVITY {
+            assert_eq!(project.repo.read_json(BRIDGE), bridge_without_entry());
+        }
+        if selection == CODEX {
+            let agents = project.repo.read("AGENTS.md");
+            assert!(!agents.contains(GUIDANCE_START), "Codex text is unmarked");
+        }
+
+        let before = project.snapshots();
+        project.succeed(selection);
+        project.assert_untouched(&before, &format!("second {selection:?}"));
+    }
+}
+
+#[test]
+fn explicit_antigravity_ignores_settings_of_agents_it_does_not_install() {
+    let project = Project::new();
+    for unrelated in [
+        ".claude/settings.json",
+        ".pi/settings.json",
+        ".pi/pi-lsp.json",
+        ".codex/hooks.json",
+    ] {
+        project.repo.write(unrelated, "{ malformed");
+    }
+
+    project.succeed(ANTIGRAVITY);
+
+    assert_eq!(project.repo.read_json(BRIDGE), bridge_without_entry());
+    assert_eq!(project.repo.read(".claude/settings.json"), "{ malformed");
+}
+
+#[test]
+fn default_init_after_antigravity_moves_the_entry_rule_to_agents_md() {
+    let project = Project::new();
+    project.succeed(ANTIGRAVITY);
+    assert_eq!(project.repo.read_json(BRIDGE), bridge_without_entry());
+
+    project.succeed(DEFAULT);
+
+    assert_eq!(project.repo.read_json(BRIDGE), bridge_with_entry());
+    let agents = project.repo.read("AGENTS.md");
+    assert_eq!(agents.matches(GUIDANCE_START).count(), 1);
+
+    let before = project.snapshots();
+    project.succeed(DEFAULT);
+    project.assert_untouched(&before, "second default init");
+}
+
+#[test]
+fn explicit_antigravity_excludes_the_entry_rule_only_beside_a_managed_entry() {
+    let managed = Project::new();
+    managed.succeed(PI);
+    let agents = managed.repo.read("AGENTS.md");
+    managed.succeed(ANTIGRAVITY);
+    assert_eq!(managed.repo.read_json(BRIDGE), bridge_with_entry());
+    assert_eq!(managed.repo.read("AGENTS.md"), agents);
+
+    let owned = Project::new();
+    owned.repo.write("AGENTS.md", "# House rules\n");
+    owned.succeed(ANTIGRAVITY);
+    assert_eq!(owned.repo.read_json(BRIDGE), bridge_without_entry());
+    assert_eq!(owned.repo.read("AGENTS.md"), "# House rules\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn default_init_completes_an_earlier_single_agent_install() {
+    let fresh = Project::with_language_server();
+    fresh.succeed(DEFAULT);
+    let expected = snapshot(fresh.repo.path());
+    // A Pi install shares the default record; a Claude one keeps its own.
+    for (selection, records) in [(CLAUDE, 2), (PI, 1)] {
+        let project = Project::with_language_server();
+        project.succeed(selection);
+
+        project.succeed(DEFAULT);
+
+        let context = format!("{selection:?} then default");
+        assert_same(&expected, &snapshot(project.repo.path()), &context);
+        assert_eq!(project.records().len(), records, "{context}");
+    }
+}
+
+#[test]
+fn default_init_keeps_a_foreign_pi_extension_and_installs_the_rest() {
+    let project = Project::new();
+    let extension = "export default function owner() {}\n";
+    project.repo.write(PROJECT_EXTENSION, extension);
+
+    let stdout = project.succeed(DEFAULT);
+
+    let note = "note: preserved existing .pi/extensions/lgtm.ts; \
+                Pi enforcement is not installed at project scope";
+    assert_eq!(stdout.matches(note).count(), 1, "{stdout}");
+    assert_eq!(project.repo.read(PROJECT_EXTENSION), extension);
+    assert!(!project.repo.exists(".pi/extensions/lgtm.ts.bak"));
+    assert!(project.repo.exists(".claude/settings.json"));
+    assert!(project.repo.read("AGENTS.md").contains(GUIDANCE_START));
+    assert_eq!(project.repo.read_json(BRIDGE), bridge_with_entry());
+    let record = project.assert_only_record(".claude/settings.json", "claude");
+    for guidance in [BRIDGE, "AGENTS.md"] {
+        assert!(project.is_guidance(&record, guidance), "{guidance}");
+    }
+}
+
+#[test]
+fn default_init_appends_its_entry_after_owner_and_codex_guidance() {
+    let codex = Project::new();
+    codex.succeed(CODEX);
+    let owner = Project::new();
+    owner.repo.write("AGENTS.md", "# House rules\n\nKeep this.");
+    for (project, case) in [(codex, "Codex"), (owner, "owner")] {
+        let existing = project.repo.read("AGENTS.md");
+        let hooks = project.repo.path().join(".codex/hooks.json");
+        let hooks_before = fs::read(&hooks).ok();
+
+        project.succeed(DEFAULT);
+
+        let merged = project.repo.read("AGENTS.md");
+        let appended = merged.strip_prefix(&existing).expect(case);
+        assert!(appended.trim_start().starts_with(GUIDANCE_START), "{case}");
+        assert_eq!(merged.matches(GUIDANCE_START).count(), 1, "{case}");
+        assert_eq!(fs::read(&hooks).ok(), hooks_before, "{case}");
+        let before = project.snapshots();
+        project.succeed(DEFAULT);
+        project.assert_untouched(&before, case);
+    }
+}
+
+#[test]
+fn an_agents_override_warning_appears_only_where_the_entry_is_installed() {
+    let warning = "AGENTS.override.md takes precedence over AGENTS.md";
+    for (selection, is_warned) in [(DEFAULT, true), (PI, true), (ANTIGRAVITY, false)] {
+        let project = Project::new();
+        project.repo.write("AGENTS.override.md", "# Override\n");
+        for args in [&[selection, &["--dry-run"]].concat()[..], selection] {
+            let stdout = project.succeed(args);
+            assert_eq!(stdout.contains(warning), is_warned, "{args:?}: {stdout}");
+        }
+        assert_eq!(project.repo.read("AGENTS.override.md"), "# Override\n");
+    }
+}
+
+#[test]
+fn default_init_leaves_a_pi_worker_the_owner_decided_about() {
+    let worker = |project: &Project| {
+        let settings = project.repo.read_json(".pi/settings.json");
+        settings["subagents"]["agentOverrides"]["worker"].clone()
+    };
+    let undecided = Project::new();
+    undecided.succeed(DEFAULT);
+    assert_eq!(worker(&undecided), json!({"tools": "inherit"}));
+
+    let defined = Project::new();
+    let agent = "---\nname: worker\ndescription: Owner worker\n---\nWork.\n";
+    defined.repo.write(".pi/agents/worker.md", agent);
+    defined.succeed(DEFAULT);
+    assert_eq!(worker(&defined), Value::Null);
+    assert_eq!(defined.repo.read(".pi/agents/worker.md"), agent);
+
+    let disabled = Project::new();
+    disabled.home.write(
+        ".pi/agent/settings.json",
+        r#"{"subagents":{"disableBuiltins":true}}"#,
+    );
+    disabled.succeed(DEFAULT);
+    assert_eq!(worker(&disabled), Value::Null);
+}
+
+#[test]
+fn default_init_appends_to_an_owner_bridge_without_reordering_it() {
+    let project = Project::new();
+    let mut expected = json!({
+        "custom": {"keep": [3, 1, 2]},
+        "inherits": [{"path": ".claude/rules", "exclude": ["a.md"], "note": "kept"}],
+        "entries": [
+            {"path": "docs/z", "exclude": ["b.md", "a.md"], "extra": null},
+            {"path": "docs/a", "include_only": ["only.md"]},
+            {"path": "docs/z", "exclude": ["b.md", "a.md"], "extra": null},
+        ],
+    });
+    project.repo.write(BRIDGE, &expected.to_string());
+
+    project.succeed(DEFAULT);
+
+    let ours = bridge_with_entry()["entries"].clone();
+    expected["entries"]
+        .as_array_mut()
+        .expect("entries")
+        .extend(ours.as_array().expect("entries").iter().cloned());
+    assert_eq!(project.repo.read_json(BRIDGE), expected);
+    let before = project.snapshots();
+    project.succeed(DEFAULT);
+    project.assert_untouched(&before, "second init");
+}
+
+#[test]
+fn owner_bridge_filters_are_kept_and_never_bypassed() {
+    // Owner filters on the top directory, and the exclusions the default adds.
+    let cases = [
+        (json!({}), Some(json!(["standards.md"]))),
+        (
+            json!({"exclude": ["z.md", "a.md"]}),
+            Some(json!(["z.md", "a.md", "standards.md"])),
+        ),
+        (
+            json!({"exclude": ["standards"]}),
+            Some(json!(["standards"])),
+        ),
+        (json!({"include_only": ["rust.md"]}), None),
+        (json!({"include_only": []}), None),
+        (
+            json!({"include_only": ["rust.md"], "exclude": ["a.md"]}),
+            Some(json!(["a.md"])),
+        ),
+        (
+            json!({"include_only": ["standards.md", "rust.md"]}),
+            Some(json!(["standards.md"])),
+        ),
+    ];
+    for (filters, exclude) in cases {
+        let mut top = filters.clone();
+        top["path"] = json!(".claude/rules");
+        let patterns = json!({"path": ".claude/rules/patterns", "include_only": ["rust.md"]});
+        let owner = json!({"entries": [patterns, top]}).to_string();
+
+        // Without a managed entry, no filter needs to change.
+        let explicit = Project::new();
+        explicit.repo.write(BRIDGE, &owner);
+        explicit.succeed(ANTIGRAVITY);
+        assert_eq!(explicit.repo.read(BRIDGE), owner, "explicit {filters}");
+
+        let project = Project::new();
+        project.repo.write(BRIDGE, &owner);
+        project.succeed(DEFAULT);
+        if exclude.as_ref() == filters.get("exclude") {
+            assert_eq!(project.repo.read(BRIDGE), owner, "{filters}: rewritten");
+        }
+        if let Some(exclude) = exclude {
+            top["exclude"] = exclude;
+        }
+        assert_eq!(
+            project.repo.read_json(BRIDGE),
+            json!({"entries": [patterns, top]}),
+            "{filters}"
+        );
+    }
+}
+
+#[test]
+fn other_spellings_of_the_rule_directories_are_not_duplicated() {
+    let project = Project::new();
+    let root = fs::canonicalize(project.repo.path()).expect("project root");
+    let root = root.to_str().expect("UTF-8 root");
+    let absolute = format!("{root}/.claude/rules");
+    for top in [
+        "./.claude/rules",
+        ".claude/rules/",
+        ".claude//rules",
+        &absolute,
+    ] {
+        let patterns = format!("{}/patterns/", top.trim_end_matches('/'));
+        let owner = json!({"entries": [
+            {"path": top, "exclude": ["standards.md"]},
+            {"path": patterns},
+            {"path": top, "exclude": ["standards.md"]},
+        ]})
+        .to_string();
+        project.repo.write(BRIDGE, &owner);
+
+        project.succeed(DEFAULT);
+
+        assert_eq!(project.repo.read(BRIDGE), owner, "{top}");
+    }
+}
+
+#[test]
+fn an_unreadable_bridge_is_refused_without_touching_the_project_or_home() {
+    let malformed = "existing settings are malformed";
+    let not_object = "existing settings are not a JSON object";
+    let cases: [(&[u8], &str); 9] = [
+        (b"", malformed),
+        (b" \n\t", malformed),
+        (b"{\"entries\": [}", malformed),
+        (b"[]", not_object),
+        (b"\"text\"", not_object),
+        (b"7", not_object),
+        (b"null", not_object),
+        (b"{\"custom\":\"\xff\"}", "read failed"),
+        (b"\xff\xfe{\0}\0", "read failed"),
+    ];
+    for (contents, reason) in cases {
+        let project = Project::new();
+        project.repo.write(BRIDGE, "");
+        fs::write(project.repo.path().join(BRIDGE), contents).expect("bridge bytes");
+        for selection in [DEFAULT, ANTIGRAVITY] {
+            project.assert_refused(selection, BRIDGE, reason);
+        }
+    }
+}
+
+#[test]
+fn a_mistyped_bridge_field_is_named_without_touching_the_project_or_home() {
+    let cases = [
+        (json!({"entries": {}}), "entries"),
+        (json!({"entries": null}), "entries"),
+        (json!({"inherits": "a"}), "inherits"),
+        (json!({"entries": ["a"]}), "entries[0]"),
+        (json!({"entries": [{"path": "a"}, {}]}), "entries[1].path"),
+        (json!({"entries": [{"path": 1}]}), "entries[0].path"),
+        (json!({"entries": [{"path": " "}]}), "entries[0].path"),
+        (json!({"inherits": [null]}), "inherits[0]"),
+        (json!({"inherits": [{"path": []}]}), "inherits[0].path"),
+        (
+            json!({"entries": [{"path": "a", "exclude": "b"}]}),
+            "entries[0].exclude",
+        ),
+        (
+            json!({"entries": [{"path": "a", "include_only": [1]}]}),
+            "entries[0].include_only",
+        ),
+        (
+            json!({"inherits": [{"path": "a", "exclude": null}]}),
+            "inherits[0].exclude",
+        ),
+    ];
+    for (manifest, field) in cases {
+        let project = Project::new();
+        project.repo.write(BRIDGE, &manifest.to_string());
+        for selection in [DEFAULT, ANTIGRAVITY] {
+            project.assert_refused(selection, BRIDGE, &format!("field={field} "));
+        }
+    }
+}
+
+/// Serialize `manifest` with a filler field that brings it to `length` bytes.
+fn padded(mut manifest: Value, length: usize) -> String {
+    manifest["pad"] = json!("");
+    let filler = length - manifest.to_string().len();
+    manifest["pad"] = json!("x".repeat(filler));
+    let text = manifest.to_string();
+    assert_eq!(text.len(), length);
+    text
+}
+
+#[test]
+fn the_size_cap_applies_to_guidance_before_and_after_its_merge() {
+    let too_large = "file exceeds maximum size";
+    let project = Project::new();
+
+    project
+        .repo
+        .write(BRIDGE, &padded(bridge_with_entry(), READ_CAP + 1));
+    project.assert_refused(DEFAULT, BRIDGE, too_large);
+
+    // Readable at exactly the cap, but the missing entries no longer fit.
+    project
+        .repo
+        .write(BRIDGE, &padded(json!({"entries": []}), READ_CAP));
+    project.assert_refused(DEFAULT, BRIDGE, too_large);
+
+    let at_cap = padded(bridge_with_entry(), READ_CAP);
+    project.repo.write(BRIDGE, &at_cap);
+    project.repo.write("AGENTS.md", &"x".repeat(READ_CAP));
+    project.assert_refused(DEFAULT, "AGENTS.md", too_large);
+
+    project.repo.write("AGENTS.md", "# House rules\n");
+    project.succeed(DEFAULT);
+    assert!(
+        project.repo.read(BRIDGE) == at_cap,
+        "a full-size file stays"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_or_special_bridge_is_refused_without_following_it() {
+    // Workspace discovery walks the project first and already refuses the link.
+    let link_refused = "discovery refused symlink";
+    // Links lead into HOME, whose snapshot then shows any write.
+    for (link, redirected) in [(BRIDGE, "elsewhere"), (".agents", "elsewhere/rules.json")] {
+        let project = Project::new();
+        project.home.write(redirected, r#"{"entries":[]}"#);
+        let path = project.repo.path().join(link);
+        fs::create_dir_all(path.parent().expect("parent")).expect("link parent");
+        std::os::unix::fs::symlink(project.home.path().join("elsewhere"), path).expect("link");
+        for selection in [DEFAULT, ANTIGRAVITY] {
+            project.assert_refused(selection, link, link_refused);
+        }
+    }
+
+    let not_regular = "file destination exists and is not a regular file";
+    let directory = Project::new();
+    directory.repo.write(".agents/rules.json/owner.txt", "keep");
+    directory.assert_refused(DEFAULT, BRIDGE, not_regular);
+
+    let fifo = Project::new();
+    fs::create_dir(fifo.repo.path().join(".agents")).expect("parent");
+    let made = Command::new("mkfifo")
+        .arg(fifo.repo.path().join(BRIDGE))
+        .status()
+        .expect("mkfifo should run");
+    assert!(made.success(), "mkfifo failed: {made}");
+    fifo.assert_refused(DEFAULT, BRIDGE, not_regular);
+
+    let parent = Project::new();
+    parent.repo.write(".agents", "a file");
+    parent.assert_refused(
+        DEFAULT,
+        ".agents",
+        "parent path exists and is not a directory",
+    );
+}
+
+#[test]
+fn malformed_guidance_markers_are_refused_without_touching_the_project_or_home() {
+    let partial = "found only one Pi managed-block marker";
+    let duplicate = "found duplicate Pi managed-block markers";
+    let cases = [
+        (format!("# Owner\n{GUIDANCE_START}\n"), partial),
+        (format!("# Owner\n{GUIDANCE_END}\n"), partial),
+        (format!("{GUIDANCE_END}\n{GUIDANCE_START}\n"), partial),
+        (
+            format!("{GUIDANCE_START}\n{GUIDANCE_END}\n").repeat(2),
+            duplicate,
+        ),
+        (
+            format!("{GUIDANCE_START}\n{GUIDANCE_START}\n{GUIDANCE_END}\n"),
+            duplicate,
+        ),
+    ];
+    for (agents, reason) in cases {
+        let project = Project::new();
+        project.repo.write("AGENTS.md", &agents);
+        // Antigravity alone reads the markers to choose its manifest.
+        for selection in [DEFAULT, PI, ANTIGRAVITY] {
+            project.assert_refused(selection, "AGENTS.md", reason);
+        }
+    }
+}
+
+#[test]
+fn any_invalid_default_input_stops_every_selected_agent() {
+    let cases = [
+        (".lgtm/config.json", "{", "existing config is malformed"),
+        (
+            ".lgtm/execpolicy.json",
+            "[]",
+            "execpolicy config is malformed",
+        ),
+        (
+            ".claude/settings.json",
+            "{",
+            "existing settings are malformed",
+        ),
+        (
+            ".claude/settings.json",
+            r#"{"hooks":[]}"#,
+            "existing settings have a non-object hooks value",
+        ),
+        (".pi/settings.json", "{", "existing Pi config is malformed"),
+        (".pi/pi-lsp.json", "[]", "existing Pi config is malformed"),
+    ];
+    for (path, contents, reason) in cases {
+        let project = Project::new();
+        project.repo.write(path, contents);
+        project.assert_refused(DEFAULT, path, reason);
+    }
+}
+
+#[test]
+fn an_unsafe_backup_is_refused_without_replacing_the_file_it_protects() {
+    let rule = Project::new();
+    let rule_backup = rust_rule_backup_path("# Local\n");
+    rule.repo.write(".claude/rules/rust.md", "# Local\n");
+    rule.repo.write(&rule_backup, "something else\n");
+    rule.assert_refused(DEFAULT, &rule_backup, "existing rule backup differs");
+
+    let extension = Project::new();
+    extension.succeed(DEFAULT);
+    let current = extension.repo.read(PROJECT_EXTENSION);
+    let older = current.replace(env!("CARGO_BIN_EXE_lgtm"), "/older/lgtm");
+    assert_ne!(older, current);
+    extension.repo.write(PROJECT_EXTENSION, &older);
+    let extension_backup = format!("{PROJECT_EXTENSION}.bak");
+    extension.repo.write(&extension_backup, "owner notes\n");
+    extension.assert_refused(
+        DEFAULT,
+        &extension_backup,
+        "existing Pi backup is not a canonical LGTM extension",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_rule_backup_is_refused_without_following_it() {
+    let project = Project::new();
+    let backup = rust_rule_backup_path("# Local\n");
+    project.repo.write(".claude/rules/rust.md", "# Local\n");
+    project.home.write("elsewhere", "# Local\n");
+    std::os::unix::fs::symlink(
+        project.home.path().join("elsewhere"),
+        project.repo.path().join(&backup),
+    )
+    .expect("link");
+    project.assert_refused(DEFAULT, &backup, "refusing to write through a symlink");
 }
