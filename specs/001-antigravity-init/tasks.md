@@ -94,7 +94,7 @@ Integrate T001–T004. Verify exact bodies and counts from the full diff. Run `t
 
 ### Wave 2B — Manifest merge and global integration
 
-- [ ] **T006 [US1, US3, US4]** · **Claude Opus 5.6 Low** · Depends: T005 · **FR-002, FR-003, FR-004, FR-008, FR-011, FR-012, FR-013 → AC-02, AC-07, AC-08, AC-09**
+- [x] **T006 [US1, US3, US4]** · **Claude Opus 5.6 Low** · Depends: T005 · **FR-002, FR-003, FR-004, FR-008, FR-011, FR-012, FR-013 → AC-02, AC-07, AC-08, AC-09**
   - **Writable only:** `src/init/antigravity.rs` (new), `src/init/mod.rs`, `src/init/global.rs`, `src/init/pi_installations.rs`, `src/init/managed_refresh.rs`.
   - Implement the shared validated merger, existing typed errors, lexical identity and additive filters. Wire personal scope first using resolved absolute HOME, per-entry standards exclusion, global preflight, private output, accurate preview and global enrollment on real init only. Preserve that enrollment on Pi registration and global refresh. Skip missing or untracked manifests. Keep legacy global Pi migration separate. Add workspace scope variants with their first caller in T008; no unused placeholders. Live discovery remains a gate, not a feature flag.
   - **Check:** `timeout 900 cargo test --test init_global --test managed_upgrade --test pi_upgrade --test installation_registry`, `timeout 300 env HOME="${PROBE_HOME:?}" CARGO_HOME="${CARGO_HOME:?}" RUSTUP_HOME="${RUSTUP_HOME:?}" CARGO_TARGET_DIR="${CARGO_TARGET_DIR:?}" cargo run -- init -g --dry-run` **only with `PROBE_HOME` set to the isolated HOME described below**, and `timeout 120 git diff --check`. Confirm no preview write. T007 supplies new behavioral assertions.
