@@ -139,6 +139,7 @@ struct ScannedEntry {
     entry: std::fs::DirEntry,
     is_dir: bool,
     is_file: bool,
+    is_installed: bool,
 }
 
 fn walk(
@@ -160,16 +161,20 @@ fn walk(
             path: current.to_path_buf(),
         })?;
         let path = entry.path();
-        consume_filesystem_entry(state.filesystem_entries_seen, state.filesystem_entry_limit)?;
         let metadata = std::fs::symlink_metadata(&path)
             .map_err(|_| DiscoveryError::RootNotDirectory { path: path.clone() })?;
         if metadata.file_type().is_symlink() {
             return Err(DiscoveryError::SymlinkRefused { path });
         }
+        let is_installed = is_installed_metadata(root, &path, &metadata);
+        if !is_installed {
+            consume_filesystem_entry(state.filesystem_entries_seen, state.filesystem_entry_limit)?;
+        }
         scanned_entries.push(ScannedEntry {
             entry,
             is_dir: metadata.is_dir(),
             is_file: metadata.is_file(),
+            is_installed,
         });
     }
     scanned_entries.sort_by(|left, right| left.entry.path().cmp(&right.entry.path()));
@@ -187,7 +192,7 @@ fn walk(
         {
             continue;
         }
-        if !is_installed_metadata(root, &path, &entry) {
+        if !entry.is_installed {
             consume_admitted_entry(state.entries_seen)?;
         }
         if entry.is_dir {
@@ -202,18 +207,19 @@ fn walk(
 }
 
 /// Whether an entry sits at a fixed location that init itself creates. Such an
-/// entry is walked like any other, but init must not use up its own budget.
-fn is_installed_metadata(root: &Path, path: &Path, entry: &ScannedEntry) -> bool {
+/// entry is walked like any other, but init must not use up its own budgets.
+fn is_installed_metadata(root: &Path, path: &Path, metadata: &std::fs::Metadata) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    if entry.is_dir {
-        return relative == Path::new(".agents");
-    }
-    entry.is_file
-        && ["AGENTS.md", ".agents/rules.json", ".gitignore"]
-            .iter()
-            .any(|installed| relative == Path::new(installed))
+    let installed: &[&str] = if metadata.is_dir() {
+        &[".lgtm", ".claude", ".pi", ".agents"]
+    } else if metadata.is_file() {
+        &["AGENTS.md", ".agents/rules.json", ".gitignore"]
+    } else {
+        &[]
+    };
+    installed.iter().any(|path| relative == Path::new(path))
 }
 
 fn consume_filesystem_entry(entries_seen: &mut usize, limit: usize) -> Result<(), DiscoveryError> {
@@ -884,7 +890,6 @@ fn marker_set(
         let entry = entry.map_err(|_| DiscoveryError::RootNotDirectory {
             path: path.to_path_buf(),
         })?;
-        consume_filesystem_entry(filesystem_entries_seen, filesystem_entry_limit)?;
         let marker_path = entry.path();
         let metadata = std::fs::symlink_metadata(&marker_path).map_err(|_| {
             DiscoveryError::RootNotDirectory {
@@ -893,6 +898,9 @@ fn marker_set(
         })?;
         if metadata.file_type().is_symlink() {
             return Err(DiscoveryError::SymlinkRefused { path: marker_path });
+        }
+        if !is_installed_metadata(root, &marker_path, &metadata) {
+            consume_filesystem_entry(filesystem_entries_seen, filesystem_entry_limit)?;
         }
         if !metadata.is_file() {
             continue;
@@ -1978,6 +1986,90 @@ mod tests {
     }
 
     #[test]
+    fn only_the_fixed_root_locations_are_free_of_the_filesystem_scan_limit() {
+        let root = unique_discovery_root("installed-scan-budget");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"fixture\"\n")
+            .expect("workspace marker");
+        std::fs::create_dir(root.join("docs")).expect("owner directory");
+        // The walk and the marker rescan each see both.
+        let owned = 4;
+        let scan = |limit| discover_with_test_filesystem_limit(&root, limit);
+        assert!(scan(owned).is_ok());
+        for directory in [".lgtm", ".claude", ".pi", ".agents"] {
+            std::fs::create_dir(root.join(directory)).expect("installed directory");
+        }
+        for file in ["AGENTS.md", ".gitignore", ".agents/rules.json"] {
+            std::fs::write(root.join(file), "").expect("installed file");
+        }
+        assert!(scan(owned).is_ok(), "installed files are free");
+        assert!(matches!(
+            scan(owned - 1),
+            Err(DiscoveryError::FilesystemEntryLimit { .. })
+        ));
+
+        for charged in [
+            "docs/AGENTS.md",
+            "docs/.gitignore",
+            "docs/rules.json",
+            ".agents/AGENTS.md",
+            ".agents/owner.md",
+        ] {
+            let path = root.join(charged);
+            std::fs::write(&path, "").expect("owner file");
+            assert!(
+                matches!(
+                    scan(owned),
+                    Err(DiscoveryError::FilesystemEntryLimit { .. })
+                ),
+                "{charged}"
+            );
+            std::fs::remove_file(path).expect("remove owner file");
+        }
+        std::fs::create_dir(root.join("docs/.agents")).expect("nested directory");
+        assert!(scan(owned).is_err(), "a nested directory counts");
+    }
+
+    #[test]
+    fn an_entry_of_the_wrong_type_at_a_fixed_location_is_counted() {
+        for (file, directory) in [(".pi", "AGENTS.md"), (".agents", ".gitignore")] {
+            let root = unique_discovery_root("wrong-type-scan-budget");
+            std::fs::write(root.join(file), "").expect("file");
+            std::fs::create_dir(root.join(directory)).expect("directory");
+            assert!(discover_with_test_filesystem_limit(&root, 2).is_ok());
+            assert!(
+                discover_with_test_filesystem_limit(&root, 1).is_err(),
+                "{file} and {directory}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_refused_even_when_the_scan_budget_is_used_up() {
+        for link in [
+            ".lgtm",
+            ".claude",
+            ".pi",
+            ".agents",
+            "AGENTS.md",
+            ".gitignore",
+            ".agents/rules.json",
+        ] {
+            let root = unique_discovery_root("installed-link");
+            let path = root.join(link);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("parent");
+            std::os::unix::fs::symlink("/lgtm-absent", &path).expect("link");
+            assert!(
+                matches!(
+                    discover_with_test_filesystem_limit(&root, 0),
+                    Err(DiscoveryError::SymlinkRefused { path: refused }) if refused == path
+                ),
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
     fn only_the_fixed_root_locations_are_free_of_the_entry_limit() {
         for file in ["AGENTS.md", ".gitignore"] {
             let root = unique_discovery_root("nested-metadata-budget");
@@ -2110,8 +2202,8 @@ mod tests {
         std::fs::create_dir(root.join("ignored-a")).expect("ignored directory");
         std::fs::create_dir(root.join("ignored-b")).expect("ignored directory");
         assert!(matches!(
-            discover_with_test_filesystem_limit(&root, 2),
-            Err(DiscoveryError::FilesystemEntryLimit { limit: 2 })
+            discover_with_test_filesystem_limit(&root, 1),
+            Err(DiscoveryError::FilesystemEntryLimit { limit: 1 })
         ));
     }
 
@@ -2254,14 +2346,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn filesystem_budget_counts_symlink_before_refusal() {
+    fn a_symlink_is_refused_before_it_is_counted() {
         let root = unique_discovery_root("symlink-budget-boundary");
         let outside = unique_discovery_root("symlink-budget-boundary-outside");
         std::os::unix::fs::symlink(&outside, root.join("linked")).expect("symlink");
 
         assert!(matches!(
             discover_with_test_filesystem_limit(&root, 0),
-            Err(DiscoveryError::FilesystemEntryLimit { limit: 0 })
+            Err(DiscoveryError::SymlinkRefused { .. })
         ));
         assert!(matches!(
             discover(&root),

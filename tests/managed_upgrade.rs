@@ -1733,3 +1733,14 @@ fn a_repeated_settings_key_stops_a_refresh_before_any_write() {
         assert_refresh_aborts(&repo, &home, "duplicate key `a`", file);
     }
 }
+
+#[test]
+fn a_server_file_too_deep_to_wrap_stops_a_refresh_before_any_write() {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(DEFAULT, &home, &repo);
+    repo.write(RULE, OLD_RULE);
+    let nested = format!("{}{}", "[".repeat(125), "]".repeat(125));
+    let flat = format!(r#"{{"mine":{{"command":["mine"],"extensions":[],"deep":{nested}}}}}"#);
+    repo.write(PI_LSP, &flat);
+    assert_refresh_aborts(&repo, &home, PI_LSP, "too deep");
+}

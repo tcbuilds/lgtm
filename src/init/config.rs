@@ -170,7 +170,28 @@ pub(super) fn plan_open_settings(
             reason: format!("serialize settings ({error})"),
         })?;
     check_output_size(path, &bytes)?;
+    check_readable(path, &indexed, &bytes)?;
     Ok(Some(bytes))
+}
+
+/// Refuse output that the next run could not read back. A merge can nest owner
+/// data one level deeper, past the reader's depth limit. Only the parse of the
+/// indexed form enforces that limit, and it cannot trip over a large number;
+/// the scan of the restored form covers the owner's numbers.
+pub(super) fn check_readable(
+    path: &Path,
+    indexed: &[u8],
+    restored: &[u8],
+) -> Result<(), InitError> {
+    serde_json::from_slice::<Value>(indexed)
+        .and_then(|_| serde_json::from_slice::<IgnoredAny>(restored))
+        .map(|_| ())
+        .map_err(|error| InitError::UnwritableTarget {
+            path: path.to_path_buf(),
+            reason: format!(
+                "the merged JSON nests too deeply or is not valid, so it could not be read back ({error})"
+            ),
+        })
 }
 
 /// Put the original numbers back, compactly if the next run could not read the

@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 
 mod common;
-use common::{TempRepo, bounded_output, update_current};
+use common::{TempRepo, bounded_output, bounded_output_with_stdin, update_current};
 
 const REGISTRY: &str = ".local/state/lgtm/pi-installations";
 const EXTENSION: &str = ".pi/extensions/lgtm.ts";
@@ -725,12 +725,6 @@ fn a_default_project_refreshes_alike_from_its_root_a_nested_directory_and_outsid
 
 /// Start a verified Pi session, which registers the project's extension again.
 fn start_pi_session(fixture: &Fixture) {
-    use std::io::Write;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-
-    const SESSION_START_DEADLINE: Duration = Duration::from_secs(30);
-
     let extension = fixture.repo.read(EXTENSION);
     let constant = |name: &str| -> String {
         let prefix = format!("const {name} = ");
@@ -772,32 +766,12 @@ fn start_pi_session(fixture: &Fixture) {
             command.env_remove(name);
         }
     }
-    let mut child = command
+    command
         .args(["hook", "session-start", "--adapter", "pi"])
         .current_dir(fixture.repo.path())
-        .env("HOME", fixture.home.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .expect("session start runs");
-    let mut stdin = child.stdin.take().expect("hook stdin");
-    stdin
-        .write_all(payload.to_string().as_bytes())
-        .expect("hook payload");
-    drop(stdin);
-    let deadline = Instant::now() + SESSION_START_DEADLINE;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("session start status") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill().expect("stop session start");
-            child.wait().expect("reap session start");
-            panic!("session start exceeded {SESSION_START_DEADLINE:?}");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    assert!(status.success(), "session start failed: {status}");
+        .env("HOME", fixture.home.path());
+    let output = bounded_output_with_stdin(&mut command, payload.to_string().as_bytes());
+    assert!(output.status.success(), "session start failed: {output:?}");
 }
 
 #[test]

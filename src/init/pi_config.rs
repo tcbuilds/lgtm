@@ -8,6 +8,8 @@ const PI_SETTINGS_TEMPLATE: &str = include_str!("../../templates/pi/settings.jso
 
 type ValidatedPiObject = Option<Map<String, Value>>;
 
+/// Read and check a settings file, exactly as a merge would, without planning
+/// one. See [`original_value`] for its numbers.
 pub(super) fn validate_settings(path: &Path) -> Result<ValidatedPiObject, InitError> {
     check_settings(path, read_object(path)?)
 }
@@ -38,7 +40,7 @@ pub(super) fn plan_lsp(path: &Path) -> Result<Option<Vec<u8>>, InitError> {
         if let Some(object) = &existing {
             let timeout = object
                 .get("timeout")
-                .map(|timeout| original_scalar(timeout, numbers));
+                .map(|timeout| original_value(timeout, numbers));
             check_lsp(path, object, timeout.as_ref())?;
         }
         let required =
@@ -50,18 +52,31 @@ pub(super) fn plan_lsp(path: &Path) -> Result<Option<Vec<u8>>, InitError> {
     })
 }
 
-/// The value the owner wrote for an indexed scalar. A number that cannot be
-/// represented becomes null, which no numeric check accepts.
-fn original_scalar(indexed: &Value, numbers: &[&[u8]]) -> Value {
-    if !indexed.is_number() {
-        return indexed.clone();
+/// The value the owner wrote for an indexed one. A number that cannot be
+/// represented becomes null, which no numeric check accepts. The reader's depth
+/// limit bounds the recursion.
+fn original_value(indexed: &Value, numbers: &[&[u8]]) -> Value {
+    match indexed {
+        Value::Number(index) => index
+            .as_u64()
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| numbers.get(index))
+            .and_then(|token| serde_json::from_slice(token).ok())
+            .unwrap_or(Value::Null),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| original_value(item, numbers))
+            .collect(),
+        Value::Object(object) => Value::Object(original_object(object, numbers)),
+        Value::Null | Value::Bool(_) | Value::String(_) => indexed.clone(),
     }
+}
+
+fn original_object(indexed: &Map<String, Value>, numbers: &[&[u8]]) -> Map<String, Value> {
     indexed
-        .as_u64()
-        .and_then(|index| usize::try_from(index).ok())
-        .and_then(|index| numbers.get(index))
-        .and_then(|token| serde_json::from_slice(token).ok())
-        .unwrap_or(Value::Null)
+        .iter()
+        .map(|(key, value)| (key.clone(), original_value(value, numbers)))
+        .collect()
 }
 
 fn check_settings(path: &Path, object: ValidatedPiObject) -> Result<ValidatedPiObject, InitError> {
@@ -428,21 +443,15 @@ fn routes_markdown(servers: &Map<String, Value>) -> bool {
         })
 }
 
+/// Read an object through the same checked reader as a merge, so that a repeated
+/// key is refused and an owner's number of any size is accepted.
 fn read_object(path: &Path) -> Result<ValidatedPiObject, InitError> {
-    let contents = match read_if_exists(path)? {
-        None => return Ok(None),
-        Some(contents) if contents.trim().is_empty() => return Ok(None),
-        Some(contents) => contents,
-    };
-    let value: Value =
-        serde_json::from_str(&contents).map_err(|error| InitError::MalformedPiConfig {
-            path: path.to_path_buf(),
-            reason: error.to_string(),
-        })?;
-    let Value::Object(object) = value else {
-        return malformed(path, "root must be a JSON object");
-    };
-    Ok(Some(object))
+    let mut object = None;
+    plan_open_settings(path, SettingsOwner::Pi, |existing, numbers| {
+        object = existing.map(|existing| original_object(&existing, numbers));
+        Ok(None)
+    })?;
+    Ok(object)
 }
 
 fn validate_timeout(path: &Path, timeout: Option<&Value>) -> Result<(), InitError> {

@@ -1,4 +1,4 @@
-use super::config::{SettingsOwner, plan_open_settings};
+use super::config::{SettingsOwner, index_json, plan_open_settings};
 use super::fs::{BatchWrite, Commit, Mode, commit_batch, preflight_dir_target};
 use super::pi_installations::{PreparedRegistration, RegistrationScope, prepare_registration};
 use super::*;
@@ -253,9 +253,10 @@ fn plan_policy(
     ])
 }
 
-/// Check only the shape: init neither runs nor reinterprets an old policy.
+/// Check only the shape: init neither runs nor reinterprets an old policy, so
+/// its numbers need not fit a native type.
 fn validate_execpolicy(path: &Path, contents: &str) -> Result<(), InitError> {
-    let reason = match serde_json::from_str::<serde_json::Value>(contents) {
+    let reason = match index_json(contents, &mut Vec::new()) {
         Ok(serde_json::Value::Object(_)) => return Ok(()),
         Ok(_) => "the root is not a JSON object".to_string(),
         Err(error) => error.to_string(),

@@ -1127,3 +1127,22 @@ fn global_init_keeps_owner_numbers_in_the_settings_it_merges() {
         home.write(file, &settled);
     }
 }
+
+#[test]
+fn a_global_extension_collision_checks_personal_pi_settings_without_converting_them() {
+    const SETTINGS: &str = ".pi/agent/settings.json";
+    let extension = "export default function owner() {}\n";
+    let home = TempRepo::new();
+    home.write(PI_EXTENSION, extension);
+    let cwd = caller_repository();
+    home.write(SETTINGS, r#"{"packages": {}, "\u0070ackages": []}"#);
+    assert_refused(&home, &cwd, SETTINGS, "duplicate key `packages`");
+
+    let owner = r#"{"custom": 1e400}"#;
+    home.write(SETTINGS, owner);
+    for args in [&["init", "-g", "--dry-run"][..], &["init", "-g"]] {
+        succeed(cwd.path(), home.path(), args);
+        assert_eq!(home.read(SETTINGS), owner, "{args:?}");
+        assert_eq!(home.read(PI_EXTENSION), extension, "{args:?}");
+    }
+}

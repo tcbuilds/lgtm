@@ -71,9 +71,18 @@ these instead; each also excludes the second copy:
 - `lgtm init` for all project surfaces;
 - `lgtm init --rules-only` for guidance only.
 
-Or add `standards.md` to `exclude` in every entry for that directory first. If
-LGTM cannot read the manifest safely, Pi init continues with a note and leaves
-the file alone.
+Or add `standards.md` to `exclude` in every entry for that directory first.
+
+If the manifest is malformed, unreadable, or not a regular file, Pi init
+continues with a note and leaves the file alone. A symlink, either
+`.agents/rules.json` itself or `.agents`, depends on the command. LGTM never
+follows it:
+
+- `lgtm init --agent pi`, with or without `--dry-run`, first searches the
+  repository for workspaces. That search stops at any symlink it meets, so the
+  command fails before it reaches the manifest check and writes nothing.
+- `lgtm init --agent pi --rules-only` does not search the repository. It
+  continues with the same note and leaves the link alone.
 
 LGTM never removes an exclusion. If you delete the block from `AGENTS.md`, also
 remove `standards.md` from `exclude`, or Antigravity gets no always-on standards.

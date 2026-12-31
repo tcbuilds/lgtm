@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::de::Error;
 use serde_json::{Map, Value, json};
 
-use super::config::{index_json, replace_numbers};
+use super::config::{check_readable, index_json, replace_numbers};
 use super::fs::{preflight_file_targets, preflight_targets, read_if_exists};
 use super::{InitError, MAX_READ_BYTES};
 
@@ -467,9 +467,8 @@ fn render(target: &Path, manifest: &Value, numbers: &[&[u8]]) -> Result<Vec<u8>,
         path: target.to_path_buf(),
         reason: format!("serialize Antigravity manifest ({error})"),
     };
-    let mut bytes = serde_json::to_vec_pretty(manifest)
-        .and_then(|bytes| restore_numbers(&bytes, numbers))
-        .map_err(serialize_error)?;
+    let indexed = serde_json::to_vec_pretty(manifest).map_err(serialize_error)?;
+    let mut bytes = restore_numbers(&indexed, numbers).map_err(serialize_error)?;
     bytes.push(b'\n');
     if bytes.len() as u64 > MAX_READ_BYTES {
         bytes = serde_json::to_vec(manifest)
@@ -483,6 +482,7 @@ fn render(target: &Path, manifest: &Value, numbers: &[&[u8]]) -> Result<Vec<u8>,
             max_bytes: MAX_READ_BYTES,
         });
     }
+    check_readable(target, &indexed, &bytes)?;
     Ok(bytes)
 }
 

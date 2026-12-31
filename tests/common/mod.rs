@@ -27,20 +27,35 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// The most output kept from each stream.
 const MAX_CAPTURE_BYTES: u64 = 1024 * 1024;
 
-/// Run a noninteractive command that starts no descendants, and return its
-/// output whatever its status. A child that stalls or floods a stream is killed
-/// and reaped, and the test fails.
+/// Run a noninteractive command, and return its output whatever its status. A
+/// child that stalls or floods a stream is killed and reaped, and the test
+/// fails; its own descendants are not killed, but cannot hold the test up.
 ///
 /// The streams go to regular files, which cannot fill up as a pipe can. They are
 /// outside the project and HOME that a test compares.
 #[track_caller]
 pub fn bounded_output(command: &mut Command) -> Output {
+    run_bounded(command, Stdio::null(), &TempRepo::new())
+}
+
+/// [`bounded_output`] for a command that reads `stdin_bytes`. They are staged in
+/// a file first, so a child that never reads them cannot block this process.
+#[track_caller]
+pub fn bounded_output_with_stdin(command: &mut Command, stdin_bytes: &[u8]) -> Output {
     let captures = TempRepo::new();
+    let path = captures.path().join("stdin");
+    std::fs::write(&path, stdin_bytes).expect("stdin file should be writable");
+    let stdin = File::open(&path).expect("stdin file should open");
+    run_bounded(command, Stdio::from(stdin), &captures)
+}
+
+#[track_caller]
+fn run_bounded(command: &mut Command, stdin: Stdio, captures: &TempRepo) -> Output {
     let [stdout, stderr] = ["stdout", "stderr"].map(|name| captures.path().join(name));
     let create = |path: &Path| File::create(path).expect("capture file should be creatable");
     let program = command.get_program().to_string_lossy().into_owned();
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(create(&stdout))
         .stderr(create(&stderr))
         .spawn()
@@ -103,33 +118,19 @@ fn read_capture(program: &str, capture: &Path) -> Vec<u8> {
 /// Run `lgtm update` pinned to the running version. It takes the no-download
 /// branch, which still re-executes this binary's `refresh` from `cwd`.
 pub fn update_current(home: &Path, cwd: &Path) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .args([
-            "update",
-            "--version",
-            concat!("v", env!("CARGO_PKG_VERSION")),
-        ])
-        .current_dir(cwd)
-        .env("HOME", home)
-        .env_remove("PI_CODING_AGENT_DIR")
-        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("update starts");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = child.try_wait().expect("update status") {
-            assert!(status.success(), "update failed: {status:?}");
-            return;
-        }
-        if Instant::now() >= deadline {
-            child.kill().expect("terminate stalled update");
-            child.wait().expect("reap stalled update");
-            panic!("update exceeded its sixty-second deadline");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let output = bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args([
+                "update",
+                "--version",
+                concat!("v", env!("CARGO_PKG_VERSION")),
+            ])
+            .current_dir(cwd)
+            .env("HOME", home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS"),
+    );
+    assert!(output.status.success(), "update failed: {output:?}");
 }
 
 /// Monotonic counter making concurrent temp directory names unique.

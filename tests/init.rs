@@ -3614,7 +3614,8 @@ fn a_linked_rule_backup_is_refused_without_following_it() {
 #[test]
 fn an_unreadable_compatibility_policy_stops_only_the_new_full_selections() {
     const POLICY: &str = ".lgtm/execpolicy.json";
-    for contents in ["{", "[]", "legacy text\n"] {
+    let repeated = r#"{"custom":1,"\u0063ustom":2}"#;
+    for contents in ["{", "[]", "legacy text\n", repeated] {
         for (agent, is_rejected) in [
             (None, true),
             (Some("antigravity"), true),
@@ -4272,4 +4273,183 @@ fn a_long_settings_number_counts_in_full_towards_the_size_cap() {
     assert!(written.contains(&number), "the number changed");
     project.succeed(CLAUDE);
     assert!(project.repo.read(CLAUDE_SETTINGS) == written, "second init");
+}
+
+#[test]
+fn a_foreign_pi_extension_does_not_loosen_the_check_of_its_settings() {
+    for selection in [DEFAULT, PI] {
+        let project = Project::new();
+        project.repo.write(PROJECT_EXTENSION, "export {};\n");
+        for (file, contents, key) in [
+            (
+                PI_SETTINGS,
+                r#"{"packages": {}, "\u0070ackages": []}"#,
+                "packages",
+            ),
+            (PI_LSP, r#"{"servers": [], "\u0073ervers": {}}"#, "servers"),
+        ] {
+            project.repo.write(file, contents);
+            project.assert_refused(selection, file, &format!("duplicate key `{key}`"));
+            fs::remove_file(project.repo.path().join(file)).expect("remove");
+        }
+        for timeout in ["0", "1e400"] {
+            let contents = format!(r#"{{"custom":7,"servers":{{}},"timeout":{timeout}}}"#);
+            project.repo.write(PI_LSP, &contents);
+            project.assert_refused(selection, PI_LSP, "timeout must be a positive number");
+        }
+
+        let settings = r#"{"custom": 1e400}"#;
+        // The first number has index zero, which is not a valid timeout itself.
+        let servers = r#"{"timeout": 1.25, "servers": {}, "custom": 1e400}"#;
+        project.repo.write(PI_SETTINGS, settings);
+        project.repo.write(PI_LSP, servers);
+        for args in [&[selection, &["--dry-run"]].concat()[..], selection] {
+            project.succeed(args);
+            assert_eq!(project.repo.read(PI_SETTINGS), settings, "{args:?}");
+            assert_eq!(project.repo.read(PI_LSP), servers, "{args:?}");
+        }
+        assert_eq!(project.repo.read(PROJECT_EXTENSION), "export {};\n");
+    }
+}
+
+#[test]
+fn a_policy_number_that_no_native_type_holds_is_accepted_and_kept() {
+    let policy = r#"{"custom": 1e400}"#;
+    for selection in [DEFAULT, ANTIGRAVITY] {
+        let project = Project::new();
+        project.repo.write(".lgtm/execpolicy.json", policy);
+        for args in [&[selection, &["--dry-run"]].concat()[..], selection] {
+            project.succeed(args);
+            assert_eq!(project.repo.read(".lgtm/execpolicy.json"), policy);
+        }
+    }
+}
+
+#[test]
+fn init_never_uses_up_its_own_filesystem_scan_budget() {
+    const SCAN_LIMIT: usize = 65_536;
+    let project = Project::new();
+    project.repo.write(".gitignore", "*\n");
+    // `.git` takes the other place.
+    for index in 1..SCAN_LIMIT {
+        let path = project.repo.path().join(format!("owner-{index}"));
+        fs::write(path, "").expect("ignored file");
+    }
+    project.succeed(DEFAULT);
+
+    let before = project.snapshots();
+    let preview = project.succeed(&["init", "--dry-run"]);
+    assert!(preview.contains("files: already up to date"), "{preview}");
+    project.succeed(DEFAULT);
+    project.assert_untouched(&before, "repeat at the limit");
+
+    project.repo.write("owner-extra", "");
+    let before = project.snapshots();
+    for args in [DEFAULT, &["init", "--dry-run"]] {
+        let output = project.run(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        let reason = "discovery exceeded 65536 filesystem scan entries";
+        assert!(stderr.contains(reason), "{args:?}: {stderr}");
+    }
+    project.assert_untouched(&before, "over the limit");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_at_any_uncounted_location_is_still_refused() {
+    for link in [
+        ".lgtm",
+        ".claude",
+        ".pi",
+        ".agents",
+        "AGENTS.md",
+        ".gitignore",
+        BRIDGE,
+    ] {
+        let project = Project::new();
+        let owner = TempRepo::new();
+        owner.write("directory/rules.json", "{}");
+        owner.write("file", "{}");
+        let is_file = link.ends_with(".md") || link.ends_with("ignore") || link == BRIDGE;
+        let target = owner
+            .path()
+            .join(if is_file { "file" } else { "directory" });
+        let path = project.repo.path().join(link);
+        fs::create_dir_all(path.parent().expect("parent")).expect("link parent");
+        std::os::unix::fs::symlink(target, path).expect("link");
+        let before = project.snapshots();
+        let owner_before = snapshot(owner.path());
+        for args in [DEFAULT, &["init", "--dry-run"]] {
+            let output = project.run(args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{link}: {stderr}");
+            assert!(stderr.contains("symlink"), "{link}: {stderr}");
+            assert!(stderr.contains(link), "{link}: {stderr}");
+            project.assert_untouched(&before, link);
+            assert_same(&owner_before, &snapshot(owner.path()), link);
+        }
+    }
+}
+
+#[test]
+fn a_server_file_is_wrapped_only_if_the_next_run_can_read_the_result() {
+    // Two objects surround the arrays, and the wrapper adds a third. The JSON
+    // reader accepts 127 containers.
+    let flat = |arrays: usize| {
+        let nested = format!("{}1e400{}", "[".repeat(arrays), "]".repeat(arrays));
+        format!(r#"{{"mine":{{"command":["mine"],"deep":{nested},"extensions":[".mine"]}}}}"#)
+    };
+    let project = Project::new();
+    project.repo.write(PI_LSP, &flat(125));
+    project.assert_refused(DEFAULT, PI_LSP, "nests too deeply");
+
+    project.repo.write(PI_LSP, &flat(124));
+    project.succeed(DEFAULT);
+    let wrapped = project.repo.read(PI_LSP);
+    let expected = format!(r#"{{"servers":{},"timeout":30000}}"#, flat(124));
+    assert_eq!(without_whitespace(&wrapped), expected);
+    let before = project.snapshots();
+    project.succeed(DEFAULT);
+    project.assert_untouched(&before, "second init");
+}
+
+#[test]
+fn the_installed_manifest_takes_no_place_among_the_agent_files_inspected() {
+    const INSPECTED: usize = 256;
+    let worker = |project: &Project| {
+        project.repo.read_json(PI_SETTINGS)["subagents"]["agentOverrides"]["worker"].clone()
+    };
+    let fresh = Project::new();
+    fresh.succeed(DEFAULT);
+    let inherit = json!({"tools": "inherit"});
+    assert_eq!(worker(&fresh), inherit);
+
+    let with_owner_files = |count: usize, guided: bool| {
+        let project = Project::new();
+        if guided {
+            project.succeed(&["init", "--rules-only"]);
+            assert!(project.repo.exists(BRIDGE));
+        }
+        for index in 0..count {
+            project
+                .repo
+                .write(&format!(".agents/owner-{index}.txt"), "");
+        }
+        project
+    };
+    for guided in [true, false] {
+        let full = with_owner_files(INSPECTED, guided);
+        full.succeed(DEFAULT);
+        assert_eq!(full.repo.read(PI_SETTINGS), fresh.repo.read(PI_SETTINGS));
+
+        let over = with_owner_files(INSPECTED + 1, guided);
+        over.succeed(DEFAULT);
+        assert_eq!(worker(&over), Value::Null, "guided: {guided}");
+
+        let owned = with_owner_files(1, guided);
+        owned.repo.write(".agents/worker.md", "Mine\n");
+        owned.succeed(DEFAULT);
+        assert_eq!(worker(&owned), Value::Null, "guided: {guided}");
+    }
 }
