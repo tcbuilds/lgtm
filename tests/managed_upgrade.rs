@@ -1,10 +1,12 @@
 //! Upgrade all installed managed output while preserving owner policy and opt-outs.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 mod common;
 use common::{TempRepo, update_current};
@@ -248,8 +250,6 @@ fn global_refresh_updates_rules_and_both_hook_formats_without_reenabling_pi() {
 
 #[test]
 fn codex_refresh_updates_guidance_and_retires_owned_rules_but_preserves_edits() {
-    use sha2::{Digest, Sha256};
-
     let home = TempRepo::new();
     let repo = TempRepo::new();
     init(&repo, home.path(), "codex", false);
@@ -688,4 +688,649 @@ fn update_retires_legacy_write_denies_in_registered_project_and_global_settings(
 
     assert_legacy_write_denies_retired(&project, &project_deny);
     assert_legacy_write_denies_retired(&global, &global_deny);
+}
+
+const BRIDGE: &str = ".agents/rules.json";
+const GLOBAL_BRIDGE: &str = ".gemini/config/rules.json";
+const EXTENSION: &str = ".pi/extensions/lgtm.ts";
+const EXTENSION_BACKUP: &str = ".pi/extensions/lgtm.ts.bak";
+const RULE: &str = ".claude/rules/rust.md";
+const OLD_RULE: &str = "old shipped rule\n";
+const REGISTRY: &str = ".local/state/lgtm/pi-installations";
+const GUIDANCE_START: &str = "<!-- lgtm-pi-guidance:start -->";
+const GUIDANCE_END: &str = "<!-- lgtm-pi-guidance:end -->";
+/// Command-line arguments, or paths relative to a project.
+type Words<'a> = &'a [&'a str];
+
+const DEFAULT: &[&str] = &["init"];
+const DEFAULT_RULES_ONLY: &[&str] = &["init", "--rules-only"];
+const CLAUDE: &[&str] = &["init", "--agent", "claude"];
+const PI: &[&str] = &["init", "--agent", "pi"];
+const ANTIGRAVITY: &[&str] = &["init", "--agent", "antigravity"];
+const ANTIGRAVITY_RULES_ONLY: &[&str] = &["init", "--agent", "antigravity", "--rules-only"];
+
+fn run(args: &[&str], home: &TempRepo, cwd: &TempRepo) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args(args)
+        .current_dir(cwd.path())
+        .env("HOME", home.path())
+        .env_remove("LGTM_HOOK_BINARY")
+        .env_remove("PI_CODING_AGENT_DIR")
+        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
+        .output()
+        .expect("lgtm runs")
+}
+
+#[track_caller]
+fn succeed(args: &[&str], home: &TempRepo, cwd: &TempRepo) {
+    let output = run(args, home, cwd);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+}
+
+/// Permissions and bytes of every path below a root; a link holds its target.
+type Snapshot = BTreeMap<PathBuf, (fs::Permissions, Option<Vec<u8>>)>;
+
+fn snapshot(root: &TempRepo) -> Snapshot {
+    let mut entries = Snapshot::new();
+    let mut pending = vec![root.path().to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = fs::symlink_metadata(&path).expect("snapshot metadata");
+        let contents = if metadata.is_symlink() {
+            let target = fs::read_link(&path).expect("snapshot link");
+            Some(target.into_os_string().into_encoded_bytes())
+        } else if metadata.is_dir() {
+            for entry in fs::read_dir(&path).expect("snapshot directory") {
+                pending.push(entry.expect("snapshot entry").path());
+            }
+            None
+        } else {
+            Some(fs::read(&path).expect("snapshot file"))
+        };
+        let relative = path.strip_prefix(root.path()).expect("path below root");
+        entries.insert(relative.to_path_buf(), (metadata.permissions(), contents));
+    }
+    entries
+}
+
+/// Paths that differ between two snapshots, other than directories.
+fn changed(before: &Snapshot, after: &Snapshot) -> BTreeSet<String> {
+    before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .filter(|path| {
+            [before, after].iter().any(|side| {
+                side.get(*path)
+                    .is_some_and(|(_, contents)| contents.is_some())
+            })
+        })
+        .map(|path| path.to_str().expect("UTF-8 path").to_string())
+        .collect()
+}
+
+/// A refresh must fail, name `culprit`, and change nothing in either root.
+#[track_caller]
+fn assert_refresh_aborts(repo: &TempRepo, home: &TempRepo, culprit: &str, context: &str) {
+    let before = [snapshot(repo), snapshot(home)];
+    let output = run(&["refresh"], home, home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{context}: {output:?}");
+    assert!(stderr.contains(culprit), "{context}: {stderr}");
+    let after = [snapshot(repo), snapshot(home)];
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(changed(before, after), BTreeSet::new(), "{context}");
+        assert!(before == after, "{context}: directories changed");
+    }
+}
+
+/// A second refresh must change nothing in either root.
+#[track_caller]
+fn assert_refresh_is_settled(repo: &TempRepo, home: &TempRepo, context: &str) {
+    let before = [snapshot(repo), snapshot(home)];
+    refresh(home.path());
+    let after = [snapshot(repo), snapshot(home)];
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(changed(before, after), BTreeSet::new(), "{context}");
+    }
+}
+
+fn rule_backup(relative: &str, contents: &[u8]) -> String {
+    format!("{relative}.{:x}.bak", Sha256::digest(contents))
+}
+
+fn strings(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|path| path.to_string()).collect()
+}
+
+fn owner_bridge() -> Value {
+    json!({
+        "custom": {"keep": [2, 1]},
+        "inherits": [{"path": "../shared/rules.json"}],
+        "entries": [
+            {"path": "docs/owner", "include_only": ["z.md", "a.md"]},
+            {"path": ".claude/rules", "exclude": ["owner.md", "standards.md"]},
+            {"path": "docs/owner", "include_only": ["z.md", "a.md"]},
+        ],
+    })
+}
+
+/// `owner_bridge` with the one LGTM entry it lacks.
+fn repaired_bridge() -> Value {
+    let mut bridge = owner_bridge();
+    let entries = bridge["entries"].as_array_mut().expect("entries");
+    entries.push(json!({"path": ".claude/rules/patterns"}));
+    bridge
+}
+
+fn stale_extension(current: &str) -> String {
+    let digest = current
+        .lines()
+        .find(|line| line.starts_with("const BINARY_DIGEST = "))
+        .expect("binary digest");
+    let old = format!("const BINARY_DIGEST = \"{}\";", "0".repeat(64));
+    current.replace(digest, &old)
+}
+
+/// Give a project an outdated copy of every file that some selection manages,
+/// whether or not its own selection does. An owner's extension is kept.
+fn plant_outdated_files(repo: &TempRepo) {
+    let donor = TempRepo::new();
+    succeed(DEFAULT, &donor, &donor);
+    let settings = donor.path().join(".claude/settings.json");
+    let outdated = corrupt_matcher_preserving_owner_settings(&settings);
+    repo.write(".claude/settings.json", &outdated);
+    repo.write(RULE, OLD_RULE);
+    repo.write(".pi/settings.json", r#"{"theme":"dark"}"#);
+    repo.write(BRIDGE, &owner_bridge().to_string());
+    let block = donor
+        .read("AGENTS.md")
+        .replace("# Engineering Standards", "# Old Managed Standards");
+    repo.write(
+        "AGENTS.md",
+        &format!("Owner prefix\n{block}\nOwner suffix\n"),
+    );
+    if !repo.exists(EXTENSION) || repo.read(EXTENSION).contains("lgtm-pi-extension") {
+        repo.write(EXTENSION, &stale_extension(&donor.read(EXTENSION)));
+    }
+}
+
+fn assert_planted_files_refreshed(repo: &TempRepo, refreshed: &BTreeSet<String>, context: &str) {
+    if refreshed.contains(RULE) {
+        assert_eq!(
+            repo.read(RULE),
+            include_str!("../templates/claude-rules/rules/rust.md"),
+            "{context}"
+        );
+        let backup = rule_backup(RULE, OLD_RULE.as_bytes());
+        assert_eq!(repo.read(&backup), OLD_RULE, "{context}");
+    }
+    if refreshed.contains(BRIDGE) {
+        assert_eq!(repo.read_json(BRIDGE), repaired_bridge(), "{context}");
+    }
+    if refreshed.contains("AGENTS.md") {
+        let guidance = repo.read("AGENTS.md");
+        assert!(guidance.starts_with("Owner prefix\n"), "{context}");
+        assert!(guidance.ends_with("Owner suffix\n"), "{context}");
+        assert!(!guidance.contains("# Old Managed Standards"), "{context}");
+    }
+    if refreshed.contains(".claude/settings.json") {
+        let settings = repo.path().join(".claude/settings.json");
+        assert_hooks_refreshed_without_restoring_disabled_event(&settings);
+    }
+    if refreshed.contains(".pi/settings.json") {
+        let settings = repo.read_json(".pi/settings.json");
+        assert_eq!(settings["theme"], "dark", "{context}");
+        assert!(settings["packages"].is_array(), "{context}");
+    }
+}
+
+/// Install each selection, plant outdated files, and refresh from outside. The
+/// exact set of changed files shows what the recorded scope includes and omits.
+#[track_caller]
+fn assert_refresh_scope(repo: &TempRepo, home: &TempRepo, files: &[&str], context: &str) {
+    plant_outdated_files(repo);
+    let before = snapshot(repo);
+    refresh(home.path());
+    let refreshed = changed(&before, &snapshot(repo));
+    let mut expected = strings(files);
+    if expected.contains(RULE) {
+        expected.insert(rule_backup(RULE, OLD_RULE.as_bytes()));
+    }
+    assert_eq!(refreshed, expected, "{context}");
+    assert_planted_files_refreshed(repo, &refreshed, context);
+    assert_refresh_is_settled(repo, home, context);
+}
+
+#[test]
+fn refresh_maintains_exactly_the_recorded_selection() {
+    let cases: [(&[&str], &[&str]); 4] = [
+        (
+            DEFAULT,
+            &[
+                RULE,
+                BRIDGE,
+                "AGENTS.md",
+                ".claude/settings.json",
+                ".pi/settings.json",
+                EXTENSION,
+                EXTENSION_BACKUP,
+            ],
+        ),
+        (DEFAULT_RULES_ONLY, &[RULE, BRIDGE, "AGENTS.md"]),
+        (ANTIGRAVITY, &[RULE, BRIDGE]),
+        (ANTIGRAVITY_RULES_ONLY, &[RULE, BRIDGE]),
+    ];
+    for (selection, files) in cases {
+        let [home, repo] = [TempRepo::new(), TempRepo::new()];
+        succeed(selection, &home, &repo);
+        assert_refresh_scope(&repo, &home, files, &format!("{selection:?}"));
+    }
+}
+
+#[test]
+fn refresh_beside_a_foreign_pi_extension_keeps_pi_files_as_they_are() {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    let extension = "export default function owner() {}\n";
+    repo.write(EXTENSION, extension);
+    succeed(DEFAULT, &home, &repo);
+
+    let files = [RULE, BRIDGE, "AGENTS.md", ".claude/settings.json"];
+    assert_refresh_scope(&repo, &home, &files, "foreign extension");
+
+    assert_eq!(repo.read(EXTENSION), extension);
+    assert_eq!(repo.read(".pi/settings.json"), r#"{"theme":"dark"}"#);
+}
+
+#[test]
+fn a_rules_only_refresh_creates_no_file_that_its_project_lacks() {
+    for selection in [DEFAULT_RULES_ONLY, ANTIGRAVITY_RULES_ONLY] {
+        let [home, repo] = [TempRepo::new(), TempRepo::new()];
+        succeed(selection, &home, &repo);
+        repo.write(RULE, OLD_RULE);
+        let before = snapshot(&repo);
+
+        refresh(home.path());
+
+        let backup = rule_backup(RULE, OLD_RULE.as_bytes());
+        assert_eq!(
+            changed(&before, &snapshot(&repo)),
+            strings(&[RULE, &backup]),
+            "{selection:?}"
+        );
+    }
+}
+
+fn record_paths(home: &TempRepo) -> Vec<PathBuf> {
+    fs::read_dir(home.path().join(REGISTRY))
+        .expect("registry")
+        .map(|entry| entry.expect("record").path())
+        .collect()
+}
+
+fn read_record(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).expect("record")).expect("record JSON")
+}
+
+/// Replace the only record by one written before `managed` existed, which was
+/// keyed by its target alone.
+fn make_record_extension_only(home: &TempRepo) {
+    let paths = record_paths(home);
+    assert_eq!(paths.len(), 1);
+    let mut record = read_record(&paths[0]);
+    record.as_object_mut().expect("record").remove("managed");
+    let target = record["target"].as_str().expect("target");
+    let name = format!("{:x}.json", Sha256::digest(target.as_bytes()));
+    fs::remove_file(&paths[0]).expect("replace record");
+    home.write(&format!("{REGISTRY}/{name}"), &record.to_string());
+}
+
+#[test]
+fn records_from_before_the_bridge_never_adopt_an_owner_manifest() {
+    let claude = [RULE, ".claude/settings.json"];
+    let pi = [
+        RULE,
+        "AGENTS.md",
+        ".pi/settings.json",
+        EXTENSION,
+        EXTENSION_BACKUP,
+    ];
+    let overlapping = [&claude[..], &pi].concat();
+    // An explicit Claude or Pi init still records exactly what v0.17.0 did.
+    let cases: [(&str, &[Words], Words); 3] = [
+        ("claude", &[CLAUDE], &claude),
+        ("pi", &[PI], &pi),
+        ("claude and pi", &[CLAUDE, PI], &overlapping),
+    ];
+    for (context, selections, files) in cases {
+        let [home, repo] = [TempRepo::new(), TempRepo::new()];
+        for selection in selections {
+            succeed(selection, &home, &repo);
+        }
+        let records = record_paths(&home);
+        assert_eq!(records.len(), selections.len(), "{context}");
+        for record in &records {
+            assert!(!is_enrolled(&read_record(record), BRIDGE), "{context}");
+        }
+
+        assert_refresh_scope(&repo, &home, files, context);
+
+        assert_eq!(repo.read_json(BRIDGE), owner_bridge(), "{context}");
+        for record in record_paths(&home) {
+            assert!(!is_enrolled(&read_record(&record), BRIDGE), "{context}");
+        }
+    }
+
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(PI, &home, &repo);
+    make_record_extension_only(&home);
+    let files = [EXTENSION, EXTENSION_BACKUP];
+    assert_refresh_scope(&repo, &home, &files, "extension only");
+}
+
+/// Whether a record's guidance names the fixed manifest below its own root.
+fn is_enrolled(record: &Value, relative: &str) -> bool {
+    let managed = &record["managed"];
+    let root = Path::new(managed["root"].as_str().expect("root"));
+    let guidance = managed["guidance"].as_array().expect("guidance");
+    guidance.contains(&json!(root.join(relative)))
+}
+
+#[test]
+fn a_deleted_bridge_stays_deleted_until_the_owner_restores_it() {
+    for selection in [
+        DEFAULT,
+        DEFAULT_RULES_ONLY,
+        ANTIGRAVITY,
+        ANTIGRAVITY_RULES_ONLY,
+    ] {
+        let context = format!("{selection:?}");
+        let [home, repo] = [TempRepo::new(), TempRepo::new()];
+        succeed(selection, &home, &repo);
+        fs::remove_file(repo.path().join(BRIDGE)).expect("opt out");
+        repo.write(RULE, OLD_RULE);
+
+        refresh(home.path());
+        assert_ne!(repo.read(RULE), OLD_RULE, "{context}: other files refresh");
+        assert!(!repo.exists(BRIDGE), "{context}");
+        assert_refresh_is_settled(&repo, &home, &context);
+
+        repo.write(BRIDGE, &owner_bridge().to_string());
+        refresh(home.path());
+        assert_eq!(repo.read_json(BRIDGE), repaired_bridge(), "{context}");
+    }
+}
+
+#[test]
+fn a_removed_root_entry_stays_removed_and_keeps_the_standards_exclusion() {
+    for selection in [DEFAULT, DEFAULT_RULES_ONLY] {
+        for owner_text in [None, Some("# House rules\n")] {
+            let context = format!("{selection:?} with {owner_text:?}");
+            let [home, repo] = [TempRepo::new(), TempRepo::new()];
+            succeed(selection, &home, &repo);
+            match owner_text {
+                None => fs::remove_file(repo.path().join("AGENTS.md")).expect("opt out"),
+                Some(text) => repo.write("AGENTS.md", text),
+            }
+            repo.write(BRIDGE, &owner_bridge().to_string());
+            repo.write(RULE, OLD_RULE);
+
+            refresh(home.path());
+
+            assert_ne!(repo.read(RULE), OLD_RULE, "{context}");
+            assert_eq!(repo.read_json(BRIDGE), repaired_bridge(), "{context}");
+            let remaining = fs::read_to_string(repo.path().join("AGENTS.md")).ok();
+            assert_eq!(remaining.as_deref(), owner_text, "{context}");
+            assert_refresh_is_settled(&repo, &home, &context);
+        }
+    }
+}
+
+#[test]
+fn an_orphaned_guidance_marker_aborts_the_whole_batch() {
+    for selection in [DEFAULT, DEFAULT_RULES_ONLY, PI, ANTIGRAVITY] {
+        for marker in [GUIDANCE_START, GUIDANCE_END] {
+            let [home, repo] = [TempRepo::new(), TempRepo::new()];
+            succeed(selection, &home, &repo);
+            plant_outdated_files(&repo);
+            repo.write("AGENTS.md", &format!("Owner\n{marker}\nText\n"));
+            let context = format!("{selection:?} with {marker}");
+            assert_refresh_aborts(&repo, &home, "AGENTS.md", &context);
+        }
+    }
+}
+
+/// Contents that no tracked manifest may have, with the reason for each.
+fn invalid_manifests() -> [(&'static str, String, &'static str); 6] {
+    let oversized = json!({"entries": [], "pad": "x".repeat(262_144)});
+    [
+        ("malformed", "{".to_string(), "malformed"),
+        ("blank", String::new(), "malformed"),
+        ("array root", "[]".to_string(), "not a JSON object"),
+        (
+            "wrong entries",
+            json!({"entries": {}}).to_string(),
+            "field=entries ",
+        ),
+        (
+            "wrong filter",
+            json!({"entries": [{"path": "a", "exclude": "b"}]}).to_string(),
+            "field=entries[0].exclude ",
+        ),
+        ("oversized", oversized.to_string(), "exceeds maximum size"),
+    ]
+}
+
+#[test]
+fn an_invalid_tracked_bridge_aborts_the_whole_batch() {
+    for selection in [DEFAULT, DEFAULT_RULES_ONLY, ANTIGRAVITY] {
+        for (case, contents, reason) in invalid_manifests() {
+            let [home, repo] = [TempRepo::new(), TempRepo::new()];
+            succeed(selection, &home, &repo);
+            plant_outdated_files(&repo);
+            repo.write(BRIDGE, &contents);
+            let context = format!("{selection:?}, {case}");
+            assert_refresh_aborts(&repo, &home, BRIDGE, &context);
+            assert_refresh_aborts(&repo, &home, reason, &context);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_tracked_bridge_aborts_the_whole_batch() {
+    for selection in [DEFAULT, DEFAULT_RULES_ONLY, ANTIGRAVITY] {
+        for (link, redirected) in [(BRIDGE, "elsewhere"), (".agents", "elsewhere/rules.json")] {
+            let [home, repo] = [TempRepo::new(), TempRepo::new()];
+            succeed(selection, &home, &repo);
+            plant_outdated_files(&repo);
+            fs::remove_dir_all(repo.path().join(".agents")).expect("replace manifest");
+            // The link leads into HOME, whose snapshot then shows any write.
+            home.write(redirected, &owner_bridge().to_string());
+            let path = repo.path().join(link);
+            fs::create_dir_all(path.parent().expect("parent")).expect("link parent");
+            std::os::unix::fs::symlink(home.path().join("elsewhere"), path).expect("link");
+            let context = format!("{selection:?}, linked {link}");
+            assert_refresh_aborts(&repo, &home, "through a symlink", &context);
+        }
+    }
+}
+
+#[test]
+fn refresh_reuses_an_identical_backup_and_refuses_a_different_one() {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(DEFAULT, &home, &repo);
+    let backup = rule_backup(RULE, OLD_RULE.as_bytes());
+    repo.write(".claude/rules/rust.md.bak", "owner backup\n");
+    repo.write(BRIDGE, &owner_bridge().to_string());
+    repo.write(RULE, OLD_RULE);
+    repo.write(&backup, "different contents\n");
+    assert_refresh_aborts(&repo, &home, &backup, "different backup");
+
+    repo.write(&backup, OLD_RULE);
+    let before = snapshot(&repo);
+    refresh(home.path());
+    assert_eq!(
+        changed(&before, &snapshot(&repo)),
+        strings(&[RULE, BRIDGE]),
+        "both backups stay as they are"
+    );
+    assert_refresh_is_settled(&repo, &home, "identical backup");
+}
+
+fn global_init() -> TempRepo {
+    let home = TempRepo::new();
+    succeed(&["init", "--global"], &home, &home);
+    home
+}
+
+/// The manifest that global init wrote, less its last LGTM entry, after an
+/// owner's entry. Returns that manifest and its repaired form.
+fn global_bridges(home: &TempRepo) -> (Value, Value) {
+    let mut repaired = home.read_json(GLOBAL_BRIDGE);
+    repaired["custom"] = json!(true);
+    let entries = repaired["entries"].as_array_mut().expect("entries");
+    entries.insert(0, json!({"path": "/owner", "include_only": ["a.md"]}));
+    let mut outdated = repaired.clone();
+    outdated["entries"].as_array_mut().expect("entries").pop();
+    (outdated, repaired)
+}
+
+#[test]
+fn global_refresh_repairs_a_tracked_manifest_and_respects_its_deletion() {
+    let home = global_init();
+    let (outdated, repaired) = global_bridges(&home);
+    home.write(GLOBAL_BRIDGE, &outdated.to_string());
+    let before = snapshot(&home);
+
+    refresh(home.path());
+
+    assert_eq!(home.read_json(GLOBAL_BRIDGE), repaired);
+    assert_eq!(
+        changed(&before, &snapshot(&home)),
+        strings(&[GLOBAL_BRIDGE])
+    );
+    #[cfg(unix)]
+    assert_eq!(mode(&home.path().join(GLOBAL_BRIDGE)), 0o600);
+    assert_refresh_is_settled(&home, &home, "repaired");
+
+    fs::remove_file(home.path().join(GLOBAL_BRIDGE)).expect("opt out");
+    home.write(RULE, OLD_RULE);
+    refresh(home.path());
+    assert_ne!(home.read(RULE), OLD_RULE, "other files refresh");
+    assert!(!home.exists(GLOBAL_BRIDGE));
+    assert_refresh_is_settled(&home, &home, "deleted");
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+}
+
+#[test]
+fn global_refresh_never_adopts_an_untracked_manifest() {
+    let home = global_init();
+    let paths = record_paths(&home);
+    assert_eq!(paths.len(), 1);
+    let mut record = read_record(&paths[0]);
+    assert!(is_enrolled(&record, GLOBAL_BRIDGE));
+    // A record from before the personal manifest does not list it.
+    record["managed"]["guidance"]
+        .as_array_mut()
+        .expect("guidance")
+        .retain(|path| !path.as_str().expect("path").ends_with(GLOBAL_BRIDGE));
+    assert!(!is_enrolled(&record, GLOBAL_BRIDGE));
+    fs::write(&paths[0], record.to_string()).expect("older record");
+    home.write(RULE, OLD_RULE);
+
+    for owner in [r#"{"entries":[]}"#, "{ malformed"] {
+        home.write(GLOBAL_BRIDGE, owner);
+        refresh(home.path());
+        assert_eq!(home.read(GLOBAL_BRIDGE), owner);
+        assert!(!is_enrolled(&read_record(&paths[0]), GLOBAL_BRIDGE));
+        assert_refresh_is_settled(&home, &home, owner);
+    }
+    assert_ne!(home.read(RULE), OLD_RULE, "other files refresh");
+}
+
+#[test]
+fn an_invalid_or_linked_global_manifest_aborts_the_whole_batch() {
+    for (case, contents, reason) in invalid_manifests() {
+        let home = global_init();
+        home.write(RULE, OLD_RULE);
+        corrupt_matcher_preserving_owner_settings(&home.path().join(".claude/settings.json"));
+        home.write(GLOBAL_BRIDGE, &contents);
+        assert_refresh_aborts(&home, &home, GLOBAL_BRIDGE, case);
+        assert_refresh_aborts(&home, &home, reason, case);
+    }
+
+    #[cfg(unix)]
+    for link in [GLOBAL_BRIDGE, ".gemini/config", ".gemini"] {
+        let home = global_init();
+        home.write(RULE, OLD_RULE);
+        let path = home.path().join(link);
+        let moved = home.path().join("moved");
+        fs::rename(&path, &moved).expect("move aside");
+        std::os::unix::fs::symlink(&moved, &path).expect("link");
+        assert_refresh_aborts(&home, &home, "through a symlink", link);
+    }
+}
+
+/// The v0.17.0 form of a shipped rule: today's file without the Antigravity
+/// `trigger` and `globs` keys that its frontmatter gained.
+fn without_antigravity_keys(current: &str) -> String {
+    let (frontmatter, body) = current
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .expect("frontmatter");
+    let mut is_removed = false;
+    let kept: Vec<&str> = frontmatter
+        .lines()
+        .filter(|line| {
+            // An indented line continues the key above it.
+            if !line.starts_with(' ') {
+                is_removed = line.starts_with("trigger:") || line.starts_with("globs:");
+            }
+            !is_removed
+        })
+        .collect();
+    format!("---\n{}\n---\n{body}", kept.join("\n"))
+}
+
+#[test]
+fn refresh_upgrades_every_v0_17_0_rule_and_keeps_its_exact_bytes_privately() {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(DEFAULT, &home, &repo);
+    let policy = [".lgtm/config.json", ".lgtm/execpolicy.json"].map(|file| repo.read(file));
+    let current: BTreeMap<String, String> = snapshot(&repo)
+        .into_iter()
+        .filter(|(path, (_, contents))| path.starts_with(".claude/rules") && contents.is_some())
+        .map(|(path, _)| path.to_str().expect("UTF-8 path").to_string())
+        .map(|path| (path.clone(), repo.read(&path)))
+        .collect();
+    assert_eq!(current.len(), 34);
+    for (path, contents) in &current {
+        let prior = without_antigravity_keys(contents);
+        assert_ne!(prior, *contents, "{path}");
+        assert!(prior.starts_with("---\ndescription: "), "{path}");
+        assert!(!prior.contains("\ntrigger: "), "{path}");
+        assert!(!prior.contains("\nglobs: "), "{path}");
+        repo.write(path, &prior);
+    }
+
+    refresh(home.path());
+
+    for (path, contents) in &current {
+        assert!(repo.read(path) == *contents, "{path} is current");
+        let prior = without_antigravity_keys(contents);
+        let backup = rule_backup(path, prior.as_bytes());
+        assert!(repo.read(&backup) == prior, "{path} is backed up exactly");
+        #[cfg(unix)]
+        assert_eq!(mode(&repo.path().join(&backup)), 0o600, "{path}");
+    }
+    assert_eq!(
+        [".lgtm/config.json", ".lgtm/execpolicy.json"].map(|file| repo.read(file)),
+        policy
+    );
+    assert_refresh_is_settled(&repo, &home, "after the upgrade");
 }
