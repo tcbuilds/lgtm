@@ -547,6 +547,287 @@ fn non_string_and_ambiguous_yaml_scalars_are_rejected() {
 }
 
 #[test]
+fn orphaned_yaml_lines_are_rejected_wherever_they_appear() {
+    let owners = [
+        "",
+        "description: \"x\"\n",
+        "headings: [\"a\"]\n",
+        "paths: [\"a\"]\n",
+        "trigger: manual\n",
+        "globs: a\n",
+        "paths:\n  - \"a\"\n",
+        "globs: >-\n  a\n# end of fold\n",
+    ];
+    for owner in owners {
+        let rest = if owner.starts_with("description") {
+            "headings: []"
+        } else {
+            "description: x"
+        };
+        for trivia in ["", "# c\n", "\n", " \t\n", "  # c\n", "\t# c\n\n"] {
+            let control = format!("---\n{owner}{trivia}{rest}\n---\n# body");
+            assert_eq!(load_fixture(&control), Ok(()), "{control:?}");
+            for orphan in ["  trigger: glob", "\ttrigger: glob", "trigger glob"] {
+                for contents in [
+                    format!("---\n{owner}{trivia}{orphan}\n{rest}\n---\n# body"),
+                    format!("---\n{rest}\n{owner}{trivia}{orphan}\n---\n# body"),
+                ] {
+                    assert_syntax_error(&contents);
+                }
+            }
+        }
+    }
+    for contents in ["---\n---\n# body", "---\n# only a comment\n\n---\n# body"] {
+        assert_rejected(load_fixture(contents), "expected description", contents);
+    }
+}
+
+#[test]
+fn path_blocks_own_every_item_across_trivia() {
+    for trivia in ["", "\n", "  # c\n", "# c\n", "\t\n # c\n"] {
+        let fields = format!("paths:\n{trivia}  - \"a\"\n{trivia}  - 'a'\n{trivia}headings: []");
+        // The duplicate shows that the second item reached the schema.
+        assert_yaml_rejected(&fields, "/paths");
+        assert_loads(&fields.replace("'a'", "b"));
+    }
+    assert_loads("paths:\n -   a  \n - b\t");
+    assert_loads("paths:\n    - \"\\x2a.rs\"\n    - 'it''s'\n    - C#");
+    for (block, reason) in [
+        ("  - a\n - b", "equally indented"),
+        ("  - a\n   - b", "equally indented"),
+        ("  - a\n\t- b", "equally indented"),
+        ("\t- a", "equally indented"),
+        ("  -", "equally indented"),
+        ("  -a", "equally indented"),
+        ("  - \ta", "equally indented"),
+        ("  a", "equally indented"),
+        ("- a", "at least one path"),
+        ("", "at least one path"),
+        ("  # c", "at least one path"),
+        ("headings: []", "at least one path"),
+        ("  - *.rs", "must be a string"),
+        ("  - 1.5", "must be a string"),
+        ("  - null", "must be a string"),
+        ("  - ", "must be a string"),
+        ("  - \"a\" # c", "double-quoted string"),
+        ("  - 'a", "single-quoted string"),
+    ] {
+        assert_yaml_rejected(&format!("paths:\n{block}"), reason);
+    }
+}
+
+#[test]
+fn folds_keep_literal_text_and_end_at_column_zero() {
+    let rule = load_registry().expect("embedded registry")[0].clone();
+    let rules = serde_json::to_string_pretty(&[&rule]).expect("rules JSON");
+    let contents = format!(
+        "---\ndescription: x\ntrigger: glob\nglobs: >-\n  #literal,\n  rules:/**\nrules: {rules}\n\n---\n"
+    );
+    for contents in line_endings(&contents) {
+        let loaded = load_rule_files(&[("polyglot.md", &contents)]).expect("rule after fold");
+        assert_eq!(loaded, vec![rule.clone()]);
+        for tail in ["trigger: manual", "# c", "[]"] {
+            let trailing = contents.replace("\n---", &format!("\n{tail}\n---"));
+            let error = load_rule_files(&[("polyglot.md", &trailing)]).expect_err(tail);
+            assert!(error.to_string().contains("rules must be"), "{error}");
+        }
+    }
+    assert_loads("globs: >-\n  #ok");
+    assert_loads("globs: >- \t\n  \"a,\t \n  'b\n# c\n\nheadings: []");
+    for (fields, reason) in [
+        ("globs: >-\n  #bad{", "/globs"),
+        ("globs: >-\n  a,\n\n  b", "exactly two spaces"),
+        ("globs: >-\n  a,\n  \n  b", "exactly two spaces"),
+        ("globs: >-\n  a\n\nheadings: []", "exactly two spaces"),
+        ("globs: >-\n  a,\n # c\n  b", "exactly two spaces"),
+        ("globs: >-\n  a,\n# c\n  b", "unexpected indented line"),
+        ("globs: >-\n# c\n  a", "at least one line"),
+        ("globs: >- # c\n  a", "continuation"),
+    ] {
+        assert_yaml_rejected(fields, reason);
+    }
+}
+
+#[test]
+fn inline_comments_are_rejected_but_quoted_hashes_are_data() {
+    for (fields, reason) in [
+        ("globs: a # c", "must be a string"),
+        ("globs: a\t# c", "must be a string"),
+        ("globs: # c", "must be a string"),
+        ("globs: \"a\" # c", "double-quoted string"),
+        ("globs: 'a' # c", "single-quoted string"),
+        ("headings: [\"a\"] # c", "JSON-compatible"),
+        ("paths: [\"a\"] # c", "JSON-compatible"),
+        ("paths: # c\n  - a", "JSON-compatible"),
+    ] {
+        assert_yaml_rejected(fields, reason);
+    }
+    for value in ["C#", "a#b", "\"a # b\"", "'a # b'", "'it''s'", "'a\\q'"] {
+        assert_loads(&format!("# c\nglobs: {value}\n  # c"));
+    }
+}
+
+#[test]
+fn double_quoted_escapes_follow_the_yaml_table() {
+    for escape in [
+        "\\0",
+        "\\a",
+        "\\b",
+        "\\t",
+        "\\\t",
+        "\\v",
+        "\\f",
+        "\\e",
+        "\\ ",
+        "\\\"",
+        "\\/",
+        "\\\\",
+        "\\N",
+        "\\_",
+        "\\L",
+        "\\P",
+        "\\x2a",
+        "\\u002A",
+        "\\U0001F600",
+        "\\\\x7b",
+    ] {
+        assert_loads(&format!("globs: \"a{escape}b\""));
+    }
+    assert_loads("trigger: \"m\\U00000061nual\"");
+    assert_loads("globs: \"**/my\\ file.rs\"");
+    for (fields, reason) in [
+        ("trigger: \"glo\\x62\"", "\"globs\" is a required property"),
+        ("globs: \"\\U0000007B\"", "/globs"),
+        ("globs: \"a\\u000Ab\"", "/globs"),
+        ("globs: \"a\\nb\"", "/globs"),
+        ("globs: \"a\\rb\"", "/globs"),
+    ] {
+        assert_yaml_rejected(fields, reason);
+    }
+    // Equal decoded items prove the exact code point of each short escape.
+    for (short, hex) in [
+        ("0", "00"),
+        ("a", "07"),
+        ("b", "08"),
+        ("t", "09"),
+        ("\t", "09"),
+        ("n", "0A"),
+        ("v", "0B"),
+        ("f", "0C"),
+        ("r", "0D"),
+        ("e", "1B"),
+        (" ", "20"),
+        ("\"", "22"),
+        ("/", "2F"),
+        ("\\", "5C"),
+        ("N", "85"),
+        ("_", "A0"),
+        ("L", "2028"),
+        ("P", "2029"),
+    ] {
+        let fields = format!("paths:\n  - \"a\\{short}b\"\n  - \"a\\U{hex:0>8}b\"");
+        assert_yaml_rejected(&fields, "/paths");
+        assert_loads(&fields.replace("b\"\n", "c\"\n"));
+    }
+    for escape in [
+        "\\q",
+        "\\x",
+        "\\x2",
+        "\\x2g",
+        "\\u12",
+        "\\u002",
+        "\\U0000007",
+        "\\uD800",
+        "\\uDC00",
+        "\\uD83D\\uDE00",
+        "\\U0000D800",
+        "\\U00110000",
+        "\\UFFFFFFFF",
+        "\\x+1",
+        "\\",
+    ] {
+        assert_yaml_rejected(&format!("globs: \"{escape}\""), "double-quoted string");
+    }
+}
+
+#[test]
+fn unprintable_yaml_source_text_is_rejected() {
+    for character in [
+        '\0', '\u{7}', '\r', '\u{7f}', '\u{85}', '\u{2028}', '\u{2029}', '\u{fffe}',
+    ] {
+        for fields in [
+            format!("globs: a{character}b"),
+            format!("globs: \"a{character}b\""),
+            format!("globs: >-\n  a{character}b"),
+            format!("paths:\n  - a{character}b"),
+            format!("# c{character}trigger: bogus"),
+        ] {
+            assert_yaml_rejected(&fields, "YAML text does not allow");
+        }
+    }
+    assert_loads("globs: \"é\t\u{a0}\u{1f600}\"");
+}
+
+#[test]
+fn plain_scalars_follow_the_exact_exclusion_grammar() {
+    let rejected = "~ << = y Y n N null Null NULL true True TRUE false False FALSE yes Yes YES \
+        no No NO on On ON off Off OFF 0 -12 1. .5 1.5 1e5 1E-3 +1.e+2 1_0 0_7 -017 0b101 -0b1_ \
+        0x1F +0xa_ 0o17 1:59 -1_0:5:59 1_0.5_ 1_0.5e+3 .5_ 0:59. 1:30:59.5 .inf -.Inf +.INF \
+        .nan .NaN .NAN 2026-12-31 9999-99-99 2026-12-31T10:00:00Z 2026-1-2t1:02:03.";
+    let spaced = [
+        "2026-12-31 10:00:00",
+        "2026-12-31 \t 10:00:00 Z",
+        "2026-1-2t1:02:03.4 -3:30",
+        "2026-12-31 10:00:00+01",
+    ];
+    for value in rejected.split_whitespace().chain(spaced) {
+        assert_yaml_rejected(&format!("globs: {value}"), "globs must be a string");
+        assert_yaml_rejected(&format!("paths:\n  - {value}"), "must be a string");
+        assert_loads(&format!("globs: \"{value}\""));
+        assert_loads(&format!("globs: '{value}'"));
+        assert_loads(&format!("globs: >-\n  {value}"));
+    }
+    let accepted = "._5 1.2.3 0xZZ 0x 0b 0b12 0o 0o8 -0o17 08x 1:60 0:59 1:5:60 -.5_ 1_0e5 1_0.5e3 \
+        1e --1 +-1 -.nan .iNF .Nan nULL tRue oN 2026-1-2 2026-12-31T1:59 2026-12-31T \
+        2026-12-31T10:00:00z 2026-12-31T10:00:0 26-12-31 -2026-12-31 2026-12-31T10:00:00+123 \
+        2026-12-31T10:00:00+1:2 2026-12-31T10:00:00-notes -a ?a :a a:b";
+    let spaced = [
+        "2026-12-31 1:59",
+        "2026-12-31 10:00:00 -notes",
+        "2026-12-31T 10:00:00",
+        "null null",
+    ];
+    for value in accepted.split_whitespace().chain(spaced) {
+        assert_loads(&format!("globs: {value}"));
+        assert_loads(&format!("paths:\n  - {value}"));
+    }
+}
+
+#[test]
+fn descriptions_use_the_shared_scalar_decoder() {
+    let load = |value: &str| load_fixture(&format!("---\ndescription: {value}\n---\n# body"));
+    for value in ["Plain text, C#.", "\"a # b: \\x41\"", "'it''s'", "\"null\""] {
+        assert_eq!(load(value), Ok(()), "{value:?}");
+    }
+    for (value, reason) in [
+        ("\"a", "quoted string"),
+        ("\"a\" b", "quoted string"),
+        ("\"\\q\"", "quoted string"),
+        ("'a", "quoted string"),
+        ("'a'b'", "quoted string"),
+        ("null", "must be a string"),
+        ("12", "must be a string"),
+        ("a: b", "must be a string"),
+        ("a # c", "must be a string"),
+        ("", "must be a string"),
+        ("a\n  b", "continuation"),
+        ("\"\"", "/description"),
+    ] {
+        assert_rejected(load(value), reason, value);
+    }
+}
+
+#[test]
 fn malformed_json_polyglot_fields_are_rejected() {
     for (fields, reason) in [
         (
@@ -755,11 +1036,35 @@ fn load_json(fields: &serde_json::Value) -> Result<(), String> {
     load_fixture(&format!("---\n{document}\n---\n# body"))
 }
 
+/// Load a fixture with LF and CRLF line endings, which must agree.
 fn load_fixture(contents: &str) -> Result<(), String> {
-    assert_eq!(body(contents).expect("fixture body"), "# body");
-    load_rule_files(&[("polyglot.md", contents)])
-        .map(|rules| assert!(rules.is_empty()))
-        .map_err(|error| error.to_string())
+    let [lf, crlf] = line_endings(contents).map(|contents| {
+        assert_eq!(body(&contents).expect("fixture body"), "# body");
+        load_rule_files(&[("polyglot.md", &contents)])
+            .map(|rules| assert!(rules.is_empty()))
+            .map_err(|error| error.to_string())
+    });
+    assert_eq!(lf, crlf, "{contents:?}");
+    lf
+}
+
+fn line_endings(contents: &str) -> [String; 2] {
+    let lf = contents.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    [lf, crlf]
+}
+
+fn assert_yaml_rejected(fields: &str, reason: &str) {
+    assert_rejected(load_yaml(fields), reason, fields);
+}
+
+/// Require a line-numbered parser error rather than a later schema verdict.
+fn assert_syntax_error(contents: &str) {
+    let error = load_fixture(contents).expect_err(contents);
+    assert!(
+        error.contains("malformed frontmatter: line ") && !error.contains("schema violation"),
+        "{contents:?}: {error}"
+    );
 }
 
 fn assert_rejected(result: Result<(), String>, reason: &str, fields: &str) {

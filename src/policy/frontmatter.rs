@@ -355,84 +355,136 @@ fn parse_value(
     Ok((document, value))
 }
 
+/// Parse a closed YAML subset in which one forward cursor gives every line
+/// exactly one owner, so no line is skipped.
 fn parse_yaml_shell(
     path: &str,
     raw: &str,
 ) -> Result<(RuleFrontmatter, serde_json::Value), FrontmatterError> {
+    let mut cursor = YamlCursor::new(path, raw);
     let mut object = serde_json::Map::new();
-    for field in yaml_fields(path, raw)? {
-        let value = match field.key {
-            "description" => yaml_scalar(path, &field)?.into(),
-            "paths" => yaml_list(path, &field)?.into(),
-            "headings" => inline_list(path, &field)?.into(),
-            "rules" => yaml_rules(path, &field)?,
-            _ => yaml_string_field(path, &field)?.into(),
+    loop {
+        let unread = cursor.rest;
+        let Some(line) = cursor.next_line() else {
+            break;
         };
-        object.insert(field.key.to_string(), value);
+        if is_trivia(line) {
+            cursor.require_source_text(line)?;
+            continue;
+        }
+        let (key, value) = yaml_entry(line).map_err(|reason| cursor.malformed(reason))?;
+        if object.contains_key(key) {
+            return Err(cursor.malformed(format!("duplicate frontmatter key `{key}`")));
+        }
+        let parsed = if key == "rules" {
+            cursor.rest = "";
+            yaml_rules(&cursor, &unread[line.len() - value.len()..])?
+        } else {
+            cursor.require_source_text(line)?;
+            yaml_field(&mut cursor, key, value.trim_matches(BLANKS))?
+        };
+        object.insert(key.to_string(), parsed);
+    }
+    if object.is_empty() {
+        return Err(cursor.malformed(
+            "expected description, paths, trigger, globs, headings, or rules metadata",
+        ));
     }
     parse_value(path, serde_json::Value::Object(object))
 }
 
-/// One top-level YAML field. `value` is the rest of the key's own line and
-/// `tail` is everything after that line, including later fields.
-struct YamlField<'a> {
-    key: &'a str,
-    value: &'a str,
-    tail: &'a str,
+/// The only characters YAML treats as separation within a line.
+const BLANKS: [char; 2] = [' ', '\t'];
+
+/// Forward-only reader over the frontmatter payload.
+struct YamlCursor<'a> {
+    path: &'a str,
+    rest: &'a str,
+    /// File line of the last consumed line; the opening `---` is line 1.
+    line: usize,
 }
 
-/// Locate every top-level field once, rejecting malformed, unknown, and
-/// repeated keys and values not separated from their key.
-fn yaml_fields<'a>(path: &str, raw: &'a str) -> Result<Vec<YamlField<'a>>, FrontmatterError> {
-    let malformed = |reason: String| FrontmatterError::Malformed {
-        path: path.to_string(),
-        reason,
-    };
-    let mut fields: Vec<YamlField> = Vec::new();
-    let mut tail = raw;
-    while !tail.is_empty() {
-        let (line, rest) = tail.split_once('\n').unwrap_or((tail, ""));
-        tail = rest;
-        let Some((raw_key, value)) = yaml_top_level_entry(line) else {
-            continue;
+impl<'a> YamlCursor<'a> {
+    fn new(path: &'a str, raw: &'a str) -> Self {
+        Self {
+            path,
+            rest: raw,
+            line: 1,
+        }
+    }
+
+    fn peek(&self) -> Option<&'a str> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let line = self
+            .rest
+            .split_once('\n')
+            .map_or(self.rest, |(line, _)| line);
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    }
+
+    fn next_line(&mut self) -> Option<&'a str> {
+        let line = self.peek()?;
+        self.rest = self.rest.split_once('\n').map_or("", |(_, rest)| rest);
+        self.line += 1;
+        Some(line)
+    }
+
+    fn malformed(&self, reason: impl std::fmt::Display) -> FrontmatterError {
+        FrontmatterError::Malformed {
+            path: self.path.to_string(),
+            reason: format!("line {}: {reason}", self.line),
+        }
+    }
+
+    /// Reject characters outside YAML's printable set, and the raw line breaks
+    /// that some YAML readers would split on.
+    fn require_source_text(&self, line: &str) -> Result<(), FrontmatterError> {
+        let is_source = |character| {
+            matches!(
+                character,
+                '\t' | ' '..='~' | '\u{a0}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..
+            ) && !matches!(character, '\u{2028}' | '\u{2029}')
         };
-        let key = yaml_key(raw_key)
-            .ok_or_else(|| malformed(format!("invalid frontmatter key syntax `{raw_key}`")))?;
-        if !matches!(
-            key,
-            "description" | "paths" | "trigger" | "globs" | "headings" | "rules"
-        ) {
-            return Err(malformed(format!("unknown frontmatter key `{key}`")));
+        if line.chars().all(is_source) {
+            return Ok(());
         }
-        if fields.iter().any(|field| field.key == key) {
-            return Err(malformed(format!("duplicate frontmatter key `{key}`")));
-        }
-        if !value.trim().is_empty() && !value.starts_with([' ', '\t']) {
-            return Err(malformed(format!(
-                "{key} must have a space between `:` and its value"
-            )));
-        }
-        fields.push(YamlField { key, value, tail });
+        Err(self.malformed("contains a character that YAML text does not allow unescaped"))
     }
-    if fields.is_empty() {
-        return Err(malformed(
-            "expected description, paths, trigger, globs, headings, or rules metadata".to_string(),
-        ));
-    }
-    Ok(fields)
 }
 
-/// Split an unindented, non-comment line at its first colon.
-fn yaml_top_level_entry(line: &str) -> Option<(&str, &str)> {
-    if line.starts_with(|character: char| character.is_ascii_whitespace() || character == '#') {
-        return None;
+/// Match a blank line or a whole-line comment.
+fn is_trivia(line: &str) -> bool {
+    let content = line.trim_start_matches(BLANKS);
+    content.is_empty() || content.starts_with('#')
+}
+
+/// Split a column-zero `key: value` line, returning the text after the colon.
+fn yaml_entry(line: &str) -> Result<(&str, &str), String> {
+    if line.starts_with(BLANKS) {
+        return Err("unexpected indented line; continuation lines are not supported".to_string());
     }
-    line.split_once(':')
+    let (raw_key, value) = line
+        .split_once(':')
+        .ok_or("expected a `key: value` field")?;
+    let key =
+        yaml_key(raw_key).ok_or_else(|| format!("invalid frontmatter key syntax `{raw_key}`"))?;
+    if !matches!(
+        key,
+        "description" | "paths" | "trigger" | "globs" | "headings" | "rules"
+    ) {
+        return Err(format!("unknown frontmatter key `{key}`"));
+    }
+    if !value.is_empty() && !value.starts_with(BLANKS) {
+        return Err(format!("{key} must have a space between `:` and its value"));
+    }
+    Ok((key, value))
 }
 
 /// Normalize a bare identifier or an identifier in one pair of matching quotes.
 fn yaml_key(raw_key: &str) -> Option<&str> {
-    let raw_key = raw_key.trim_end();
+    let raw_key = raw_key.trim_end_matches(BLANKS);
     let key = match raw_key.chars().next()? {
         quote @ ('"' | '\'') => raw_key.strip_prefix(quote)?.strip_suffix(quote)?,
         _ => raw_key,
@@ -444,257 +496,346 @@ fn yaml_key(raw_key: &str) -> Option<&str> {
     is_identifier.then_some(key)
 }
 
-/// Parse the `rules:` tail, which must be the final top-level field.
-fn yaml_rules(path: &str, field: &YamlField) -> Result<serde_json::Value, FrontmatterError> {
-    let malformed = |reason: String| FrontmatterError::Malformed {
-        path: path.to_string(),
-        reason,
-    };
-    let rules: Vec<Rule> = serde_json::from_str(&format!("{}\n{}", field.value, field.tail))
-        .map_err(|error| {
-            malformed(format!(
-                "rules must be a JSON-compatible YAML sequence: {error}"
-            ))
-        })?;
+/// Parse one field other than `rules`, consuming the block lines it owns.
+fn yaml_field(
+    cursor: &mut YamlCursor,
+    key: &str,
+    value: &str,
+) -> Result<serde_json::Value, FrontmatterError> {
+    match (key, value) {
+        ("paths", "") => return Ok(yaml_path_block(cursor)?.into()),
+        ("globs", ">-") => return Ok(folded_globs(cursor)?.into()),
+        ("paths" | "headings", _) => {
+            let items: Vec<String> = serde_json::from_str(value).map_err(|error| {
+                cursor.malformed(format!(
+                    "{key} must be a JSON-compatible YAML sequence: {error}"
+                ))
+            })?;
+            return Ok(items.into());
+        }
+        _ => {}
+    }
+    let continues = cursor
+        .peek()
+        .is_some_and(|line| line.starts_with(BLANKS) && !is_trivia(line));
+    if continues {
+        return Err(cursor.malformed(format!(
+            "{key} must be a single-line string without continuation lines"
+        )));
+    }
+    yaml_scalar(value)
+        .map(serde_json::Value::String)
+        .map_err(|reason| cursor.malformed(format!("{key} {reason}")))
+}
+
+/// Parse the rest of the payload as the JSON rule array that must end it.
+fn yaml_rules(cursor: &YamlCursor, tail: &str) -> Result<serde_json::Value, FrontmatterError> {
+    let rules: Vec<Rule> = serde_json::from_str(tail).map_err(|error| {
+        cursor.malformed(format!(
+            "rules must be a JSON-compatible YAML sequence: {error}"
+        ))
+    })?;
     serde_json::to_value(rules)
-        .map_err(|error| malformed(format!("rules could not be represented: {error}")))
+        .map_err(|error| cursor.malformed(format!("rules could not be represented: {error}")))
 }
 
-/// Read a field that must be a YAML string, rejecting every other shape
-/// instead of keeping its raw syntax as text.
-fn yaml_string_field(path: &str, field: &YamlField) -> Result<String, FrontmatterError> {
-    let following = field
-        .tail
-        .lines()
-        .take_while(|line| yaml_top_level_entry(line).is_none());
-    let parsed = if field.key == "globs" && field.value.trim() == ">-" {
-        folded_globs(following)
-    } else {
-        single_line_string(field.value, following)
-    };
-    parsed.map_err(|reason| FrontmatterError::Malformed {
-        path: path.to_string(),
-        reason: format!("{} {reason}", field.key),
-    })
+/// Consume `- item` lines that share the first item's indentation, with blank
+/// lines and comments between them, up to the next column-zero field.
+fn yaml_path_block(cursor: &mut YamlCursor) -> Result<Vec<String>, FrontmatterError> {
+    let mut items = Vec::new();
+    let mut block_indent = None;
+    while let Some(line) = cursor.peek() {
+        if !is_trivia(line) && !line.starts_with(BLANKS) {
+            break;
+        }
+        cursor.next_line();
+        cursor.require_source_text(line)?;
+        if is_trivia(line) {
+            continue;
+        }
+        let content = line.trim_start_matches(' ');
+        let indent = line.len() - content.len();
+        let item = content
+            .strip_prefix("- ")
+            .map(|item| item.trim_start_matches(' '))
+            .filter(|item| !item.starts_with('\t'))
+            .filter(|_| *block_indent.get_or_insert(indent) == indent)
+            .ok_or_else(|| cursor.malformed("paths items must be equally indented `- ` strings"))?;
+        let item = yaml_scalar(item.trim_end_matches(BLANKS))
+            .map_err(|reason| cursor.malformed(format!("paths item {reason}")))?;
+        items.push(item);
+    }
+    if items.is_empty() {
+        return Err(cursor.malformed("paths must contain at least one path"));
+    }
+    Ok(items)
 }
 
-/// Join a `>-` block whose lines are indented by exactly two spaces and wrap
-/// only after a comma.
-fn folded_globs<'a>(lines: impl Iterator<Item = &'a str>) -> Result<String, &'static str> {
+/// Consume a `>-` block whose lines are indented by exactly two spaces and
+/// wrap only after a comma. Its text is literal, including `#` and quotes.
+fn folded_globs(cursor: &mut YamlCursor) -> Result<String, FrontmatterError> {
     let mut joined = String::new();
-    for line in lines {
+    while let Some(line) = cursor.peek() {
+        let is_top_level = !line.is_empty() && !line.starts_with(BLANKS);
+        if is_top_level && (line.starts_with('#') || line.contains(':')) {
+            break;
+        }
+        cursor.next_line();
+        cursor.require_source_text(line)?;
         let content = line
             .strip_prefix("  ")
             .filter(|content| !content.starts_with(char::is_whitespace))
-            .map(str::trim_end)
+            .map(|content| content.trim_end_matches(BLANKS))
             .filter(|content| !content.is_empty())
-            .ok_or("folded lines must be nonblank and indented by exactly two spaces")?;
+            .ok_or_else(|| {
+                cursor.malformed(
+                    "globs folded lines must be nonblank and indented by exactly two spaces",
+                )
+            })?;
         if !joined.is_empty() {
             if !joined.ends_with(',') {
-                return Err("folded lines may wrap only after a comma");
+                return Err(cursor.malformed("globs folded lines may wrap only after a comma"));
             }
             joined.push(' ');
         }
         joined.push_str(content);
     }
     if joined.is_empty() {
-        return Err("folded scalar must contain at least one line");
+        return Err(cursor.malformed("globs folded scalar must contain at least one line"));
     }
     Ok(joined)
 }
 
-fn single_line_string<'a>(
-    value: &str,
-    mut following: impl Iterator<Item = &'a str>,
-) -> Result<String, &'static str> {
-    if following.any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#')) {
-        return Err("must be a single-line string without continuation lines");
+/// Decode one trimmed single-line scalar that YAML must resolve to a string.
+fn yaml_scalar(text: &str) -> Result<String, &'static str> {
+    if let Some(rest) = text.strip_prefix('"') {
+        return double_quoted(rest).ok_or("has an invalid double-quoted string");
     }
-    let value = value.trim();
-    if value.starts_with('"') {
-        return serde_json::from_str(&json_escapes(value))
-            .map_err(|_| "has an invalid double-quoted string");
-    }
-    if let Some(rest) = value.strip_prefix('\'') {
+    if let Some(rest) = text.strip_prefix('\'') {
         return rest
             .strip_suffix('\'')
             .filter(|inner| !inner.replace("''", "").contains('\''))
             .map(|inner| inner.replace("''", "'"))
             .ok_or("has an invalid single-quoted string");
     }
-    if !is_plain_yaml_string(value) {
+    if !is_plain_syntax(text) || is_implicit_non_string(text) {
         return Err("must be a string; quote values that YAML could read as another type");
     }
-    Ok(value.to_string())
+    Ok(text.to_string())
 }
 
-/// Rewrite YAML's `\xHH` escape as JSON's `\u00HH`. The JSON parser still
-/// validates the digits and rejects every other unknown escape.
-fn json_escapes(quoted: &str) -> String {
-    let mut json = String::with_capacity(quoted.len());
-    let mut characters = quoted.chars();
-    while let Some(character) = characters.next() {
-        json.push(character);
-        if character == '\\' {
-            match characters.next() {
-                Some('x') => json.push_str("u00"),
-                Some(escaped) => json.push(escaped),
-                None => {}
-            }
+/// Decode the text after an opening `"`, whose closing quote must end it.
+fn double_quoted(rest: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(rest.len());
+    let mut characters = rest.chars();
+    loop {
+        match characters.next()? {
+            '"' => return characters.as_str().is_empty().then_some(decoded),
+            '\\' => decoded.push(double_quoted_escape(&mut characters)?),
+            character => decoded.push(character),
         }
     }
-    json
 }
 
-/// Accept an unquoted scalar only when YAML must resolve it to that same text.
-fn is_plain_yaml_string(value: &str) -> bool {
+/// Decode one YAML 1.2.2 escape after its backslash.
+fn double_quoted_escape(characters: &mut std::str::Chars) -> Option<char> {
+    let hex_digits = match characters.next()? {
+        '0' => return Some('\0'),
+        'a' => return Some('\u{7}'),
+        'b' => return Some('\u{8}'),
+        't' | '\t' => return Some('\t'),
+        'n' => return Some('\n'),
+        'v' => return Some('\u{b}'),
+        'f' => return Some('\u{c}'),
+        'r' => return Some('\r'),
+        'e' => return Some('\u{1b}'),
+        literal @ (' ' | '"' | '/' | '\\') => return Some(literal),
+        'N' => return Some('\u{85}'),
+        '_' => return Some('\u{a0}'),
+        'L' => return Some('\u{2028}'),
+        'P' => return Some('\u{2029}'),
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => return None,
+    };
+    let mut code_point = 0;
+    for _ in 0..hex_digits {
+        code_point = code_point * 16 + characters.next()?.to_digit(16)?;
+    }
+    char::from_u32(code_point)
+}
+
+/// Check that unquoted text has no YAML indicator, mapping, or comment syntax.
+fn is_plain_syntax(text: &str) -> bool {
     const INDICATORS: &[char] = &[
         ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`',
     ];
-    let block_indicator = value
+    let block_indicator = text
         .strip_prefix(['-', '?', ':'])
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
-    let mapping_or_comment = value.ends_with(':')
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(BLANKS));
+    let mapping_or_comment = text.ends_with(':')
         || [": ", ":\t", " #", "\t#"]
             .iter()
-            .any(|marker| value.contains(marker));
-    let keyword = matches!(
-        value.to_ascii_lowercase().as_str(),
-        "" | "~" | "null" | "true" | "false" | "yes" | "no" | "on" | "off"
-    );
-    !(value.starts_with(INDICATORS)
-        || block_indicator
-        || mapping_or_comment
-        || keyword
-        || resembles_yaml_number(value))
+            .any(|marker| text.contains(marker));
+    !(text.is_empty() || text.starts_with(INDICATORS) || block_indicator || mapping_or_comment)
 }
 
-/// Match YAML 1.1 and 1.2 numbers and timestamps, and nothing that merely
-/// contains digits, such as the version `1.2.3`.
-fn resembles_yaml_number(value: &str) -> bool {
-    let lowercase = value.to_ascii_lowercase();
-    let unsigned = lowercase.strip_prefix(['+', '-']).unwrap_or(&lowercase);
-    matches!(unsigned, ".inf" | ".nan")
-        || is_radix_integer(unsigned)
-        || is_decimal_number(unsigned)
-        || is_timestamp(&lowercase)
+/// Match whole tokens that YAML 1.2 Core or YAML 1.1 readers resolve to
+/// something other than a string. Matching is lexical and case-sensitive.
+fn is_implicit_non_string(text: &str) -> bool {
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    is_keyword(text)
+        || is_core_decimal(unsigned)
+        || is_integer(unsigned)
+        || text
+            .strip_prefix("0o")
+            .is_some_and(|octal| is_run(octal, |byte| matches!(byte, b'0'..=b'7')))
+        || is_legacy_float(text, unsigned)
+        || matches!(unsigned, ".inf" | ".Inf" | ".INF")
+        || matches!(text, ".nan" | ".NaN" | ".NAN")
+        || is_timestamp(text)
 }
 
-fn is_radix_integer(value: &str) -> bool {
-    [("0x", 16), ("0o", 8), ("0b", 2)]
-        .iter()
-        .any(|(prefix, radix)| {
-            value.strip_prefix(prefix).is_some_and(|digits| {
-                !digits.is_empty()
-                    && digits
-                        .chars()
-                        .all(|digit| digit == '_' || digit.is_digit(*radix))
-            })
-        })
+#[rustfmt::skip]
+fn is_keyword(text: &str) -> bool {
+    matches!(
+        text,
+        "~" | "<<" | "=" | "y" | "Y" | "n" | "N"
+            | "null" | "Null" | "NULL"
+            | "true" | "True" | "TRUE"
+            | "false" | "False" | "FALSE"
+            | "yes" | "Yes" | "YES"
+            | "no" | "No" | "NO"
+            | "on" | "On" | "ON"
+            | "off" | "Off" | "OFF"
+    )
 }
 
-/// Match an integer or a float with at most one decimal point, an optional
-/// exponent, and YAML 1.1 underscores and base-60 `:` groups.
-fn is_decimal_number(value: &str) -> bool {
-    let is_digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
-    let is_grouped = |text: &str| {
-        text.bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'_')
+/// Match one or more bytes that all satisfy `accepts`.
+fn is_run(text: &str, accepts: impl Fn(u8) -> bool) -> bool {
+    !text.is_empty() && text.bytes().all(accepts)
+}
+
+fn is_digits(text: &str) -> bool {
+    is_run(text, |byte| byte.is_ascii_digit())
+}
+
+/// Match `[0-9_]*`, YAML 1.1's digits with grouping underscores.
+fn is_grouped(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_digit() || byte == b'_')
+}
+
+/// Match `[0-9][0-9_]*`.
+fn is_grouped_number(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_ascii_digit()) && is_grouped(text)
+}
+
+/// Match the base-60 groups after a number's first colon.
+fn is_base_60(groups: &str) -> bool {
+    groups
+        .split(':')
+        .all(|group| matches!(group.as_bytes(), [b'0'..=b'9'] | [b'0'..=b'5', b'0'..=b'9']))
+}
+
+/// Match `(D+(\.D*)?|\.D+)([eE][+-]?D+)?`.
+fn is_core_decimal(unsigned: &str) -> bool {
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+    let valid_mantissa = match mantissa.split_once('.') {
+        None => is_digits(mantissa),
+        Some(("", fraction)) => is_digits(fraction),
+        Some((whole, fraction)) => is_digits(whole) && (fraction.is_empty() || is_digits(fraction)),
     };
-    let (mantissa, exponent) = match value.split_once('e') {
-        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
-        None => (value, None),
-    };
-    let valid_exponent = exponent.is_none_or(|exponent| {
-        let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
-        !digits.is_empty() && is_digits(digits)
+    valid_mantissa && is_digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))
+}
+
+/// Match `[1-9][0-9_]*(:[0-5]?D)*|0[0-7_]+|0b[01_]+|0x[0-9a-fA-F_]+`.
+fn is_integer(unsigned: &str) -> bool {
+    if let Some(digits) = unsigned.strip_prefix('0') {
+        return is_run(digits, |byte| matches!(byte, b'0'..=b'7' | b'_'))
+            || digits
+                .strip_prefix('b')
+                .is_some_and(|binary| is_run(binary, |byte| matches!(byte, b'0' | b'1' | b'_')))
+            || digits
+                .strip_prefix('x')
+                .is_some_and(|hex| is_run(hex, |byte| byte.is_ascii_hexdigit() || byte == b'_'));
+    }
+    match unsigned.split_once(':') {
+        Some((leading, groups)) => is_grouped_number(leading) && is_base_60(groups),
+        None => is_grouped_number(unsigned),
+    }
+}
+
+/// Match `([+-]?D[0-9_]*\.[0-9_]*|\.D[0-9_]*)([eE][+-]D+)?` and the base-60
+/// form `[+-]?D[0-9_]*(:[0-5]?D)+\.[0-9_]*`.
+fn is_legacy_float(text: &str, unsigned: &str) -> bool {
+    let is_base_60_float = unsigned.split_once('.').is_some_and(|(whole, fraction)| {
+        is_grouped(fraction)
+            && whole
+                .split_once(':')
+                .is_some_and(|(leading, groups)| is_grouped_number(leading) && is_base_60(groups))
     });
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut groups = whole.split(':');
-    let leading = groups.next().unwrap_or_default();
-    let valid_base_60 =
-        groups.all(|group| matches!(group.as_bytes(), [b'0'..=b'9'] | [b'0'..=b'5', b'0'..=b'9']));
-    valid_exponent
-        && valid_base_60
-        && mantissa.starts_with(|first: char| first.is_ascii_digit() || first == '.')
-        && mantissa.contains(|character: char| character.is_ascii_digit())
-        && is_grouped(leading)
-        && is_grouped(fraction)
+    let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "+0"));
+    let valid_mantissa = match mantissa.split_once('.') {
+        Some(("", fraction)) => text.starts_with('.') && is_grouped_number(fraction),
+        Some((whole, fraction)) => is_grouped_number(whole) && is_grouped(fraction),
+        None => false,
+    };
+    is_base_60_float || (valid_mantissa && exponent.strip_prefix(['+', '-']).is_some_and(is_digits))
 }
 
-/// Match a lowercased `YYYY-MM-DD` date, alone or followed by a time.
-fn is_timestamp(value: &str) -> bool {
-    let date_end = value.find(['t', ' ', '\t']).unwrap_or(value.len());
-    let (date, time) = value.split_at(date_end);
-    let parts: Vec<&str> = date.split('-').collect();
-    let [year, month, day] = parts[..] else {
+/// Match a `YYYY-MM-DD` date or a date with a complete `H:MM:SS` clock.
+fn is_timestamp(text: &str) -> bool {
+    const DATE_LENGTH: usize = "YYYY-MM-DD".len();
+    let Some(after_date) = strip_number(text, 4..=4)
+        .and_then(|rest| strip_number(rest.strip_prefix('-')?, 1..=2))
+        .and_then(|rest| strip_number(rest.strip_prefix('-')?, 1..=2))
+    else {
         return false;
     };
-    let is_number = |text: &str, lengths: std::ops::RangeInclusive<usize>| {
-        lengths.contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
-    };
-    let valid_date = is_number(year, 4..=4) && is_number(month, 1..=2) && is_number(day, 1..=2);
-    if time.is_empty() {
-        return valid_date && month.len() == 2 && day.len() == 2;
+    if after_date.is_empty() {
+        return text.len() == DATE_LENGTH;
     }
-    let clock = time
-        .strip_prefix('t')
-        .unwrap_or_else(|| time.trim_start_matches([' ', '\t']));
-    valid_date
-        && clock.contains(':')
-        && clock.starts_with(|first: char| first.is_ascii_digit())
-        && clock
-            .chars()
-            .all(|character| character.is_ascii_digit() || "+-.: \tz".contains(character))
+    let clock = after_date.strip_prefix(['T', 't']).or_else(|| {
+        after_date
+            .starts_with(BLANKS)
+            .then(|| after_date.trim_start_matches(BLANKS))
+    });
+    clock.and_then(strip_clock).is_some_and(is_zone_suffix)
 }
 
-fn yaml_scalar(path: &str, field: &YamlField) -> Result<String, FrontmatterError> {
-    let value = field.value.trim();
-    if value.starts_with('"') {
-        return serde_json::from_str(value).map_err(|error| FrontmatterError::Malformed {
-            path: path.to_string(),
-            reason: format!("{} must be a string: {error}", field.key),
-        });
-    }
-    Ok(value.trim_matches('\'').to_string())
+/// Remove a leading run of digits whose full length is within `lengths`.
+fn strip_number(text: &str, lengths: std::ops::RangeInclusive<usize>) -> Option<&str> {
+    let rest = text.trim_start_matches(|character: char| character.is_ascii_digit());
+    lengths.contains(&(text.len() - rest.len())).then_some(rest)
 }
 
-fn yaml_list(path: &str, field: &YamlField) -> Result<Vec<String>, FrontmatterError> {
-    if !field.value.trim().is_empty() {
-        return inline_list(path, field);
-    }
-    let key = field.key;
-    let mut values = Vec::new();
-    for line in field.tail.lines().take_while(|line| line.starts_with(' ')) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(value) = trimmed.strip_prefix("- ") else {
-            return Err(FrontmatterError::Malformed {
-                path: path.to_string(),
-                reason: format!("{key} must be a JSON-compatible YAML sequence"),
-            });
-        };
-        values.push(value.trim_matches('"').to_string());
-    }
-    if values.is_empty() {
-        return Err(FrontmatterError::Malformed {
-            path: path.to_string(),
-            reason: format!("{key} must contain at least one path"),
-        });
-    }
-    Ok(values)
+/// Remove `D{1,2}:D{2}:D{2}(\.D*)?`.
+fn strip_clock(text: &str) -> Option<&str> {
+    let rest = strip_number(text, 1..=2)?.strip_prefix(':')?;
+    let rest = strip_number(rest, 2..=2)?.strip_prefix(':')?;
+    let rest = strip_number(rest, 2..=2)?;
+    Some(rest.strip_prefix('.').map_or(rest, |fraction| {
+        fraction.trim_start_matches(|character: char| character.is_ascii_digit())
+    }))
 }
 
-fn inline_list(path: &str, field: &YamlField) -> Result<Vec<String>, FrontmatterError> {
-    serde_json::from_str(field.value.trim()).map_err(|error| FrontmatterError::Malformed {
-        path: path.to_string(),
-        reason: format!(
-            "{} must be a JSON-compatible YAML sequence: {error}",
-            field.key
-        ),
-    })
+/// Match nothing, or `[ \t]*(Z|[+-]D{1,2}(:D{2})?)`.
+fn is_zone_suffix(text: &str) -> bool {
+    let zone = text.trim_start_matches(BLANKS);
+    text.is_empty()
+        || zone == "Z"
+        || zone
+            .strip_prefix(['+', '-'])
+            .and_then(|offset| strip_number(offset, 1..=2))
+            .is_some_and(|rest| {
+                rest.is_empty()
+                    || rest
+                        .strip_prefix(':')
+                        .and_then(|minutes| strip_number(minutes, 2..=2))
+                        == Some("")
+            })
 }
 
 fn marked_headings(contents: &str) -> Vec<String> {
