@@ -112,7 +112,7 @@ Integrate T001–T004. Verify exact bodies and counts from the full diff. Run `t
 
 ### Wave 2D — Default regression coverage and refresh routing
 
-- [ ] **T009 [P] [US1, US3]** · **Claude Opus 5.6 Low** · Depends: T008 · **FR-001–FR-005, FR-008–FR-011 → AC-01, AC-02, AC-03, AC-06, AC-07**
+- [x] **T009 [P] [US1, US3]** · **Claude Opus 5.6 Low** · Depends: T008 · **FR-001–FR-005, FR-008–FR-011 → AC-01, AC-02, AC-03, AC-06, AC-07**
   - **Writable only:** `tests/init.rs`.
   - Keep the bare helper bare. Add a literal no-flag fresh Git case with a test-owned routed server on PATH, 34 files/eight patterns, no duplicate trees and all default outputs. Cover no server, preview, byte-stable second run, exact v1 record count, alternate explicit Claude helper for named Claude cases, single-agent isolation, no Codex project default, prior Claude/Pi installs, foreign extension, owner guidance including pre-existing Codex text, override and worker safeguards. Test valid owner merges, aliases, restrictive filters, inherited entries, dedup and explicit Antigravity → default transition. Table-drive invalid selected inputs, including blank, malformed, wrong root/arrays/entries/filters, non-UTF-8, exactly 262,144 bytes, overflow before/after merge, non-regular file, symlinked files/parents, malformed markers and unsafe backup. Compare full snapshots of project and separate HOME and check named nonzero errors.
   - **Check:** `timeout 900 cargo test --test init --test init_pi`.
@@ -120,7 +120,7 @@ Integrate T001–T004. Verify exact bodies and counts from the full diff. Run `t
   - **Writable only:** `tests/init_rule_install.rs`, `tests/checkpoint.rs`.
   - Compare all installed rule bytes to the embedded catalog and strict size limit. Verify counts 34 fresh, 0 unchanged-plan, 1 edited with backup; entry/bridge are distinct labels. Cover bare guidance-only and all four explicit guidance-only variants. Verify no project config, ignore change, settings or extensions, the unchanged personal checkpoint policy including explicit Antigravity, and no mutations on preview or failure. Keep symlink and non-file regressions.
   - **Check:** `timeout 600 cargo test --test init_rule_install --test checkpoint --test jev_auto_install`.
-- [ ] **T011 [P] [US4]** · **Claude Opus 5.6 Low** · Depends: T006, T008 · **FR-003–FR-005, FR-008, FR-013 → AC-02, AC-03, AC-09**
+- [x] **T011 [P] [US4]** · **Claude Opus 5.6 Low** · Depends: T006, T008 · **FR-003–FR-005, FR-008, FR-013 → AC-02, AC-03, AC-09**
   - **Writable only:** `src/init/pi_installations.rs`, `src/init/managed_refresh.rs`, `src/init/current_project.rs`, `src/init/rules.rs`.
   - Complete D-006 selection recovery and identity validation based on stable v1 target/agent and known guidance. Preserve combined enrollment on verified session start, narrower registration and current-project fast path. Validate existing records before use. Separate collision/Claude settings eligibility from Pi ownership. Untracked Pi adoption must not enroll a bridge. Refresh only existing tracked manifests in the same managed batch, preserving owner filters, marker opt-outs, deleted rules, current-project-only settings creation, independent legacy records, binary/root checks and existing limits. No scan or updater rewrite.
   - **Check:** `timeout 900 cargo test --test current_refresh --test managed_upgrade --test installation_registry --test pi_upgrade --test state_concurrency_guidance` and `timeout 600 cargo test --lib init::managed_refresh`.
