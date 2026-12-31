@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::antigravity::{BridgeScope, plan_manifest};
 use super::fs::Mode;
 use super::runner::{PlannedWrite, labels, select_changes, stage_and_commit};
 use super::*;
@@ -19,7 +20,7 @@ pub struct GlobalInitSummary {
     pub rules: rules::Installed,
 }
 
-/// Install global Claude, Codex, and Pi configuration below `home`.
+/// Install global Claude, Codex, Pi, and Antigravity configuration below `home`.
 pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     if !home.is_absolute() {
         return Err(InitError::UnwritableTarget {
@@ -35,6 +36,7 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     let pi_settings = home.join(".pi/agent/settings.json");
     let pi_extension = home.join(".pi/agent/extensions/lgtm.ts");
     let pi_backup = pi_extension.with_file_name("lgtm.ts.bak");
+    let antigravity_manifest = BridgeScope::Global.target(home);
     let mut targets = vec![
         claude_settings.clone(),
         codex_hooks.clone(),
@@ -43,6 +45,7 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         pi_settings.clone(),
         pi_extension.clone(),
         pi_backup.clone(),
+        antigravity_manifest.clone(),
     ];
     targets.extend(rules::target_paths(home, InitAgent::Claude));
     let target_refs: Vec<&Path> = targets.iter().map(PathBuf::as_path).collect();
@@ -58,6 +61,11 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     let pi_agents_render = render_agents(&pi_agents)?;
     let pi_settings_render =
         pi_config::render_codemode_settings(pi_config::validate_settings(&pi_settings)?);
+    let antigravity_render = plan_manifest(
+        home,
+        BridgeScope::Global,
+        read_if_exists(&antigravity_manifest)?.as_deref(),
+    )?;
     let (guidance, rules) = rules::plan(home, InitAgent::Claude)?;
     let pi_plan = pi::plan(
         &pi_extension,
@@ -74,6 +82,7 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         (pi_settings, pi_settings_render, Mode::Private),
         (pi_plan.backup, pi_plan.backup_contents, Mode::Project),
         (pi_plan.target, pi_plan.target_contents, Mode::Project),
+        (antigravity_manifest, antigravity_render, Mode::Private),
     ]
     .into_iter()
     .map(|(path, render, mode)| PlannedWrite::new(home, path, render, mode))
@@ -86,6 +95,8 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         "Pi global extension handles initialized repositories, including nested cwd launches"
             .to_string(),
         "Codex global hooks require review in `/hooks` after changes".to_string(),
+        "Antigravity gets path-scoped rules only from .gemini/config/rules.json, not an always-on entry"
+            .to_string(),
     ];
     if home.join(".codex/AGENTS.override.md").is_file() {
         notes.push(
@@ -101,6 +112,10 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     }
     if dry_run {
         notes.insert(0, "dry-run: no files changed".to_string());
+        notes.push(
+            "a real run also registers these files for lgtm update and maintains personal extensions; the planned files above do not include that"
+                .to_string(),
+        );
         return Ok(GlobalInitSummary {
             files_written,
             notes,
@@ -109,12 +124,7 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     }
 
     stage_and_commit(changes)?;
-    super::pi_installations::register(
-        home,
-        &pi_extension,
-        &pi::hook_binary()?,
-        pi::ExtensionScope::Global,
-    )?;
+    super::pi_installations::register_global(home, &pi_extension, &pi::hook_binary()?)?;
     notes.push(
         "LGTM-managed global files registered for automatic refresh by lgtm update".to_string(),
     );

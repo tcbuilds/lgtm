@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::antigravity::{BridgeScope, plan_manifest};
 use super::fs::{
     BatchWrite, Commit, Mode, commit_batch, commit_write, create_dir_all, preflight_file_targets,
     preflight_targets,
@@ -62,6 +63,7 @@ pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
     }
     if is_global {
         plan_global_guidance(root, known_guidance, &mut writes)?;
+        plan_global_bridge(root, home, known_guidance, &mut writes)?;
     }
     if !rules_only {
         if is_global || agent == InitAgent::Claude {
@@ -116,6 +118,32 @@ fn plan_global_guidance(
         {
             writes.push((target, bytes));
         }
+    }
+    Ok(())
+}
+
+/// Refresh a tracked personal Antigravity manifest that still exists. Deleting
+/// it is an opt-out, and one LGTM never enrolled belongs to its owner.
+fn plan_global_bridge(
+    root: &Path,
+    home: &Path,
+    known: &[PathBuf],
+    writes: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), InitError> {
+    let target = BridgeScope::Global.target(root);
+    if !known.contains(&target) {
+        return Ok(());
+    }
+    preflight_targets(root, &[&target])?;
+    preflight_file_targets(&[&target])?;
+    let Some(existing) = read_if_exists(&target)? else {
+        return Ok(());
+    };
+    // Entries may spell HOME as the owner does; the registry stores it resolved.
+    let is_home = std::fs::canonicalize(home).is_ok_and(|resolved| resolved == root);
+    let spelled_root = if is_home { home } else { root };
+    if let Some(bytes) = plan_manifest(spelled_root, BridgeScope::Global, Some(&existing))? {
+        writes.push((target, bytes));
     }
     Ok(())
 }
@@ -341,6 +369,105 @@ mod tests {
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// Refresh a global installation that has one stale managed rule.
+    fn refresh_global(scratch: &Scratch, known: &[PathBuf]) -> Result<usize, InitError> {
+        let rules = scratch.0.join(".claude/rules");
+        fs::create_dir_all(&rules).expect("rules directory");
+        fs::write(rules.join("rust.md"), "stale").expect("stale rule");
+        refresh(&Request {
+            root: &scratch.0,
+            agent: InitAgent::Pi,
+            is_global: true,
+            rules_only: false,
+            known_guidance: known,
+            codex_digest: None,
+            home: &scratch.0,
+            absent_pi_settings: AbsentPiSettings::Keep,
+        })
+    }
+
+    fn known_guidance(scratch: &Scratch, bridge: Option<PathBuf>) -> Vec<PathBuf> {
+        let mut known = guidance_paths(&scratch.0, InitAgent::Pi, true);
+        known.extend(bridge);
+        known
+    }
+
+    const BRIDGE: &str = ".gemini/config/rules.json";
+
+    #[test]
+    fn global_refresh_merges_only_a_tracked_manifest_that_still_exists() {
+        for (name, tracked, contents, is_merged) in [
+            ("tracked", true, Some(r#"{"owner":1}"#), true),
+            ("untracked", false, Some(r#"{"owner":1}"#), false),
+            ("deleted", true, None, false),
+        ] {
+            let scratch = Scratch::new(name);
+            let bridge = scratch.0.join(BRIDGE);
+            if let Some(contents) = contents {
+                fs::create_dir_all(scratch.0.join(".gemini/config")).expect("directory");
+                fs::write(&bridge, contents).expect("manifest");
+            }
+            let known = known_guidance(&scratch, tracked.then(|| bridge.clone()));
+
+            refresh_global(&scratch, &known).expect("refresh");
+
+            assert_ne!(
+                scratch.read(".claude/rules/rust.md").as_deref(),
+                Some("stale")
+            );
+            let after = scratch.read(BRIDGE);
+            if !is_merged {
+                assert_eq!(after.as_deref(), contents, "{name}");
+                continue;
+            }
+            let merged: Value = serde_json::from_str(&after.expect("kept")).expect("JSON");
+            assert_eq!(merged["owner"], 1);
+            assert_eq!(merged["entries"].as_array().map(Vec::len), Some(2));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let metadata = fs::metadata(&bridge).expect("metadata");
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unusable_tracked_manifest_stops_every_global_write() {
+        let oversized = " ".repeat(crate::init::MAX_READ_BYTES as usize + 1);
+        for (name, contents) in [("invalid", "{"), ("oversized", oversized.as_str())] {
+            let scratch = Scratch::new(name);
+            let bridge = scratch.0.join(BRIDGE);
+            fs::create_dir_all(scratch.0.join(".gemini/config")).expect("directory");
+            fs::write(&bridge, contents).expect("manifest");
+            let known = known_guidance(&scratch, Some(bridge));
+            refresh_global(&scratch, &known).expect_err(name);
+            assert_eq!(
+                scratch.read(".claude/rules/rust.md").as_deref(),
+                Some("stale")
+            );
+            assert_eq!(scratch.read(BRIDGE).as_deref(), Some(contents));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_tracked_manifest_stops_every_global_write() {
+        let scratch = Scratch::new("linked");
+        let bridge = scratch.0.join(BRIDGE);
+        fs::create_dir_all(scratch.0.join(".gemini/config")).expect("directory");
+        fs::write(scratch.0.join("owner.json"), "{}").expect("owner file");
+        std::os::unix::fs::symlink(scratch.0.join("owner.json"), &bridge).expect("link");
+        let known = known_guidance(&scratch, Some(bridge));
+        let error = refresh_global(&scratch, &known).expect_err("linked manifest");
+        assert!(matches!(error, InitError::SymlinkTarget { .. }), "{error}");
+        assert_eq!(
+            scratch.read(".claude/rules/rust.md").as_deref(),
+            Some("stale")
+        );
+        assert_eq!(scratch.read("owner.json").as_deref(), Some("{}"));
     }
 
     #[test]

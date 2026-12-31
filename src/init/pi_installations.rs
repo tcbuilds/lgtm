@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
+use super::antigravity::BridgeScope;
 use super::fs::{
     commit_write, preflight_file_targets, preflight_targets, stage_private_write, stage_write,
 };
@@ -42,12 +43,63 @@ impl Tally {
     }
 }
 
+/// Register a Pi extension, keeping a personal Antigravity manifest tracked only
+/// if this installation already tracks one.
 pub(crate) fn register(
     home: &Path,
     target: &Path,
     binary: &str,
     scope: ExtensionScope,
 ) -> Result<(), InitError> {
+    let mut installation = extension_installation(home, target, binary, scope)?;
+    if installation.global {
+        let previous = recorded_guidance(home, &installation)?;
+        retain_global_bridge(&mut installation, &previous);
+    }
+    persist(home, installation)
+}
+
+/// Register a global init, the only caller that starts tracking the personal
+/// Antigravity manifest.
+pub(super) fn register_global(home: &Path, target: &Path, binary: &str) -> Result<(), InitError> {
+    let mut installation = extension_installation(home, target, binary, ExtensionScope::Global)?;
+    if let Some(managed) = installation.managed.as_mut() {
+        let bridge = BridgeScope::Global.target(&managed.root);
+        managed.guidance.push(bridge);
+    }
+    persist(home, installation)
+}
+
+/// The guidance recorded for this same installation, if it is registered.
+fn recorded_guidance(home: &Path, installation: &Installation) -> Result<Vec<PathBuf>, InitError> {
+    check_record(home, installation)?;
+    let path = record_path(home, installation);
+    if read_if_exists(&path)?.is_none() {
+        return Ok(Vec::new());
+    }
+    let recorded =
+        read_installation(&path).map_err(|reason| InitError::UnwritableTarget { path, reason })?;
+    Ok(recorded
+        .managed
+        .map(|managed| managed.guidance)
+        .unwrap_or_default())
+}
+
+fn retain_global_bridge(installation: &mut Installation, previous: &[PathBuf]) {
+    if let Some(managed) = installation.managed.as_mut() {
+        let bridge = BridgeScope::Global.target(&managed.root);
+        if previous.contains(&bridge) {
+            managed.guidance.push(bridge);
+        }
+    }
+}
+
+fn extension_installation(
+    home: &Path,
+    target: &Path,
+    binary: &str,
+    scope: ExtensionScope,
+) -> Result<Installation, InitError> {
     if !home.is_absolute() || !Path::new(binary).is_absolute() {
         return Err(InitError::UnwritableTarget {
             path: target.to_path_buf(),
@@ -68,16 +120,13 @@ pub(crate) fn register(
             reason: "Pi installation has no root".to_string(),
         })?;
     let managed = managed_record(root, super::InitAgent::Pi, global, false);
-    persist(
-        home,
-        Installation {
-            version: 1,
-            target,
-            binary: PathBuf::from(binary),
-            global,
-            managed: Some(managed),
-        },
-    )
+    Ok(Installation {
+        version: 1,
+        target,
+        binary: PathBuf::from(binary),
+        global,
+        managed: Some(managed),
+    })
 }
 
 pub(super) fn managed_record(
@@ -412,13 +461,17 @@ pub(super) fn refresh_managed(
             managed.root.display()
         )
     })?;
-    managed.guidance =
+    let guidance =
         super::managed_refresh::guidance_paths(&managed.root, agent, installation.global);
+    let previous = std::mem::replace(&mut managed.guidance, guidance);
     if agent == super::InitAgent::Codex && !installation.global {
         managed.codex_digest = Some(format!(
             "{:x}",
             Sha256::digest(super::rules::agents_document().as_bytes())
         ));
+    }
+    if installation.global {
+        retain_global_bridge(installation, &previous);
     }
     Ok(Some(count))
 }
@@ -524,4 +577,54 @@ pub(super) fn refresh_one(installation: &Installation) -> Result<usize, String> 
         writes += 1;
     }
     Ok(writes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    const BINARY: &str = "/opt/lgtm/bin/lgtm";
+
+    fn tracks_bridge(home: &Path, target: &Path) -> bool {
+        let installation =
+            extension_installation(home, target, BINARY, ExtensionScope::Global).expect("record");
+        let guidance = recorded_guidance(home, &installation).expect("recorded guidance");
+        guidance.contains(&home.join(".gemini/config/rules.json"))
+    }
+
+    #[test]
+    fn only_global_init_tracks_the_bridge_and_later_registration_and_refresh_keep_it() {
+        let home = std::env::temp_dir().join(format!("lgtm-bridge-{}", std::process::id()));
+        fs::create_dir_all(home.join(".pi/agent/extensions")).expect("extension directory");
+        let home = fs::canonicalize(home).expect("resolved home");
+        let target = home.join(".pi/agent/extensions/lgtm.ts");
+        fs::write(&target, "// owner extension").expect("extension");
+        let register = || register(&home, &target, BINARY, ExtensionScope::Global);
+
+        register().expect("first registration");
+        let session_start_enrolled = tracks_bridge(&home, &target);
+        register_global(&home, &target, BINARY).expect("global init");
+        let init_enrolled = tracks_bridge(&home, &target);
+        register().expect("second registration");
+        let registration_kept = tracks_bridge(&home, &target);
+
+        let probe = extension_installation(&home, &target, BINARY, ExtensionScope::Global)
+            .expect("identity");
+        let path = record_path(&home, &probe);
+        let mut installation = read_installation(&path).expect("record");
+        refresh_managed(&mut installation, &home, AbsentPiSettings::Keep).expect("refresh");
+        persist(&home, installation).expect("persist");
+        let refresh_kept = tracks_bridge(&home, &target);
+        let recreated = home.join(".gemini").exists();
+        fs::write(&path, "{").expect("corrupt record");
+        let corrupt = register();
+        fs::remove_dir_all(&home).expect("cleanup");
+
+        assert!(!session_start_enrolled);
+        assert!(init_enrolled && registration_kept && refresh_kept);
+        assert!(!recreated, "refresh must not create a missing manifest");
+        assert!(matches!(corrupt, Err(InitError::UnwritableTarget { .. })));
+    }
 }

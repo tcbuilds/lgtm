@@ -25,6 +25,7 @@ use crate::detect::{Detection, detect};
 use crate::discovery::{DiscoveryError, Workspace};
 use crate::fsutil::open_regular_file;
 
+mod antigravity;
 pub mod checkpoint;
 mod codex;
 mod config;
@@ -190,8 +191,8 @@ pub enum InitError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
-    /// An existing `.claude/settings.json` is not valid JSON; init refuses to
-    /// overwrite it so hand-authored settings are never lost.
+    /// An existing agent settings file or Antigravity rules manifest is not valid
+    /// JSON; init refuses to overwrite it so hand-authored content is never lost.
     #[error("existing settings are malformed: path={path} reason={reason} retryable=false")]
     MalformedSettings {
         /// The settings file that could not be parsed.
@@ -199,8 +200,8 @@ pub enum InitError {
         /// The parse error describing why it is invalid.
         reason: String,
     },
-    /// An existing `.claude/settings.json` is valid JSON but not a JSON object,
-    /// so hook entries cannot be merged into it.
+    /// An existing agent settings file or Antigravity rules manifest is valid
+    /// JSON but not a JSON object, so LGTM entries cannot be merged into it.
     #[error("existing settings are not a JSON object: path={path} retryable=false")]
     SettingsNotObject {
         /// The settings file whose root is not an object.
@@ -224,7 +225,8 @@ pub enum InitError {
         /// The event key whose value is not an array.
         event: String,
     },
-    /// An existing agent settings field cannot be safely merged.
+    /// An existing agent settings or Antigravity rules manifest field cannot be
+    /// safely merged.
     #[error(
         "existing settings field has the wrong type: path={path} field={field} retryable=false"
     )]
