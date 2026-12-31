@@ -153,7 +153,17 @@ their own trusted runtime and governed-read bindings.
 
 ## Installation and rollback
 
-Project setup uses `lgtm init --agent pi`. It writes the owned extension to
+Plain `lgtm init` sets up Pi together with [Claude Code](claude.md) and
+[Antigravity](antigravity.md). Use `lgtm init --agent pi` for Pi alone. Up to
+v0.17.0, only the second form set up Pi.
+
+Both forms install the shared rules under `.claude/rules/` and a compact managed
+block in `AGENTS.md`. If `.pi/extensions/lgtm.ts` is your own extension, init
+leaves it unchanged, prints a note that Pi enforcement is not installed, and
+finishes the other files. With `--rules-only`, init writes no `.pi/` files in the
+project.
+
+Project setup writes the owned extension to
 `.pi/extensions/lgtm.ts`, merges unpinned project package defaults into
 `.pi/settings.json`, and merges the configured language-server routes into
 `.pi/pi-lsp.json`. Init and refresh remove only the exact old pins shipped by
@@ -273,7 +283,7 @@ Limits:
 
 Global setup uses the existing `lgtm init -g` command and writes the owned
 extension to `~/.pi/agent/extensions/lgtm.ts` alongside the other global harness
-files. Both generated extension files embed the absolute executable path, are
+files, including Antigravity's `~/.gemini/config/rules.json`. Both generated extension files embed the absolute executable path, are
 upgraded only when their LGTM ownership markers match, and keep one
 collision-safe `.bak` copy before a first upgrade. A user-authored extension at
 either path is preserved. Remove the owned extension and its backup to roll back
@@ -306,7 +316,9 @@ them. Only canonical Pi extensions pointing to that executable are changed;
 customized, repointed, missing, or disabled extensions are preserved. Existing
 hook events are reconciled without re-adding removed events, except for the
 one-time Claude failure-hook migration described in
-[shell change tracking](../shell-change-tracking.md). Repo policy and
+[shell change tracking](../shell-change-tracking.md). A deleted
+`.agents/rules.json` or `AGENTS.md` block stays removed, and projects set up before
+Antigravity support do not gain a manifest until you run init. Repo policy and
 command configuration, owner settings, and custom files remain untouched. Edited
 shipped rules are backed up using the existing init backup behavior.
 
@@ -369,7 +381,7 @@ exits with status 0. Registered installations are refreshed as usual.
 
 | Reason | What to do |
 | --- | --- |
-| Not an LGTM project | Change directory, or run `lgtm init --agent pi`. |
+| Not an LGTM project | Change directory, or run `lgtm init` (`--agent pi` for Pi alone). |
 | Pi extension missing or disabled | Run `lgtm init --agent pi` to enable it. |
 | Edited Pi extension | Keep your edits, or move the file away and run init. |
 | Different executable | Run that `lgtm`, or run init again with this one. |

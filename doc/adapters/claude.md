@@ -3,6 +3,27 @@
 This guide describes the observer-only source change. It is not a claim that
 an installed release or running Claude session has already changed.
 
+## Set up
+
+```bash
+lgtm init                 # Claude Code, Pi, and Antigravity together
+lgtm init --agent claude  # Claude Code only
+```
+
+Both write the hooks in `.claude/settings.json` and the 34 rule files under
+`.claude/rules/`, plus the shared `.lgtm/` files and ignore rule. The first also
+sets up [Pi](pi.md) and [Antigravity](antigravity.md) in the same batch, with a
+compact block in `AGENTS.md`. Up to v0.17.0, plain `lgtm init` set up Claude Code
+only.
+
+`lgtm init --agent claude --rules-only` writes the rule files and nothing else in
+the project. Add `--dry-run` to preview a full setup; it cannot be combined with
+`--rules-only`.
+
+All three agents share `.claude/rules/`. Claude Code uses the `paths` field in
+each file; the `trigger` and `globs` fields are for Antigravity. Editing an
+installed rule changes the guidance that agents read, not LGTM's checks.
+
 ## Automatic behavior
 
 - Session and prompt hooks provide relevant engineering guidance.

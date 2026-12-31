@@ -1,0 +1,204 @@
+# Google Antigravity guidance
+
+LGTM gives Antigravity the same rule files that Claude Code and Pi read. It adds
+one manifest, `.agents/rules.json`, that points at `.claude/rules/`. There is no
+second copy of the rules.
+
+**Live status: pending.** LGTM's offline tests cover the files described here.
+Whether a running Antigravity session loads them has not been verified yet. See
+the [live verification checklist](#live-verification-checklist).
+
+## Scope: guidance only
+
+LGTM installs no Antigravity hooks. There is no `.agents/hooks.json` and no
+`lgtm hook --adapter antigravity` command. LGTM does not observe Antigravity
+sessions, record evidence from them, or change their permissions. To run the
+checks, use `lgtm check` yourself or in CI.
+
+## Commands
+
+| Command | What it writes for Antigravity |
+| --- | --- |
+| `lgtm init` | Rules, a compact `AGENTS.md` entry, and `.agents/rules.json`, with the Claude Code and Pi setup |
+| `lgtm init --agent antigravity` | Rules and `.agents/rules.json`, with the shared `.lgtm/` files and ignore rule |
+| `lgtm init --agent antigravity --rules-only` | Rules and `.agents/rules.json` only |
+| `lgtm init -g` | Rules under `~/.claude/rules/` and `~/.gemini/config/rules.json`, with the other global setup |
+
+Add `--dry-run` to preview any of these except the `--rules-only` form; the CLI
+refuses that combination. `--agent antigravity` never writes `AGENTS.md`,
+`.claude/settings.json`, or `.pi/` in the project.
+
+Like every successful init, these commands also handle LGTM's personal files: the
+Pi checkpoint extension, the private installation record, and retirement of the
+old JEV Auto router.
+
+## The project manifest
+
+A default `lgtm init` writes this content:
+
+```json
+{
+  "entries": [
+    { "path": ".claude/rules", "exclude": ["standards.md"] },
+    { "path": ".claude/rules/patterns" }
+  ]
+}
+```
+
+Google documents the manifest in [Rules](https://antigravity.google/docs/rules)
+and the search in
+[Customization discovery](https://antigravity.google/docs/customization-discovery).
+Each directory is scanned one level deep, so `patterns/` needs its own entry.
+
+### One copy of the standards
+
+`standards.md` is the always-on rule. The managed block in `AGENTS.md` carries
+the same standards, so loading both would repeat them. LGTM decides as follows:
+
+| Project | `standards.md` in the manifest |
+| --- | --- |
+| Default init, full or `--rules-only` | Excluded; `AGENTS.md` supplies the standards |
+| `--agent antigravity`, `AGENTS.md` already has the LGTM block | Excluded; `AGENTS.md` is not changed |
+| `--agent antigravity`, no LGTM block in `AGENTS.md` | Not excluded; the rule file is the only copy |
+
+An `AGENTS.md` with only your own text does not count as an LGTM block.
+
+LGTM never removes an exclusion. If you delete the block from `AGENTS.md`, also
+remove `standards.md` from `exclude`, or Antigravity gets no always-on standards.
+Refresh does not add the exclusion back while the block is gone.
+
+## Your manifest is kept
+
+If `.agents/rules.json` exists, LGTM adds only what is missing:
+
+- `inherits`, unknown fields, other entries, their order, and duplicates stay.
+- An entry that already names a rule directory counts, including spellings such
+  as `./.claude/rules/` or the absolute path. LGTM does not resolve links or
+  `..` in these paths.
+- Your `include_only` and `exclude` values stay. LGTM may append `standards.md`
+  to `exclude`, but does not add a second entry to get around your filter.
+- A second run changes nothing. When LGTM does change the file, whitespace and
+  the order of keys inside an object can change.
+
+Init stops with an error, before it writes any project file, when the manifest:
+
+- is blank, is not valid JSON, or is not a JSON object;
+- has `entries` or `inherits` that are not lists of objects with a nonblank
+  `path`, or filters that are not lists of strings;
+- is a symlink, is under a symlinked directory in the project, or is not a
+  regular file;
+- is larger than 256 KiB (262,144 bytes), or would be after the merge.
+
+The error names the file and, for a wrong type, the field. It does not print the
+contents.
+
+## Rule files
+
+The 34 files under `.claude/rules/` include eight under `patterns/`. For
+Antigravity, each carries a `trigger` and, for path-scoped rules, one `globs`
+string without braces. Every shipped file is smaller than 24,000 bytes, so that
+Antigravity does not cut it off. See the
+[rule file format](../../templates/claude-rules/README.md#frontmatter).
+
+`state-and-concurrency.md` is broader for Antigravity than for the other agents.
+Its exact extension list would exceed the size limit, so its 94 patterns end in
+`.*`. A file such as `state/README.md` can therefore match. The rule text says
+that a name is only a hint and limits the advice to code that owns state or
+coordinates work.
+
+Installed rules are guidance. Editing them never changes the policy that LGTM
+enforces: that is compiled into the binary
+([ADR-0013](../adr/0013-rule-files-as-single-source.md)).
+
+## Personal scope
+
+`lgtm init -g` writes `$HOME/.gemini/config/rules.json`. For a home directory of
+`/home/dev`, it contains:
+
+```json
+{
+  "entries": [
+    { "path": "/home/dev/.claude/rules", "exclude": ["standards.md"] },
+    { "path": "/home/dev/.claude/rules/patterns" }
+  ]
+}
+```
+
+LGTM writes your actual absolute path, never `~/`. The merge and safety rules are
+the same as for a project.
+
+This scope supplies path-scoped rules only. It excludes `standards.md` so that an
+initialized project does not get the standards twice. A project without its own
+init therefore gets no always-on LGTM standards in Antigravity; run `lgtm init`
+there to add them.
+
+Live discovery of this file is **not verified**. If Antigravity proves not to
+support it, use project init.
+
+## Refresh and opt-out
+
+`lgtm refresh` and `lgtm update` maintain registered installations. Projects set
+up before Antigravity support do not gain a manifest this way: run `lgtm init` or
+`lgtm init --agent antigravity` once.
+
+- **Turn the manifest off:** delete `.agents/rules.json`. Refresh does not create
+  it again; a new default or Antigravity init does.
+- **Keep your own entries but narrow LGTM's:** add `include_only` or `exclude` to
+  its entries. LGTM keeps those filters. If you delete an LGTM entry but keep the
+  file, the next refresh of a registered installation adds the entry again.
+- **Drop one rule:** delete the file. Refresh does not restore it; init does.
+
+An invalid manifest stops the refresh of that installation before any of its
+managed files change. Repair the file and run `lgtm refresh` again.
+
+## Backups and rollback
+
+When init or refresh replaces a rule that differs from the shipped version, it
+first saves the old bytes beside it as `<rule>.<sha256>.bak`. The manifest has no
+backup because your content stays in it. Keep it in Git.
+
+To restore an edit, copy the backup over the rule. The next init or refresh
+replaces that rule again, so keep lasting changes in a file with your own name.
+
+To remove the Antigravity setup:
+
+1. If LGTM created the whole manifest, delete it. Otherwise remove only the two
+   `.claude/rules` entries, or only the exclusion that LGTM added. For a
+   registered installation, also move its record out of
+   `$HOME/.local/state/lgtm/pi-installations/`, or refresh adds them again. That
+   record can also cover the project's Claude Code and Pi files, which then stop
+   refreshing.
+2. Keep `.claude/rules/` while Claude Code or Pi uses it.
+3. In `AGENTS.md`, remove only the block between
+   `<!-- lgtm-pi-guidance:start -->` and `<!-- lgtm-pi-guidance:end -->`, and
+   only if Pi no longer needs it.
+
+Start a new Antigravity session after any of these changes.
+
+## Live verification checklist
+
+Every step below is **pending**. Use an isolated Antigravity profile and a
+throwaway Git repository. Do not copy credentials or change your normal profile.
+For each step, record the LGTM and Antigravity versions and which rule files the
+session shows as loaded. A model's claim that it read a rule is not evidence, and
+a login failure proves nothing about support.
+
+Use a fresh session for each step.
+
+- [ ] **Both directories (pending):** run `lgtm init`, then open `src/lib.rs`.
+  Expect `rust.md` and `patterns/rust.md`. Remove the `patterns` entry in a copy
+  of the repository; `patterns/rust.md` should no longer load.
+- [ ] **One copy of the standards (pending):** expect the standards once, from
+  `AGENTS.md`. Remove the exclusion in a copy and compare. Then run
+  `lgtm init --agent antigravity` in a new repository and expect them once, from
+  `standards.md`.
+- [ ] **Filters (pending):** give the first entry both `include_only` and
+  `exclude`, and record which one wins.
+- [ ] **State rule (pending):** open `src/worker.rs` and expect
+  `state-and-concurrency.md`, complete to its last heading and without raw
+  frontmatter. Open `src/lib.rs` and expect it not to load. Record what happens
+  for `state/README.md`.
+- [ ] **Personal scope (pending):** run `lgtm init -g` in the isolated profile and
+  open a Rust file in a project without `.agents/rules.json`. Expect both home
+  directories. Delete `~/.gemini/config/rules.json` and compare. Then check that
+  a project set up with `lgtm init` still shows the standards once.
