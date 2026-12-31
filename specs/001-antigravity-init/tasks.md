@@ -16,14 +16,14 @@
 
 ### Wave 1A — Accept the metadata
 
-- [ ] **T001 [US2]** · **Claude Opus 5.6 Low** · Depends: verified planning commit · **FR-006, FR-007 → AC-04**
+- [x] **T001 [US2]** · **Claude Opus 5.6 Low** · Depends: verified planning commit · **FR-006, FR-007 → AC-04**
   - **Writable only:** `src/policy/frontmatter.rs`, `policy/rule.schema.json`, `src/policy/frontmatter_tests.rs`.
   - Extend the closed schema and YAML/JSON handling per D-002. Accept the four triggers, optional strings, and strict folded `globs: >-`. Reject blank arms, braces, missing glob data, invalid types, malformed folds and unknown keys. Keep `rules:` last. Adjust only the existing `RuleFrontmatter` test literal for the optional fields. Keep the validator and enforcement source unchanged.
   - **Check:** `timeout 600 cargo test --lib policy::frontmatter` and `timeout 300 cargo run -- compile --validate`. Existing catalog still validates before migration. Negative and new-catalog integration evidence follows in T004.
 
 ### Wave 1B — Translate the shipped metadata
 
-- [ ] **T002 [US2]** · **Claude Opus 5.6 Low** · Depends: T001 · **FR-006, FR-007, FR-008 → AC-04, AC-05**
+- [x] **T002 [US2]** · **Claude Opus 5.6 Low** · Depends: T001 · **FR-006, FR-007, FR-008 → AC-04, AC-05**
   - **Writable only:** the following 34 exact source files. This is one behavior assignment: path selection and its bounded state exception. No edits to installed rules, tracked scripts or rule bodies.
 
 ```text
@@ -68,11 +68,11 @@ templates/claude-rules/rules/patterns/typescript.md
 
 ### Wave 1C — Pin exact bytes and prove scope
 
-- [ ] **T003 [P] [US2, US4]** · **Terra Medium** · Depends: T002 verified bytes and parent-checked path/hash list · **FR-007, FR-013 → AC-04, AC-09**
+- [x] **T003 [P] [US2, US4]** · **Terra Medium** · Depends: T002 verified bytes and parent-checked path/hash list · **FR-007, FR-013 → AC-04, AC-09**
   - **Writable only:** `src/init/template_digests.rs`.
   - Substitute exactly the 34 verified hashes in `CURRENT_TEMPLATE_DIGESTS` by destination path, including `standards.md`. No reorder, release relabel, legacy changes or generated `AGENTS.md` digest change. If the generated document differs, stop and return the evidence to T002. Never adjust expectations to cover a changed body.
   - **Check:** `timeout 600 cargo test --lib init::rules::tests` and `timeout 120 git diff --check`.
-- [ ] **T004 [P] [US2]** · **Claude Opus 5.6 Low** · Depends: T001, T002 · **FR-006, FR-007, FR-008 → AC-04, AC-05**
+- [x] **T004 [P] [US2]** · **Claude Opus 5.6 Low** · Depends: T001, T002 · **FR-006, FR-007, FR-008 → AC-04, AC-05**
   - **Writable only:** `tests/rule_files.rs`.
   - Exercise both frontmatter forms via the public loader. Cover absent optional fields, four enum values, required glob data, single and folded strings, CRLF, bad indentation, wrong types, blank elements, both braces and unknown fields. Audit all 34 embedded sources, the sole entry, all pattern paths, line limits, byte cap, source-order expansion and the exact state exception. Bound the test's expansion to the finite expected alternatives. Preserve old assertions. Do not generate fixtures or another catalog.
   - **Check:** `timeout 600 cargo test --test rule_files --test rule_scope --test path_injection --test state_concurrency_guidance` and `timeout 300 cargo run -- compile --validate`.
