@@ -1,11 +1,20 @@
 //! End-to-end coverage for the complete plain-init rules installation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use lgtm::policy::frontmatter::{RULE_DOCUMENT_SOURCES, body};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
 mod common;
 use common::TempRepo;
+
+/// Rule documents one install writes below `.claude/rules`.
+const RULE_COUNT: usize = 34;
+/// Antigravity cuts off rule files at this size, so each must stay below it.
+const MAX_RULE_BYTES: usize = 24_000;
 
 fn run_init(repo: &TempRepo, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_lgtm"))
@@ -190,4 +199,436 @@ fn plain_init_rejects_a_non_file_rule_destination_without_partial_init() {
     );
     assert!(!repo.exists(".lgtm/config.json"));
     assert!(!repo.exists(".claude/settings.json"));
+}
+
+/// One `--rules-only` selection and the project guidance it owns.
+struct RulesOnlyMode {
+    agent: Option<&'static str>,
+    has_catalog: bool,
+    has_entry: bool,
+    /// The top-directory manifest entry, when the mode writes a manifest.
+    manifest_top: Option<fn() -> Value>,
+}
+
+const RULES_ONLY_MODES: [RulesOnlyMode; 5] = [
+    RulesOnlyMode {
+        agent: None,
+        has_catalog: true,
+        has_entry: true,
+        manifest_top: Some(top_without_entry_rule),
+    },
+    RulesOnlyMode {
+        agent: Some("claude"),
+        has_catalog: true,
+        has_entry: false,
+        manifest_top: None,
+    },
+    RulesOnlyMode {
+        agent: Some("pi"),
+        has_catalog: true,
+        has_entry: true,
+        manifest_top: None,
+    },
+    RulesOnlyMode {
+        agent: Some("antigravity"),
+        has_catalog: true,
+        has_entry: false,
+        manifest_top: Some(top_with_entry_rule),
+    },
+    RulesOnlyMode {
+        agent: Some("codex"),
+        has_catalog: false,
+        has_entry: true,
+        manifest_top: None,
+    },
+];
+
+fn top_with_entry_rule() -> Value {
+    json!({"path": ".claude/rules"})
+}
+
+fn top_without_entry_rule() -> Value {
+    json!({"path": ".claude/rules", "exclude": ["standards.md"]})
+}
+
+fn manifest(top: Value) -> Value {
+    json!({"entries": [top, {"path": ".claude/rules/patterns"}]})
+}
+
+fn init_args(agent: Option<&'static str>, flags: &[&'static str]) -> Vec<&'static str> {
+    let mut args = vec!["init"];
+    if let Some(agent) = agent {
+        args.extend(["--agent", agent]);
+    }
+    args.extend(flags);
+    args
+}
+
+/// Run init with a HOME outside the project, so each can be checked alone.
+fn run_isolated(repo: &TempRepo, home: &TempRepo, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lgtm"))
+        .args(args)
+        .env("HOME", home.path())
+        .current_dir(repo.path())
+        .output()
+        .expect("lgtm init should execute")
+}
+
+fn succeed(repo: &TempRepo, home: &TempRepo, args: &[&str]) -> String {
+    let output = run_isolated(repo, home, args);
+    assert!(output.status.success(), "{args:?}: {output:?}");
+    String::from_utf8(output.stdout).expect("init report should be UTF-8")
+}
+
+/// Map each embedded rule to its path below `.claude/rules`.
+fn embedded_catalog() -> BTreeMap<PathBuf, Vec<u8>> {
+    RULE_DOCUMENT_SOURCES
+        .iter()
+        .map(|(source, contents)| {
+            let relative = match *source {
+                "templates/claude-rules/CLAUDE.md" => "standards.md",
+                source => source
+                    .strip_prefix("templates/claude-rules/rules/")
+                    .expect("embedded rule should live in the rules template directory"),
+            };
+            (PathBuf::from(relative), contents.as_bytes().to_vec())
+        })
+        .collect()
+}
+
+/// Compare names before bytes, so a failure does not print the whole catalog.
+fn assert_catalog_installed(repo: &TempRepo, context: &str) {
+    let (installed, embedded) = (rule_files(repo), embedded_catalog());
+    assert!(
+        installed.keys().eq(embedded.keys()),
+        "{context}: {:?}",
+        installed.keys()
+    );
+    for (path, contents) in &embedded {
+        assert!(
+            installed[path] == *contents,
+            "{context}: {} differs from its embedded source",
+            path.display()
+        );
+    }
+}
+
+/// Everything below `root`: directories, link targets, file bytes and modes.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, String> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).expect("snapshot directory should be readable") {
+            let path = entry.expect("snapshot entry should be readable").path();
+            let metadata = path
+                .symlink_metadata()
+                .expect("snapshot metadata should be readable");
+            let state = if metadata.is_symlink() {
+                let target = std::fs::read_link(&path).expect("link should be readable");
+                format!("link {}", target.display())
+            } else if metadata.is_dir() {
+                pending.push(path.clone());
+                "directory".to_string()
+            } else {
+                let bytes = std::fs::read(&path).expect("snapshot file should be readable");
+                format!("file {:x}", Sha256::digest(bytes))
+            };
+            found.insert(path, format!("{state} {:?}", metadata.permissions()));
+        }
+    }
+    found
+}
+
+/// Project files by relative path, for exact inventory checks.
+fn project_files(repo: &TempRepo) -> BTreeSet<PathBuf> {
+    let mut files = BTreeMap::new();
+    collect_files(repo.path(), Path::new(""), &mut files);
+    files.into_keys().collect()
+}
+
+#[test]
+fn installed_rules_match_the_embedded_catalog_below_the_size_limit() {
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    succeed(&repo, &home, &["init"]);
+
+    assert_catalog_installed(&repo, "bare init");
+    let installed = rule_files(&repo);
+    assert_eq!(installed.len(), RULE_COUNT);
+    let patterns = installed.keys().filter(|path| path.starts_with("patterns"));
+    assert_eq!(patterns.count(), 8);
+    for (path, contents) in &installed {
+        assert!(
+            contents.len() < MAX_RULE_BYTES,
+            "{} has {} bytes",
+            path.display(),
+            contents.len()
+        );
+    }
+}
+
+#[test]
+fn preview_counts_only_the_catalog_and_labels_shared_guidance() {
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    let fresh = succeed(&repo, &home, &["init", "--dry-run"]);
+    assert_lines(
+        &fresh,
+        &[
+            "rule files: planned 34",
+            "AGENTS.md: planned (new)",
+            ".agents/rules.json: planned (new)",
+        ],
+    );
+
+    succeed(&repo, &home, &["init"]);
+    let unchanged = succeed(&repo, &home, &["init", "--dry-run"]);
+    assert_lines(
+        &unchanged,
+        &[
+            "rule files: planned 0",
+            "rule files unchanged: 34",
+            "AGENTS.md: unchanged",
+            ".agents/rules.json: unchanged",
+        ],
+    );
+}
+
+fn assert_lines(report: &str, expected: &[&str]) {
+    for line in expected {
+        assert!(
+            report.lines().any(|actual| actual.trim() == *line),
+            "missing {line:?} in:\n{report}"
+        );
+    }
+}
+
+#[test]
+fn an_edited_rule_is_replaced_once_with_a_private_content_addressed_backup() {
+    const EDITED: &str = "locally edited\n";
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    let args = ["init", "--rules-only"];
+    let fresh = succeed(&repo, &home, &args);
+    assert_lines(
+        &fresh,
+        &[
+            "written: 34",
+            "AGENTS.md: written",
+            ".agents/rules.json: written",
+        ],
+    );
+
+    repo.write(".claude/rules/patterns/core.md", EDITED);
+    let edited = succeed(&repo, &home, &args);
+    assert_lines(
+        &edited,
+        &[
+            "written: 0",
+            "updated: 1",
+            "unchanged: 33",
+            "AGENTS.md: unchanged",
+            ".agents/rules.json: unchanged",
+        ],
+    );
+    let backup = format!(
+        ".claude/rules/patterns/core.md.{:x}.bak",
+        Sha256::digest(EDITED)
+    );
+    assert_eq!(repo.read(&backup), EDITED);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = std::fs::metadata(repo.path().join(&backup)).expect("backup metadata");
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+
+    let repeated = succeed(&repo, &home, &args);
+    assert_lines(&repeated, &["written: 0", "unchanged: 34"]);
+    std::fs::remove_file(repo.path().join(&backup)).expect("backup should be removable");
+    assert_catalog_installed(&repo, "after replacing the edit");
+}
+
+#[test]
+fn every_rules_only_mode_writes_exactly_its_own_guidance() {
+    for mode in RULES_ONLY_MODES {
+        let (repo, home) = (TempRepo::new(), TempRepo::new());
+        repo.write(".gitignore", "target/\n");
+        let args = init_args(mode.agent, &["--rules-only"]);
+        succeed(&repo, &home, &args);
+
+        let mut expected = BTreeSet::from([PathBuf::from(".gitignore")]);
+        if mode.has_catalog {
+            let rules = Path::new(".claude/rules");
+            expected.extend(embedded_catalog().keys().map(|path| rules.join(path)));
+            assert_catalog_installed(&repo, &format!("{args:?}"));
+        }
+        if mode.has_entry {
+            expected.insert(PathBuf::from("AGENTS.md"));
+            assert_entry_document(&repo.read("AGENTS.md"), mode.agent);
+        }
+        if let Some(top) = mode.manifest_top {
+            expected.insert(PathBuf::from(".agents/rules.json"));
+            assert_eq!(repo.read_json(".agents/rules.json"), manifest(top()));
+        }
+        assert_eq!(project_files(&repo), expected, "{args:?}");
+        assert_eq!(repo.read(".gitignore"), "target/\n", "{args:?}");
+        for personal in [".claude", ".codex", ".gemini", ".pi/agent/settings.json"] {
+            assert!(!home.exists(personal), "{args:?} wrote {personal}");
+        }
+
+        let before = snapshot(repo.path());
+        succeed(&repo, &home, &args);
+        assert_eq!(before, snapshot(repo.path()), "{args:?} must be idempotent");
+    }
+}
+
+/// Codex gets every rule body inline; Pi gets one compact managed block.
+fn assert_entry_document(document: &str, agent: Option<&str>) {
+    let is_managed = document.contains("<!-- lgtm-pi-guidance:start -->");
+    if agent != Some("codex") {
+        assert!(is_managed, "{agent:?} must use the managed entry block");
+        return;
+    }
+    assert!(!is_managed, "Codex must not use the Pi entry block");
+    for (source, contents) in RULE_DOCUMENT_SOURCES {
+        let body = body(contents).expect("embedded rule should have a body");
+        assert!(document.contains(body.trim()), "{source} must be inlined");
+    }
+}
+
+#[test]
+fn antigravity_leaves_the_entry_rule_to_an_existing_managed_agents_md() {
+    let args = init_args(Some("antigravity"), &["--rules-only"]);
+
+    let (managed, home) = (TempRepo::new(), TempRepo::new());
+    succeed(&managed, &home, &init_args(Some("pi"), &["--rules-only"]));
+    let entry = managed.read("AGENTS.md");
+    succeed(&managed, &home, &args);
+    assert_eq!(managed.read("AGENTS.md"), entry);
+    assert_eq!(
+        managed.read_json(".agents/rules.json"),
+        manifest(top_without_entry_rule())
+    );
+
+    let (owned, home) = (TempRepo::new(), TempRepo::new());
+    owned.write("AGENTS.md", "# Owner guidance\n");
+    succeed(&owned, &home, &args);
+    assert_eq!(owned.read("AGENTS.md"), "# Owner guidance\n");
+    assert_eq!(
+        owned.read_json(".agents/rules.json"),
+        manifest(top_with_entry_rule())
+    );
+}
+
+/// `--rules-only` has no preview of its own: the combination is refused, and the
+/// full preview of the same selection must not write either.
+#[test]
+fn previews_never_change_the_project_or_home() {
+    for mode in RULES_ONLY_MODES {
+        let (repo, home) = (TempRepo::new(), TempRepo::new());
+        repo.write(".gitignore", "target/\n");
+        assert_preview_is_read_only(&repo, &home, mode.agent);
+
+        succeed(&repo, &home, &init_args(mode.agent, &["--rules-only"]));
+        if mode.has_catalog {
+            repo.write(".claude/rules/rust.md", "locally edited\n");
+        }
+        assert_preview_is_read_only(&repo, &home, mode.agent);
+    }
+}
+
+fn assert_preview_is_read_only(repo: &TempRepo, home: &TempRepo, agent: Option<&'static str>) {
+    let before = (snapshot(repo.path()), snapshot(home.path()));
+    succeed(repo, home, &init_args(agent, &["--dry-run"]));
+    let refused = run_isolated(
+        repo,
+        home,
+        &init_args(agent, &["--rules-only", "--dry-run"]),
+    );
+    assert!(!refused.status.success(), "{agent:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("cannot be used with"),
+        "{agent:?}: {refused:?}"
+    );
+    let after = (snapshot(repo.path()), snapshot(home.path()));
+    assert_eq!(before, after, "{agent:?} preview must not write");
+}
+
+/// What occupies a selected guidance destination before init runs.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum Obstacle {
+    MalformedJson,
+    Symlink,
+    Directory,
+}
+
+#[cfg(unix)]
+impl Obstacle {
+    fn place(self, repo: &TempRepo, relative: &str) {
+        let target = repo.path().join(relative);
+        let parent = target.parent().expect("destination should have a parent");
+        std::fs::create_dir_all(parent).expect("destination parent should be creatable");
+        match self {
+            Self::MalformedJson => repo.write(relative, "{\"entries\": ["),
+            Self::Symlink => {
+                repo.write("owner-file", "{}\n");
+                std::os::unix::fs::symlink(repo.path().join("owner-file"), &target)
+                    .expect("destination symlink should be creatable");
+            }
+            Self::Directory => {
+                std::fs::create_dir(&target).expect("destination directory should be creatable");
+            }
+        }
+    }
+
+    fn expected_error(self) -> &'static str {
+        match self {
+            Self::MalformedJson => "malformed",
+            Self::Symlink => "symlink",
+            Self::Directory => "not writable",
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_invalid_selected_destination_fails_without_any_write() {
+    use Obstacle::{Directory, MalformedJson, Symlink};
+    const RULE: &str = ".claude/rules/standards.md";
+    const BRIDGE: &str = ".agents/rules.json";
+    let cases: &[(Option<&str>, &str, &[Obstacle])] = &[
+        (None, BRIDGE, &[MalformedJson, Symlink, Directory]),
+        (None, "AGENTS.md", &[Symlink, Directory]),
+        (None, RULE, &[Symlink, Directory]),
+        (Some("claude"), RULE, &[Symlink, Directory]),
+        (Some("pi"), RULE, &[Symlink, Directory]),
+        (Some("pi"), "AGENTS.md", &[Symlink, Directory]),
+        (Some("antigravity"), RULE, &[Symlink, Directory]),
+        (
+            Some("antigravity"),
+            BRIDGE,
+            &[MalformedJson, Symlink, Directory],
+        ),
+        (Some("codex"), "AGENTS.md", &[Symlink, Directory]),
+    ];
+    for (agent, relative, obstacles) in cases {
+        for obstacle in *obstacles {
+            let (repo, home) = (TempRepo::new(), TempRepo::new());
+            obstacle.place(&repo, relative);
+            let before = (snapshot(repo.path()), snapshot(home.path()));
+            for flag in ["--rules-only", "--dry-run"] {
+                let args = init_args(*agent, &[flag]);
+                let context = format!("{args:?} with {obstacle:?} at {relative}");
+                let output = run_isolated(&repo, &home, &args);
+                assert!(!output.status.success(), "{context}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains(relative), "{context}: {stderr}");
+                assert!(
+                    stderr.contains(obstacle.expected_error()),
+                    "{context}: {stderr}"
+                );
+                let after = (snapshot(repo.path()), snapshot(home.path()));
+                assert_eq!(before, after, "{context}");
+            }
+        }
+    }
 }

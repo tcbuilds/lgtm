@@ -10,12 +10,17 @@ const EXTENSION: &str = ".pi/agent/extensions/lgtm-checkpoint.ts";
 #[test]
 fn every_init_variant_installs_one_global_checkpoint() {
     let variants: &[&[&str]] = &[
+        &["init"],
         &["init", "--accept-guesses"],
+        &["init", "--agent", "claude"],
         &["init", "--agent", "pi", "--accept-guesses"],
         &["init", "--agent", "codex", "--accept-guesses"],
+        &["init", "--agent", "antigravity"],
         &["init", "--rules-only"],
+        &["init", "--rules-only", "--agent", "claude"],
         &["init", "--rules-only", "--agent", "pi"],
         &["init", "--rules-only", "--agent", "codex"],
+        &["init", "--agent", "antigravity", "--rules-only"],
         &["init", "--global"],
     ];
     for args in variants {
@@ -42,6 +47,7 @@ fn every_init_variant_installs_one_global_checkpoint() {
 fn dry_run_and_failed_init_do_not_install_a_checkpoint() {
     for args in [
         vec!["init", "--dry-run"],
+        vec!["init", "--agent", "antigravity", "--dry-run"],
         vec!["init", "--global", "--dry-run"],
         vec!["init", "--accept-guesses"],
     ] {
@@ -58,6 +64,36 @@ fn dry_run_and_failed_init_do_not_install_a_checkpoint() {
             .expect("init executes");
         assert_eq!(output.status.success(), args.contains(&"--dry-run"));
         assert!(!home.exists(".pi"));
+    }
+}
+
+/// A selected manifest that init cannot merge must stop the personal install too.
+#[test]
+fn a_malformed_antigravity_manifest_does_not_install_a_checkpoint() {
+    const MALFORMED: &str = "{\"entries\": [";
+    let variants: &[&[&str]] = &[
+        &["init"],
+        &["init", "--dry-run"],
+        &["init", "--rules-only"],
+        &["init", "--agent", "antigravity"],
+        &["init", "--agent", "antigravity", "--dry-run"],
+        &["init", "--agent", "antigravity", "--rules-only"],
+    ];
+    for args in variants {
+        let home = TempRepo::new();
+        let repo = TempRepo::new();
+        repo.write(".agents/rules.json", MALFORMED);
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(*args)
+            .current_dir(repo.path())
+            .env("HOME", home.path())
+            .output()
+            .expect("init executes");
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(".agents/rules.json"), "{args:?}: {stderr}");
+        assert!(!home.exists(".pi"), "{args:?}");
+        assert_eq!(repo.read(".agents/rules.json"), MALFORMED);
     }
 }
 
