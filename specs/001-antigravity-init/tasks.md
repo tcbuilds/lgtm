@@ -127,7 +127,7 @@ Integrate T001–T004. Verify exact bodies and counts from the full diff. Run `t
 
 ### Wave 2E — Lifecycle evidence and documentation
 
-- [ ] **T012 [P] [US4]** · **Claude Opus 5.6 Low** · Depends: T007, T009, T010, T011 · **FR-003, FR-004, FR-005, FR-008, FR-012, FR-013 → AC-02, AC-03, AC-08, AC-09**
+- [x] **T012 [P] [US4]** · **Claude Opus 5.6 Low** · Depends: T007, T009, T010, T011 · **FR-003, FR-004, FR-005, FR-008, FR-012, FR-013 → AC-02, AC-03, AC-08, AC-09**
   - **Writable only:** `tests/managed_upgrade.rs`, `tests/current_refresh.rs`.
   - Cover new full/default, rules-only, explicit Antigravity, global, collision and pre-change v1 Claude/Pi/extension-only registrations. Include overlapping old registrations, same-root current/nested versus outside refresh, verified registration retention and untracked Pi adoption with a foreign manifest. Test missing entry inside an existing bridge versus deleted bridge, deleted root file, both markers removed, orphan marker, invalid/symlinked tracked manifest, owner backups, disabled events, repeated refresh, and `update_current`. Include a v0.17.0 template upgrade: remove only the newly added trigger/globs block from an embedded source in memory, confirm the prior bytes against the base during review and assert their exact private backup. Check unchanged project policy and zero managed-batch writes on invalid input. Keep all previous tests.
   - **Check:** `timeout 900 cargo test --test managed_upgrade --test current_refresh --test pi_upgrade --test installation_registry --test state_concurrency_guidance`.
