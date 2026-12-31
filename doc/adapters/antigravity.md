@@ -67,14 +67,20 @@ not count. LGTM never removes a `standards.md` exclusion that is already in the
 manifest, so check for one if the standards do not load.
 
 `lgtm init --agent pi`, full or `--rules-only`, installs the LGTM block but never
-changes `.agents/rules.json`. If an entry there would still load `standards.md`
-from `.claude/rules`, the command stops before it writes anything. Run one of
-these instead; each also excludes the second copy:
+changes `.agents/rules.json`. If a `.claude/rules` directory entry still allows
+`standards.md`, the command stops before it writes anything. Run one of these
+instead; each also excludes the second copy:
 
 - `lgtm init` for all project surfaces;
 - `lgtm init --rules-only` for guidance only.
 
 Or add `standards.md` to `exclude` in every entry for that directory first.
+
+If no such directory entry allows `standards.md`, Pi init warns and continues
+when an entry points directly to `.claude/rules/standards.md` or when a
+`.claude/rules` entry lists `standards.md` in both `include_only` and `exclude`.
+It leaves `.agents/rules.json` unchanged. Check Antigravity for duplicate
+standards.
 
 If the manifest is malformed, unreadable, or not a regular file, Pi init
 continues with a note and leaves the file alone. A symlink, either

@@ -4,7 +4,6 @@
 mod record;
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -17,11 +16,9 @@ use super::pi::{self, ExtensionScope};
 use super::{InitError, check_output_size, current_project, read_if_exists};
 
 pub(super) use record::{
-    Installation, ManagedInstallation, check_record, persist, read_installation, record_path,
+    Admission, Installation, ManagedInstallation, persist, read_installation, record_path,
 };
-use record::{
-    MAX_INSTALLATIONS, REFRESH_BUDGET, registry, registry_full_reason, registry_timeout_reason,
-};
+use record::{Deadline, RegistrySnapshot, check_record, registry};
 
 /// Counts reported in the refresh summary.
 #[derive(Default)]
@@ -106,7 +103,7 @@ fn check_serialized_record(home: &Path, installation: &Installation) -> Result<(
 }
 
 /// The managed scope recorded for this same installation, if it is registered.
-pub(super) fn recorded_scope(
+fn recorded_scope(
     home: &Path,
     installation: &Installation,
 ) -> Result<Option<ManagedInstallation>, InitError> {
@@ -488,45 +485,138 @@ fn refresh_at(home: &Path, binary: &Path, cwd: Option<&Path>) -> Result<Outcomes
     let global_root = std::fs::canonicalize(home)
         .map_err(|error| format!("resolve installation HOME ({error})"))?;
     let global_target = global_root.join(".pi/agent/extensions/lgtm.ts");
-    let snapshot = read_registry(&directory, binary, &global_target)?;
+    // Everything that can refuse the registry comes before the first write.
+    let mut snapshot = RegistrySnapshot::read(home, binary, &global_target)?;
+    let current = match current_project::confirm(cwd, &global_root, binary) {
+        Ok(installation) => Ok(plan_current(&mut snapshot, installation)?),
+        Err(reason) => Err(reason),
+    };
+    let current_target = current
+        .as_ref()
+        .ok()
+        .map(|planned| planned.installation.target.clone());
+    let others = plan_others(&mut snapshot, current_target.as_deref())?;
+    let legacy_global = plan_legacy_global(&mut snapshot, &global_root, binary)?;
+    snapshot.deadline.check()?;
+
     let mut tally = Tally::default();
-    let current = current_project::refresh(cwd, &global_root, home, binary, &mut tally);
-    if current.report.is_ok()
-        && let Some(target) = &current.target
-    {
-        tally.warn(current_project_warnings(home, target, binary));
-    }
+    let current = match current {
+        Ok(mut planned) => {
+            let report = current_project::refresh(&mut planned, home, &mut tally);
+            // Its registration is not processed again, even if this failed.
+            if report.is_ok() {
+                tally.warn(bridge_warnings(&planned.installation, home));
+            }
+            report
+        }
+        Err(reason) => Ok(reason),
+    };
     let others = refresh_others(
         home,
         &global_root,
-        binary,
-        current.target.as_deref(),
+        &snapshot.deadline,
+        others,
+        legacy_global,
         tally,
-        snapshot,
     );
-    Ok((current.report, others))
+    Ok((current, others))
 }
 
-/// The manifest conflicts of the current project, from the record its refresh
-/// has just written.
-fn current_project_warnings(home: &Path, target: &Path, binary: &Path) -> Vec<String> {
-    let mut identity = Installation {
-        version: 1,
-        target: target.to_path_buf(),
-        binary: binary.to_path_buf(),
-        global: false,
-        managed: None,
-    };
-    let recorded = extension_root(&identity)
-        .map(|root| managed_record(root, super::InitAgent::Pi, false, false))
-        .and_then(|managed| {
-            identity.managed = Some(managed);
-            read_installation(&record_path(home, &identity))
-        });
-    match recorded {
-        Ok(installation) => bridge_warnings(&installation, home),
-        Err(error) => vec![unchecked_manifest(&error)],
+/// An installation to refresh, whose record is known to have a place.
+pub(super) struct Planned {
+    pub(super) installation: Installation,
+    pub(super) admission: Admission,
+}
+
+/// What to do about one record that is not the current project's extension.
+enum Work {
+    Refresh(Box<Planned>),
+    /// It belongs to another executable.
+    Preserve,
+    /// Its project no longer exists.
+    Skip,
+}
+
+/// The guidance recorded for this same installation is kept, and with it the
+/// scope of a default init. Without a record, no guidance is known, so that only
+/// guidance files that exist are refreshed and an owner's manifest is not adopted.
+fn plan_current(
+    snapshot: &mut RegistrySnapshot,
+    mut installation: Installation,
+) -> Result<Planned, String> {
+    let admission = snapshot.admit(&installation)?;
+    if let Some(recorded) = snapshot.recorded_scope(&installation)
+        && let Some(managed) = installation.managed.as_mut()
+    {
+        managed.guidance = recorded.guidance.clone();
+        managed.codex_digest = recorded.codex_digest.clone();
     }
+    Ok(Planned {
+        installation,
+        admission,
+    })
+}
+
+fn plan_others(
+    snapshot: &mut RegistrySnapshot,
+    current: Option<&Path>,
+) -> Result<Vec<Work>, String> {
+    let mut work = Vec::new();
+    for index in 0..snapshot.records.len() {
+        snapshot.deadline.check()?;
+        let record = &snapshot.records[index];
+        let installation = &record.installation;
+        if current == Some(installation.target.as_path()) && is_pi_extension(installation) {
+            continue;
+        }
+        if !record.is_eligible {
+            work.push(Work::Preserve);
+            continue;
+        }
+        if !snapshot.is_source(index) {
+            continue;
+        }
+        if lacks_root(installation) {
+            work.push(Work::Skip);
+            continue;
+        }
+        let installation = installation.clone();
+        let admission = snapshot.admit(&installation)?;
+        work.push(Work::Refresh(Box::new(Planned {
+            installation,
+            admission,
+        })));
+    }
+    Ok(work)
+}
+
+fn lacks_root(installation: &Installation) -> bool {
+    installation.managed.as_ref().is_some_and(|managed| {
+        std::fs::symlink_metadata(&managed.root)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// An owned global extension that has no record. The inner error is about that
+/// extension alone, and so must not stop any other refresh.
+fn plan_legacy_global(
+    snapshot: &mut RegistrySnapshot,
+    global_root: &Path,
+    binary: &Path,
+) -> Result<Result<Option<Planned>, String>, String> {
+    if snapshot.global_registered {
+        return Ok(Ok(None));
+    }
+    let installation = match find_legacy_global(global_root, binary) {
+        Ok(Some(installation)) => installation,
+        Ok(None) => return Ok(Ok(None)),
+        Err(error) => return Ok(Err(error)),
+    };
+    let admission = snapshot.admit(&installation)?;
+    Ok(Ok(Some(Planned {
+        installation,
+        admission,
+    })))
 }
 
 /// The manifest conflicts of a refreshed installation. The refresh is already
@@ -560,27 +650,26 @@ fn lacks_project_config(managed: &ManagedInstallation, global: bool) -> bool {
     !global && !managed.rules_only && !managed.root.join(".lgtm/config.json").is_file()
 }
 
-/// Refresh every registration in the snapshot except the current project's Pi
-/// installation, and an owned global extension that has none.
+/// Refresh everything planned besides the current project.
 fn refresh_others(
     home: &Path,
     global_root: &Path,
-    binary: &Path,
-    current: Option<&Path>,
+    deadline: &Deadline,
+    others: Vec<Work>,
+    legacy_global: Result<Option<Planned>, String>,
     mut tally: Tally,
-    snapshot: RegistrySnapshot,
 ) -> Result<String, String> {
-    let directory = registry(home);
-    for (_, installation) in snapshot.installations {
-        if current == Some(installation.target.as_path()) && is_pi_extension(&installation) {
-            continue;
+    for work in others {
+        deadline.check()?;
+        match work {
+            Work::Refresh(planned) => refresh_record(*planned, home, &mut tally)?,
+            Work::Preserve => tally.preserved += 1,
+            Work::Skip => tally.stale += 1,
         }
-        check_refresh_deadline(&directory, snapshot.deadline)?;
-        refresh_record(installation, home, binary, &mut tally)?;
     }
-    check_refresh_deadline(&directory, snapshot.deadline)?;
-    if !snapshot.global_registered {
-        let migrated = refresh_legacy_global(global_root, binary)?;
+    deadline.check()?;
+    if let Some(planned) = legacy_global? {
+        let migrated = refresh_legacy_global(planned, home, global_root)?;
         if migrated > 0 {
             tally.record(migrated);
         }
@@ -602,102 +691,8 @@ fn refresh_others(
     Ok(summary)
 }
 
-/// The registry as it was before a refresh changed anything.
-struct RegistrySnapshot {
-    /// Every record with its path, in the order to refresh them.
-    installations: Vec<(PathBuf, Installation)>,
-    /// Whether some record, whatever its executable, is the global extension's.
-    global_registered: bool,
-    /// When the whole refresh, including this read, must stop starting work.
-    deadline: Instant,
-}
-
-/// Read and check every record, so that an invalid registry stops a refresh
-/// before it changes the current project or any other.
-fn read_registry(
-    directory: &Path,
-    binary: &Path,
-    global_target: &Path,
-) -> Result<RegistrySnapshot, String> {
-    let deadline = Instant::now() + REFRESH_BUDGET;
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => Some(entries),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("read Pi installation registry ({error})")),
-    };
-    let mut global_registered = false;
-    let mut installations = Vec::new();
-    for (index, entry) in entries.into_iter().flatten().enumerate() {
-        if index >= MAX_INSTALLATIONS {
-            return Err(registry_full_reason(directory));
-        }
-        check_refresh_deadline(directory, deadline)?;
-        let path = entry
-            .map_err(|error| format!("read Pi installation entry ({error})"))?
-            .path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let installation = read_installation(&path)
-            .and_then(|installation| {
-                check_identity(&installation, binary)?;
-                Ok(installation)
-            })
-            .map_err(|error| name_record(&path, error))?;
-        global_registered |= installation.target == global_target;
-        installations.push((path, installation));
-    }
-    // An Antigravity record only reads the entry block in AGENTS.md, which another
-    // record of the same project may restore, so it must come after that one.
-    installations.sort_by(|(left_path, left), (right_path, right)| {
-        (is_explicit_antigravity(left), left_path)
-            .cmp(&(is_explicit_antigravity(right), right_path))
-    });
-    check_refresh_deadline(directory, deadline)?;
-    Ok(RegistrySnapshot {
-        installations,
-        global_registered,
-        deadline,
-    })
-}
-
-/// Check that a record's adapter, root, and target agree. A record of another
-/// executable is preserved, so its adapter need not be known here.
-fn check_identity(installation: &Installation, binary: &Path) -> Result<(), String> {
-    if !uses_binary(installation, binary) {
-        return Ok(());
-    }
-    match &installation.managed {
-        Some(managed) => recorded_selection(installation, managed).map(|_| ()),
-        None => extension_root(installation).map(|_| ()),
-    }
-}
-
-/// Name the record in an error that does not do so yet.
-fn name_record(path: &Path, error: String) -> String {
-    let record = path.display().to_string();
-    if error.contains(&record) {
-        return error;
-    }
-    format!("invalid Pi installation {record} ({error})")
-}
-
-fn check_refresh_deadline(directory: &Path, deadline: Instant) -> Result<(), String> {
-    if Instant::now() >= deadline {
-        return Err(registry_timeout_reason(directory, "refresh"));
-    }
-    Ok(())
-}
-
 fn uses_binary(installation: &Installation, binary: &Path) -> bool {
     std::fs::canonicalize(&installation.binary).ok().as_deref() == Some(binary)
-}
-
-fn is_explicit_antigravity(installation: &Installation) -> bool {
-    installation
-        .managed
-        .as_ref()
-        .is_some_and(|managed| managed.agent == "antigravity")
 }
 
 fn is_pi_extension(installation: &Installation) -> bool {
@@ -707,27 +702,22 @@ fn is_pi_extension(installation: &Installation) -> bool {
         .is_none_or(|managed| managed.agent == "pi" && !managed.rules_only)
 }
 
-fn refresh_record(
-    mut installation: Installation,
-    home: &Path,
-    binary: &Path,
-    tally: &mut Tally,
-) -> Result<(), String> {
-    if !uses_binary(&installation, binary) {
-        tally.preserved += 1;
-        return Ok(());
-    }
+fn refresh_record(planned: Planned, home: &Path, tally: &mut Tally) -> Result<(), String> {
+    let Planned {
+        mut installation,
+        admission,
+    } = planned;
     let Some(managed) = refresh_managed(&mut installation, home, AbsentPiSettings::Keep)? else {
-        if installation.managed.is_some() && is_pi_extension(&installation) {
-            extension_root(&installation)?;
-        }
         tally.stale += 1;
         return Ok(());
     };
     // Migration metadata must survive even when managed files already match.
     // persist avoids writing when the complete registration is unchanged.
-    persist(home, installation.clone()).map_err(|error| error.to_string())?;
+    admission
+        .persist(home, &installation)
+        .map_err(|error| error.to_string())?;
     let extension = if is_pi_extension(&installation) {
+        admission.check_deadline()?;
         refresh_one(&installation).map_err(|error| {
             format!(
                 "refresh Pi extension {} ({error}); binary is installed, repair and run lgtm refresh-pi",
@@ -743,31 +733,46 @@ fn refresh_record(
 }
 
 // Discover only the canonical global hook, never scan unrelated repositories.
-fn refresh_legacy_global(home: &Path, binary: &Path) -> Result<usize, String> {
+fn find_legacy_global(home: &Path, binary: &Path) -> Result<Option<Installation>, String> {
     let target = home.join(".pi/agent/extensions/lgtm.ts");
     preflight_targets(home, &[&target]).map_err(|error| error.to_string())?;
     let Some(existing) = read_if_exists(&target).map_err(|error| error.to_string())? else {
-        return Ok(0);
+        return Ok(None);
     };
     if identify(&existing, binary, ExtensionScope::Global)? != Identity::Owned {
-        return Ok(0);
+        return Ok(None);
     }
     let mut managed = managed_record(home, super::InitAgent::Pi, true, false);
     managed
         .guidance
         .retain(|path| path != &home.join(".pi/agent/AGENTS.md"));
-    let mut installation = Installation {
+    Ok(Some(Installation {
         version: 1,
         target,
         binary: binary.to_path_buf(),
         global: true,
         managed: Some(managed),
-    };
+    }))
+}
+
+fn refresh_legacy_global(
+    planned: Planned,
+    home: &Path,
+    global_root: &Path,
+) -> Result<usize, String> {
+    let Planned {
+        mut installation,
+        admission,
+    } = planned;
+    let extension = refresh_one(&installation)?;
+    admission.check_deadline()?;
     // The canonical HOME exists here, so this legacy root is never stale.
-    let count = refresh_one(&installation)?
-        + refresh_managed(&mut installation, home, AbsentPiSettings::Keep)?.unwrap_or(0);
-    persist(home, installation).map_err(|error| error.to_string())?;
-    Ok(count)
+    let managed =
+        refresh_managed(&mut installation, global_root, AbsentPiSettings::Keep)?.unwrap_or(0);
+    admission
+        .persist(home, &installation)
+        .map_err(|error| error.to_string())?;
+    Ok(extension + managed)
 }
 
 /// Refresh the managed files of one registration. `Ok(None)` reports a stale

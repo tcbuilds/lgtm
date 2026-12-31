@@ -1862,6 +1862,13 @@ fn an_unreadable_record_stops_a_refresh_before_any_other_record() {
 }
 
 const NESTED: &str = "src/deep";
+const GLOBAL_EXTENSION: &str = ".pi/agent/extensions/lgtm.ts";
+/// An update that downloads nothing and still refreshes.
+const UPDATE: &[&str] = &[
+    "update",
+    "--version",
+    concat!("v", env!("CARGO_PKG_VERSION")),
+];
 const PERSONAL: &str = ".pi/agent/settings.json";
 const PI_RULES: &str = "npm:@the-forge-flow/pi-rules";
 
@@ -1910,24 +1917,75 @@ impl Registered {
     /// reasons given, before it reports or writes anything for any project.
     #[track_caller]
     fn assert_untouched_by(&self, args: &[&str], reasons: &[&str], context: &str) {
-        let before = self.snapshots();
         for directory in ["", NESTED] {
-            let output = run_from(args, &self.home, &self.current.path().join(directory));
-            let context = format!("{context}, from {directory:?}: {output:?}");
-            assert_eq!(output.status.code(), Some(1), "{context}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            for reason in reasons {
-                assert_eq!(stderr.matches(reason).count(), 1, "{reason}: {context}");
-            }
-            assert!(output.stdout.is_empty(), "{context}");
-            for progress in ["urrent project", "LGTM installations:", ": updated"] {
-                assert!(!stderr.contains(progress), "{context}");
-            }
-            for (before, after) in before.iter().zip(&self.snapshots()) {
-                assert_eq!(changed(before, after), BTreeSet::new(), "{context}");
-                assert!(before == after, "{context}: directories changed");
-            }
+            let cwd = self.current.path().join(directory);
+            self.assert_untouched_from(&cwd, args, reasons, context);
         }
+    }
+
+    #[track_caller]
+    fn assert_untouched_from(&self, cwd: &Path, args: &[&str], reasons: &[&str], context: &str) {
+        let before = self.snapshots();
+        let output = run_from(args, &self.home, cwd);
+        let context = format!("{context}, from {}: {output:?}", cwd.display());
+        assert_eq!(output.status.code(), Some(1), "{context}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for reason in reasons {
+            assert_eq!(stderr.matches(reason).count(), 1, "{reason}: {context}");
+        }
+        assert!(output.stdout.is_empty(), "{context}");
+        for progress in ["urrent project", "LGTM installations:", ": updated"] {
+            assert!(!stderr.contains(progress), "{context}");
+        }
+        for (before, after) in before.iter().zip(&self.snapshots()) {
+            assert_eq!(changed(before, after), BTreeSet::new(), "{context}");
+            assert!(before == after, "{context}: directories changed");
+        }
+    }
+
+    /// The registry conflict named by `reasons` must stop a refresh from the
+    /// project, from below it and from outside, and an update.
+    #[track_caller]
+    fn assert_conflict_stops_every_command(&self, reasons: &[&str], context: &str) {
+        self.assert_untouched_by(&["refresh"], reasons, context);
+        self.assert_untouched_from(self.home.path(), &["refresh"], reasons, context);
+        let retry = ["run lgtm refresh for repair details"];
+        let nested = self.current.path().join(NESTED);
+        self.assert_untouched_from(&nested, UPDATE, &retry, context);
+    }
+
+    /// Fill the registry with files that are no records, up to `total` entries.
+    fn pad_registry(&self, total: usize) {
+        for index in record_paths(&self.home).len()..total {
+            self.home.write(&format!("{REGISTRY}/pad-{index}.txt"), "");
+        }
+        assert_eq!(record_paths(&self.home).len(), total);
+    }
+
+    fn remove_one_pad(&self) {
+        let pad = record_paths(&self.home)
+            .into_iter()
+            .find(|path| path.extension().is_some_and(|extension| extension == "txt"));
+        fs::remove_file(pad.expect("pad")).expect("remove pad");
+    }
+
+    /// Install the global harness, forget its record, and return where it was.
+    fn with_unregistered_global(&self) -> PathBuf {
+        succeed(&["init", "-g"], &self.home, &self.home);
+        let global = json!(
+            fs::canonicalize(self.home.path())
+                .expect("HOME")
+                .join(GLOBAL_EXTENSION)
+        );
+        let record = record_paths(&self.home)
+            .into_iter()
+            .find(|path| read_record(path)["target"] == global)
+            .expect("global record");
+        fs::remove_file(&record).expect("forget the global installation");
+        let extension = self.home.read(GLOBAL_EXTENSION);
+        self.home
+            .write(GLOBAL_EXTENSION, &stale_extension(&extension));
+        record
     }
 
     /// Once the registry is valid, one run repairs both projects, counting each
@@ -2063,19 +2121,14 @@ fn d013_registry_precedes_current_writes_when_the_current_project_is_bad_too() {
 #[test]
 fn d013_registry_precedes_current_writes_of_an_update() {
     let projects = Registered::new();
-    let update = [
-        "update",
-        "--version",
-        concat!("v", env!("CARGO_PKG_VERSION")),
-    ];
     let record = format!("{REGISTRY}/zz.json");
     projects.home.write(&record, "{not-json}");
     let retry = "run lgtm refresh for repair details";
-    projects.assert_untouched_by(&update, &[retry], "update");
+    projects.assert_untouched_by(UPDATE, &[retry], "update");
 
     fs::remove_file(projects.home.path().join(record)).expect("repair the registry");
     let nested = projects.current.path().join(NESTED);
-    let output = run_from(&update, &projects.home, &nested);
+    let output = run_from(UPDATE, &projects.home, &nested);
     assert!(output.status.success(), "{output:?}");
     for repo in [&projects.current, &projects.other] {
         assert_ne!(repo.read(RULE), OLD_RULE);
@@ -2322,5 +2375,366 @@ fn d013_a_repeated_key_beside_a_large_number_stops_every_writer() {
     home.write(RULE, OLD_RULE);
     for file in personal_files {
         assert_refresh_refused(&home, &home, file);
+    }
+}
+
+/// Why a record may not be replaced, or is not where it belongs.
+const CONFLICT: &str = "describes a different installation or executable";
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .expect("name")
+}
+
+#[test]
+fn d014_a_record_under_another_installations_key_stops_every_write() {
+    let projects = Registered::new();
+    let [current, other] = [&projects.current, &projects.other].map(|repo| projects.record(repo));
+    let [current_bytes, other_bytes] =
+        [&current, &other].map(|path| fs::read(path).expect("record"));
+    let alias = current.with_file_name("a.json");
+    let restore = || {
+        fs::write(&current, &current_bytes).expect("restore");
+        fs::write(&other, &other_bytes).expect("restore");
+        let _ = fs::remove_file(&alias);
+    };
+    let misplaced = [CONFLICT, file_name(&current)];
+
+    fs::write(&current, &other_bytes).expect("displace");
+    projects.assert_conflict_stops_every_command(&misplaced, "copied over");
+    fs::write(&alias, &current_bytes).expect("alias");
+    projects.assert_conflict_stops_every_command(&misplaced, "copied over, with an alias");
+    restore();
+
+    fs::write(&current, &other_bytes).expect("displace");
+    fs::remove_file(&other).expect("only the displaced record");
+    projects.assert_conflict_stops_every_command(&misplaced, "alone in the wrong place");
+    restore();
+
+    fs::write(&current, &other_bytes).expect("swap");
+    fs::write(&other, &current_bytes).expect("swap");
+    projects.assert_conflict_stops_every_command(&[CONFLICT, REGISTRY], "swapped");
+    projects.current.write(PI_SETTINGS, "{not-json}");
+    projects.assert_conflict_stops_every_command(&[CONFLICT, REGISTRY], "bad settings too");
+    projects.current.write(PI_SETTINGS, "{}");
+    restore();
+
+    projects.assert_recovers("restored");
+}
+
+#[test]
+fn d014_a_foreign_record_in_the_way_stops_every_write() {
+    let projects = Registered::new();
+    let own = projects.record(&projects.current);
+    let bytes = fs::read(&own).expect("record");
+    let reasons = [CONFLICT, file_name(&own)];
+    let mut foreign = read_record(&own);
+    foreign["binary"] = json!(projects.home.path().join("other-lgtm"));
+
+    fs::write(&own, foreign.to_string()).expect("foreign record");
+    projects.assert_untouched_by(&["refresh"], &reasons, "current project");
+
+    let alias = own.with_file_name("a.json");
+    fs::write(&alias, &bytes).expect("alias");
+    projects.assert_conflict_stops_every_command(&reasons, "same identity");
+    foreign["target"] = json!(projects.home.path().join("elsewhere"));
+    foreign["managed"]["agent"] = json!("future");
+    fs::write(&own, foreign.to_string()).expect("foreign record");
+    projects.assert_conflict_stops_every_command(&reasons, "another identity");
+
+    fs::remove_file(&alias).expect("remove alias");
+    fs::write(&own, &bytes).expect("restore");
+    projects.assert_recovers("restored");
+}
+
+#[test]
+fn d014_a_record_in_the_way_of_an_unregistered_global_stops_every_write() {
+    let projects = Registered::new();
+    let key = projects.with_unregistered_global();
+    let mut record = read_record(&projects.record(&projects.other));
+    let reasons = [CONFLICT, file_name(&key)];
+
+    fs::write(&key, record.to_string()).expect("obstacle");
+    projects.assert_conflict_stops_every_command(&reasons, "same executable");
+    record["binary"] = json!(projects.home.path().join("other-lgtm"));
+    fs::write(&key, record.to_string()).expect("obstacle");
+    projects.assert_conflict_stops_every_command(&reasons, "another executable");
+
+    fs::remove_file(&key).expect("remove the obstacle");
+    let stale = projects.home.read(GLOBAL_EXTENSION);
+    let output = run_from(&["refresh"], &projects.home, projects.current.path());
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(" 3 refreshed, 0 "), "{stdout}");
+    assert_ne!(projects.home.read(GLOBAL_EXTENSION), stale);
+    assert_eq!(read_record(&key)["global"], true);
+}
+
+#[test]
+fn d014_a_foreign_global_record_still_prevents_adoption_of_the_global_extension() {
+    let projects = Registered::new();
+    let key = projects.with_unregistered_global();
+    let mut record = read_record(&projects.record(&projects.other));
+    let home = fs::canonicalize(projects.home.path()).expect("HOME");
+    record["target"] = json!(home.join(GLOBAL_EXTENSION));
+    record["global"] = json!(true);
+    record["binary"] = json!(home.join("other-lgtm"));
+    let foreign = key.with_file_name("foreign.json");
+    fs::write(&foreign, record.to_string()).expect("foreign record");
+    let stale = projects.home.read(GLOBAL_EXTENSION);
+
+    projects_refresh(&projects, projects.current.path());
+
+    assert_eq!(projects.home.read(GLOBAL_EXTENSION), stale);
+    assert!(!key.exists());
+    assert_eq!(read_record(&foreign), record);
+    assert_ne!(projects.other.read(RULE), OLD_RULE);
+}
+
+#[track_caller]
+fn projects_refresh(projects: &Registered, cwd: &Path) -> String {
+    let output = run_from(&["refresh"], &projects.home, cwd);
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).expect("UTF-8 output")
+}
+
+#[cfg(unix)]
+#[test]
+fn d014_a_link_to_this_executable_is_not_a_foreign_one() {
+    let projects = Registered::new();
+    let link = projects.home.path().join("lgtm-link");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_lgtm"), &link).expect("link");
+    let own = projects.record(&projects.current);
+    let mut record = read_record(&own);
+    record["binary"] = json!(link);
+    fs::write(&own, record.to_string()).expect("record");
+    projects.assert_recovers("linked executable");
+}
+
+#[test]
+fn d014_renamed_records_keep_their_scope_and_gain_a_canonical_copy() {
+    for (first, second) in [("a.json", "b.json"), ("b.json", "a.json")] {
+        for is_inside in [true, false] {
+            let context = format!("current in {first}, inside: {is_inside}");
+            let projects = Registered::new();
+            let repos = [&projects.current, &projects.other];
+            let mut records = Vec::new();
+            for (repo, name) in repos.into_iter().zip([first, second]) {
+                repo.write(BRIDGE, &owner_bridge().to_string());
+                let canonical = projects.record(repo);
+                let alias = canonical.with_file_name(name);
+                fs::rename(&canonical, &alias).expect("rename");
+                let bytes = fs::read(&alias).expect("alias");
+                records.push((canonical, alias, bytes));
+            }
+            let cwd = if is_inside {
+                projects.current.path()
+            } else {
+                projects.home.path()
+            };
+
+            projects_refresh(&projects, cwd);
+
+            for repo in repos {
+                assert_eq!(repo.read_json(BRIDGE), repaired_bridge(), "{context}");
+                assert_ne!(repo.read(RULE), OLD_RULE, "{context}");
+            }
+            for (canonical, alias, bytes) in records {
+                assert!(is_enrolled(&read_record(&canonical), BRIDGE), "{context}");
+                assert_eq!(fs::read(alias).expect("alias"), bytes, "{context}");
+            }
+            let settled = projects.snapshots();
+            projects_refresh(&projects, cwd);
+            assert!(projects.snapshots() == settled, "{context}: not settled");
+        }
+    }
+}
+
+#[test]
+fn d014_aliases_that_disagree_about_one_installation_stop_every_write() {
+    let projects = Registered::new();
+    let canonical = projects.record(&projects.other);
+    let mut record = read_record(&canonical);
+    fs::rename(&canonical, canonical.with_file_name("a.json")).expect("rename");
+    record["managed"]["guidance"] = json!([]);
+    fs::write(canonical.with_file_name("b.json"), record.to_string()).expect("second alias");
+    projects.assert_conflict_stops_every_command(&[CONFLICT, "b.json"], "narrower alias");
+
+    // The record stored under its own key decides, wherever its name sorts.
+    let alias = canonical.with_file_name("a.json");
+    fs::copy(&alias, &canonical).expect("canonical record");
+    fs::rename(&alias, canonical.with_file_name("0.json")).expect("rename");
+    fs::rename(
+        canonical.with_file_name("b.json"),
+        canonical.with_file_name("00.json"),
+    )
+    .expect("rename");
+    let stdout = projects_refresh(&projects, projects.current.path());
+    assert!(stdout.contains(" 2 refreshed, 0 "), "{stdout}");
+    assert!(is_enrolled(&read_record(&canonical), BRIDGE));
+}
+
+#[test]
+fn d014_an_extension_only_record_and_a_managed_one_keep_separate_keys() {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(PI, &home, &repo);
+    make_record_extension_only(&home);
+    let legacy = record_paths(&home).pop().expect("record");
+    repo.write(BRIDGE, &owner_bridge().to_string());
+    let stale = stale_extension(&repo.read(EXTENSION));
+    repo.write(EXTENSION, &stale);
+
+    refresh(home.path());
+    assert_ne!(repo.read(EXTENSION), stale);
+    assert_eq!(record_paths(&home), std::slice::from_ref(&legacy));
+    let legacy_bytes = fs::read(&legacy).expect("record");
+
+    let refresh_inside = || run_from(&["refresh"], &home, repo.path());
+    assert!(refresh_inside().status.success());
+    assert_eq!(fs::read(&legacy).expect("record"), legacy_bytes);
+    assert_eq!(repo.read_json(BRIDGE), owner_bridge());
+    let managed = record_paths(&home)
+        .into_iter()
+        .find(|path| *path != legacy)
+        .expect("managed record");
+    let managed_bytes = fs::read(&managed).expect("record");
+    let settled = [&home, &repo].map(snapshot);
+    assert!(refresh_inside().status.success());
+    assert!([&home, &repo].map(snapshot) == settled, "not settled");
+
+    for (path, bytes, displaced) in [
+        (&legacy, &managed_bytes, &legacy_bytes),
+        (&managed, &legacy_bytes, &managed_bytes),
+    ] {
+        fs::write(path, bytes).expect("displace");
+        assert_refresh_aborts(&repo, &home, CONFLICT, file_name(path));
+        fs::write(path, displaced).expect("restore");
+    }
+}
+
+/// With `prepare`, a refresh from the current project needs one new record. It
+/// must refuse a full registry unchanged, then take the last free place.
+#[track_caller]
+fn assert_needs_one_place(prepare: impl FnOnce(&Registered) -> PathBuf, context: &str) {
+    let projects = Registered::new();
+    let created = prepare(&projects);
+    let cwd = projects.current.path();
+    projects.pad_registry(4096);
+    let full = ["installation registry limit reached (4096)"];
+    projects.assert_untouched_from(cwd, &["refresh"], &full, context);
+
+    projects.remove_one_pad();
+    for pass in ["last place", "in place"] {
+        projects_refresh(&projects, cwd);
+        assert!(created.is_file(), "{context}: {pass}");
+        assert_eq!(
+            record_paths(&projects.home).len(),
+            4096,
+            "{context}: {pass}"
+        );
+    }
+    projects.home.write(&format!("{REGISTRY}/one-more.txt"), "");
+    projects.assert_untouched_from(cwd, &["refresh"], &full, context);
+    for repo in [&projects.current, &projects.other] {
+        assert_ne!(repo.read(RULE), OLD_RULE, "{context}");
+    }
+}
+
+fn rename_record(projects: &Registered, repo: &TempRepo, name: &str) -> PathBuf {
+    let canonical = projects.record(repo);
+    fs::rename(&canonical, canonical.with_file_name(name)).expect("rename");
+    canonical
+}
+
+fn forget_current(projects: &Registered) -> PathBuf {
+    let own = projects.record(&projects.current);
+    fs::remove_file(&own).expect("forget the project");
+    own
+}
+
+#[test]
+fn d014_capacity_is_reserved_before_an_unregistered_project_is_written() {
+    assert_needs_one_place(forget_current, "unregistered current project");
+}
+
+#[test]
+fn d014_capacity_is_reserved_before_a_renamed_project_is_written() {
+    assert_needs_one_place(
+        |projects| rename_record(projects, &projects.other, "b.json"),
+        "renamed other project",
+    );
+}
+
+#[test]
+fn d014_capacity_is_reserved_before_an_unregistered_global_is_written() {
+    assert_needs_one_place(Registered::with_unregistered_global, "unregistered global");
+}
+
+#[test]
+fn d014_capacity_is_reserved_once_for_each_missing_record() {
+    let projects = Registered::new();
+    forget_current(&projects);
+    let canonical = rename_record(&projects, &projects.other, "b.json");
+    let alias = canonical.with_file_name("b.json");
+    projects.pad_registry(4095);
+    let full = ["installation registry limit reached (4096)"];
+    let current = projects.current.path();
+    projects.assert_untouched_from(current, &["refresh"], &full, "two records, one place");
+
+    // From outside only the other project needs a place, however many aliases.
+    projects.remove_one_pad();
+    fs::copy(&alias, alias.with_file_name("c.json")).expect("second alias");
+    let stdout = projects_refresh(&projects, projects.home.path());
+    assert!(stdout.contains(" 1 refreshed, 0 "), "{stdout}");
+    assert!(canonical.is_file());
+    assert_eq!(record_paths(&projects.home).len(), 4096);
+}
+
+#[test]
+fn d014_a_stale_record_and_an_edited_global_need_no_capacity() {
+    let projects = Registered::new();
+    let mut stale = read_record(&projects.record(&projects.other));
+    let deleted = projects.home.path().join("deleted");
+    stale["managed"]["root"] = json!(deleted);
+    stale["target"] = json!(deleted.join(EXTENSION));
+    projects
+        .home
+        .write(&format!("{REGISTRY}/gone.json"), &stale.to_string());
+    projects.home.write(GLOBAL_EXTENSION, OWNER_EXTENSION);
+    projects.pad_registry(4096);
+
+    let stdout = projects_refresh(&projects, projects.current.path());
+
+    assert!(stdout.contains(" 2 refreshed, 0 "), "{stdout}");
+    assert!(stdout.contains(" 1 stale "), "{stdout}");
+    assert_eq!(record_paths(&projects.home).len(), 4096);
+    assert_eq!(projects.home.read(GLOBAL_EXTENSION), OWNER_EXTENSION);
+}
+
+#[test]
+fn d014_a_project_that_cannot_be_refreshed_does_not_stop_the_others() {
+    for is_registered in [true, false] {
+        for (file, contents) in [
+            (PI_SETTINGS, "{not-json}"),
+            (EXTENSION_BACKUP, "owner backup"),
+        ] {
+            let context = format!("{file}, registered: {is_registered}");
+            let projects = Registered::new();
+            if !is_registered {
+                forget_current(&projects);
+            }
+            projects.current.write(file, contents);
+            let before = snapshot(&projects.current);
+
+            let output = run_from(&["refresh"], &projects.home, projects.current.path());
+
+            assert_eq!(output.status.code(), Some(1), "{context}: {output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("refresh current project"), "{stderr}");
+            assert!(stderr.contains(" 1 refreshed, 0 "), "{context}: {stderr}");
+            assert!(snapshot(&projects.current) == before, "{context}");
+            assert_ne!(projects.other.read(RULE), OLD_RULE, "{context}");
+        }
     }
 }
