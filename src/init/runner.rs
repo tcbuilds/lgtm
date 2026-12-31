@@ -1,4 +1,5 @@
 use super::fs::{BatchWrite, Commit, Mode, commit_batch};
+use super::pi_installations::{RegistrationScope, prepare_registration};
 use super::*;
 
 /// Migrate `.lgtm/config.json` from V1 shell strings to validated V2 argv.
@@ -81,6 +82,10 @@ pub fn preview_with_agent(root: &Path, agent: InitAgent) -> Result<InitSummary, 
     let mut notes =
         vec!["dry-run: no files changed; other notes describe the planned result".to_string()];
     notes.extend(plan.notes);
+    notes.push(
+        "a real run also registers this installation for lgtm update; the planned files do not include that private record"
+            .to_string(),
+    );
     note_missing_gates(&workspaces, &mut notes);
     Ok(InitSummary {
         detection,
@@ -115,10 +120,11 @@ pub fn run_with_agent(
     }
     let plan = plan_project(root, agent, &detection, &workspaces)?;
     let files_written = labels(&plan.writes);
+    let registration = prepare_registration(root, agent, plan.registration)?;
 
     create_private_dir_all(&evidence_dir(root))?;
     stage_and_commit(plan.writes)?;
-    register_installation(root, agent, plan.preserved_collision)?;
+    registration.persist()?;
 
     let mut notes = plan.notes;
     notes.push("LGTM-managed files registered for automatic refresh by lgtm update".to_string());
@@ -150,20 +156,6 @@ fn reject_guesses(workspaces: &[Workspace]) -> Result<(), InitError> {
     })
 }
 
-fn register_installation(
-    root: &Path,
-    agent: InitAgent,
-    preserved_collision: bool,
-) -> Result<(), InitError> {
-    if agent == InitAgent::Pi && !preserved_collision {
-        return super::pi_installations::register_project(
-            &root.join(PI_EXTENSION),
-            &pi::hook_binary()?,
-        );
-    }
-    super::pi_installations::register_adapter(root, agent, preserved_collision)
-}
-
 const PI_SETTINGS: &str = ".pi/settings.json";
 const PI_LSP: &str = ".pi/pi-lsp.json";
 const PI_EXTENSION: &str = ".pi/extensions/lgtm.ts";
@@ -175,8 +167,7 @@ struct ProjectPlan {
     writes: Vec<PlannedWrite>,
     notes: Vec<String>,
     rules: rules::Installed,
-    /// A foreign Pi extension stays, so only guidance is registered.
-    preserved_collision: bool,
+    registration: RegistrationScope,
 }
 
 /// Plan one project init. Preview reports this plan and apply commits it.
@@ -190,7 +181,7 @@ fn plan_project(
     let mut notes = Vec::new();
     note_unsupported_repo(detection, &mut notes);
     let harness = plan_harness(root, agent, &mut notes)?;
-    let mut writes = plan_policy(root, workspaces, &mut notes)?;
+    let mut writes = plan_policy(root, agent, workspaces, &mut notes)?;
     writes.extend(harness.writes);
     let (guidance, rules) = rules::plan(root, agent)?;
     writes.extend(rules::into_planned_writes(root, guidance));
@@ -198,7 +189,11 @@ fn plan_project(
         writes: select_changes(root, writes)?,
         notes,
         rules,
-        preserved_collision: harness.preserved_collision,
+        registration: if harness.preserved_collision {
+            RegistrationScope::ForeignPiExtension
+        } else {
+            RegistrationScope::Full
+        },
     })
 }
 
@@ -209,9 +204,11 @@ fn evidence_dir(root: &Path) -> PathBuf {
 /// Check every fixed destination before any selected input is opened.
 fn preflight_project(root: &Path, agent: InitAgent) -> Result<(), InitError> {
     let harness_files: &[&str] = match agent {
-        InitAgent::Claude => &[],
+        InitAgent::Claude | InitAgent::Antigravity => &[],
         InitAgent::Codex => &[CODEX_RULES],
-        InitAgent::Pi => &[PI_SETTINGS, PI_LSP, PI_EXTENSION, PI_EXTENSION_BACKUP],
+        InitAgent::Pi | InitAgent::ProjectDefault => {
+            &[PI_SETTINGS, PI_LSP, PI_EXTENSION, PI_EXTENSION_BACKUP]
+        }
     };
     let mut files: Vec<PathBuf> = [".lgtm/config.json", ".lgtm/execpolicy.json", ".gitignore"]
         .iter()
@@ -231,6 +228,7 @@ fn preflight_project(root: &Path, agent: InitAgent) -> Result<(), InitError> {
 /// Plan the agent-independent policy files.
 fn plan_policy(
     root: &Path,
+    agent: InitAgent,
     workspaces: &[Workspace],
     notes: &mut Vec<String>,
 ) -> Result<Vec<PlannedWrite>, InitError> {
@@ -242,13 +240,30 @@ fn plan_policy(
         None => (None, String::new(), false),
     };
     let config = render_config(workspaces, object, &contents, needs_repair, notes)?;
-    let (execpolicy, _) = execpolicy::render_defaults(&execpolicy_path, notes)?;
+    let (execpolicy, policy) = execpolicy::render_defaults(&execpolicy_path, notes)?;
+    // Codex keeps its own handling of a policy it can no longer read.
+    if agent != InitAgent::Codex {
+        validate_execpolicy(&execpolicy_path, &policy)?;
+    }
     let gitignore = render_gitignore(&gitignore_path, notes)?;
     Ok(vec![
         PlannedWrite::new(root, config_path, config, Mode::Project),
         PlannedWrite::new(root, execpolicy_path, execpolicy, Mode::Project),
         PlannedWrite::new(root, gitignore_path, gitignore, Mode::Project),
     ])
+}
+
+/// Check only the shape: init neither runs nor reinterprets an old policy.
+fn validate_execpolicy(path: &Path, contents: &str) -> Result<(), InitError> {
+    let reason = match serde_json::from_str::<serde_json::Value>(contents) {
+        Ok(serde_json::Value::Object(_)) => return Ok(()),
+        Ok(_) => "the root is not a JSON object".to_string(),
+        Err(error) => error.to_string(),
+    };
+    Err(InitError::MalformedExecPolicy {
+        path: path.to_path_buf(),
+        reason,
+    })
 }
 
 /// The selected agent's own settings, hooks, and extension.
@@ -263,12 +278,21 @@ fn plan_harness(
     notes: &mut Vec<String>,
 ) -> Result<HarnessPlan, InitError> {
     let writes = match agent {
-        InitAgent::Pi => return plan_pi(root, notes),
+        InitAgent::Pi => return plan_pi(root, agent, notes),
+        InitAgent::ProjectDefault => {
+            let claude_settings = plan_claude_settings(root)?;
+            let mut harness = plan_pi(root, agent, notes)?;
+            harness.writes.insert(0, claude_settings);
+            return Ok(harness);
+        }
         InitAgent::Claude => {
-            let path = claude_settings_path(root);
-            let settings = render_settings(validate_claude_settings(&path)?);
+            let settings = plan_claude_settings(root)?;
             note_harness(root, agent, false, notes);
-            vec![PlannedWrite::new(root, path, settings, Mode::Project)]
+            vec![settings]
+        }
+        InitAgent::Antigravity => {
+            note_harness(root, agent, false, notes);
+            Vec::new()
         }
         InitAgent::Codex => {
             let path = codex_hooks_path(root);
@@ -291,7 +315,17 @@ fn plan_harness(
     })
 }
 
-fn plan_pi(root: &Path, notes: &mut Vec<String>) -> Result<HarnessPlan, InitError> {
+fn plan_claude_settings(root: &Path) -> Result<PlannedWrite, InitError> {
+    let path = claude_settings_path(root);
+    let settings = render_settings(validate_claude_settings(&path)?);
+    Ok(PlannedWrite::new(root, path, settings, Mode::Project))
+}
+
+fn plan_pi(
+    root: &Path,
+    agent: InitAgent,
+    notes: &mut Vec<String>,
+) -> Result<HarnessPlan, InitError> {
     let settings_path = root.join(PI_SETTINGS);
     let lsp_path = root.join(PI_LSP);
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -309,7 +343,7 @@ fn plan_pi(root: &Path, notes: &mut Vec<String>) -> Result<HarnessPlan, InitErro
     )?;
     // The server file is only worth tracking when init writes it or it is there.
     let tracks_lsp = lsp.is_some() || lsp_path.is_file();
-    note_harness(root, InitAgent::Pi, tracks_lsp, notes);
+    note_harness(root, agent, tracks_lsp, notes);
     if extension.preserved_collision {
         notes.push(
             "preserved existing .pi/extensions/lgtm.ts; Pi enforcement is not installed at project scope"
@@ -347,23 +381,16 @@ fn codex_hooks_path(root: &Path) -> PathBuf {
 
 /// The JSON hook settings file; Pi's hooks live in its extension instead.
 fn hooks_path(root: &Path, agent: InitAgent) -> Option<PathBuf> {
-    match agent {
-        InitAgent::Claude => Some(claude_settings_path(root)),
-        InitAgent::Codex => Some(codex_hooks_path(root)),
-        InitAgent::Pi => None,
+    if agent == InitAgent::Codex {
+        return Some(codex_hooks_path(root));
     }
-}
-
-fn hooks_label(agent: InitAgent) -> Option<&'static str> {
-    match agent {
-        InitAgent::Claude => Some(".claude/settings.json"),
-        InitAgent::Codex => Some(".codex/hooks.json"),
-        InitAgent::Pi => Some(".pi/extensions/lgtm.ts"),
-    }
+    agent
+        .includes_claude_hooks()
+        .then(|| claude_settings_path(root))
 }
 
 fn override_precedence_note(root: &Path, agent: InitAgent) -> Option<String> {
-    if matches!(agent, InitAgent::Codex | InitAgent::Pi)
+    if (agent == InitAgent::Codex || agent.includes_pi())
         && root.join("AGENTS.override.md").is_file()
     {
         Some(
@@ -375,26 +402,43 @@ fn override_precedence_note(root: &Path, agent: InitAgent) -> Option<String> {
     }
 }
 
+/// The project files a selection asks the owner to commit.
 fn track_note(agent: InitAgent, tracks_lsp: bool) -> String {
-    let hook_target = hooks_label(agent).unwrap_or("no hook configuration (guidance only)");
-    if agent == InitAgent::Pi {
-        let settings = if tracks_lsp {
-            ".pi/settings.json, and .pi/pi-lsp.json"
-        } else {
-            "and .pi/settings.json"
-        };
-        return format!(
-            "track .lgtm/config.json, .lgtm/execpolicy.json, {hook_target}, {settings}; **/.lgtm/evidence/ is transient"
-        );
+    let mut files = vec![".lgtm/config.json", ".lgtm/execpolicy.json"];
+    if agent.includes_claude_hooks() {
+        files.push(".claude/settings.json");
     }
+    if agent == InitAgent::Codex {
+        files.push(".codex/hooks.json");
+    }
+    if agent.includes_pi() {
+        files.extend([PI_EXTENSION, PI_SETTINGS]);
+    }
+    if tracks_lsp {
+        files.push(PI_LSP);
+    }
+    if agent == InitAgent::ProjectDefault {
+        files.push("AGENTS.md");
+    }
+    if agent.includes_bridge() {
+        files.extend([".claude/rules/", ".agents/rules.json"]);
+    }
+    let last = files.pop().unwrap_or_default();
     format!(
-        "track .lgtm/config.json, .lgtm/execpolicy.json, and {hook_target}; **/.lgtm/evidence/ is transient"
+        "track {}, and {last}; **/.lgtm/evidence/ is transient",
+        files.join(", ")
     )
 }
 
 fn note_harness(root: &Path, agent: InitAgent, tracks_lsp: bool, notes: &mut Vec<String>) {
     notes.push(track_note(agent, tracks_lsp));
     notes.extend(override_precedence_note(root, agent));
+    if agent.includes_bridge() {
+        notes.push(
+            "Antigravity gets guidance through .agents/rules.json; LGTM installs no Antigravity hooks"
+                .to_string(),
+        );
+    }
 }
 
 fn note_unsupported_repo(detection: &Detection, notes: &mut Vec<String>) {
@@ -567,7 +611,13 @@ mod tests {
 
     #[test]
     fn project_plan_matches_the_changes_it_applies_and_is_then_empty() {
-        for agent in [InitAgent::Claude, InitAgent::Codex, InitAgent::Pi] {
+        for agent in [
+            InitAgent::ProjectDefault,
+            InitAgent::Claude,
+            InitAgent::Codex,
+            InitAgent::Pi,
+            InitAgent::Antigravity,
+        ] {
             let scratch = Scratch::new(&format!("parity-{agent:?}"));
             let root = scratch.0.as_path();
             fs::create_dir_all(root.join(".claude/rules")).expect("rules");
@@ -603,5 +653,99 @@ mod tests {
         let result = plan_project(root, InitAgent::Claude, &detect(root), &[]);
 
         assert!(matches!(result, Err(InitError::UnwritableTarget { .. })));
+    }
+
+    #[test]
+    fn default_and_antigravity_plan_exactly_their_own_surfaces() {
+        let pi = [PI_SETTINGS, PI_EXTENSION];
+        for (agent, present, absent) in [
+            (
+                InitAgent::ProjectDefault,
+                vec![".claude/settings.json", "AGENTS.md", ".agents/rules.json"],
+                vec![".codex/"],
+            ),
+            (
+                InitAgent::Antigravity,
+                vec![".agents/rules.json"],
+                vec![".codex/", ".pi/", "AGENTS.md", ".claude/settings.json"],
+            ),
+        ] {
+            let scratch = Scratch::new(&format!("surface-{agent:?}"));
+            let root = scratch.0.as_path();
+            let plan = plan_project(root, agent, &detect(root), &[]).expect("plan");
+            let files = labels(&plan.writes);
+            let catalog = files
+                .iter()
+                .filter(|file| file.starts_with(".claude/rules/"));
+            assert_eq!(catalog.count(), 34, "{agent:?}");
+            for file in present {
+                assert!(files.iter().any(|label| label == file), "{agent:?}: {file}");
+            }
+            let has_pi = pi
+                .iter()
+                .all(|file| files.iter().any(|label| label == file));
+            assert_eq!(has_pi, agent.includes_pi(), "{files:?}");
+            for prefix in absent {
+                assert!(
+                    !files.iter().any(|label| label.starts_with(prefix)),
+                    "{prefix}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_ignores_unselected_settings_but_rejects_its_own_bad_inputs() {
+        let plan = |root: &Path| plan_project(root, InitAgent::Antigravity, &detect(root), &[]);
+        let scratch = Scratch::new("antigravity-inputs");
+        let root = scratch.0.as_path();
+        for directory in [".claude", ".pi", ".agents", ".lgtm"] {
+            fs::create_dir_all(root.join(directory)).expect("directory");
+        }
+        fs::write(root.join(".claude/settings.json"), "{").expect("Claude settings");
+        fs::write(root.join(".pi/settings.json"), "{").expect("Pi settings");
+        assert!(plan(root).is_ok());
+
+        fs::write(root.join(".agents/rules.json"), "[]").expect("manifest");
+        assert!(matches!(
+            plan(root),
+            Err(InitError::SettingsNotObject { .. })
+        ));
+        fs::remove_file(root.join(".agents/rules.json")).expect("remove manifest");
+        for policy in ["{", "[]"] {
+            fs::write(root.join(".lgtm/execpolicy.json"), policy).expect("policy");
+            assert!(
+                matches!(plan(root), Err(InitError::MalformedExecPolicy { .. })),
+                "{policy}"
+            );
+        }
+    }
+
+    #[test]
+    fn antigravity_leaves_standards_to_agents_md_only_beside_a_managed_entry() {
+        let scratch = Scratch::new("antigravity-entry");
+        let root = scratch.0.as_path();
+        let block = |body: &str| {
+            format!("<!-- lgtm-pi-guidance:start -->\n{body}\n<!-- lgtm-pi-guidance:end -->\n")
+        };
+        for (document, excludes) in [
+            (format!("# Owner\n{ENTRY_DOCUMENT_MARKER}\n"), false),
+            (block("owner text"), false),
+            (block(ENTRY_DOCUMENT_MARKER), true),
+        ] {
+            fs::write(root.join("AGENTS.md"), &document).expect("document");
+            let plan = plan_project(root, InitAgent::Antigravity, &detect(root), &[]);
+            let writes = plan.expect("plan").writes;
+            let bridge = writes
+                .iter()
+                .find(|write| write.label == ".agents/rules.json")
+                .and_then(|write| write.render.as_deref())
+                .expect("bridge");
+            let manifest = String::from_utf8_lossy(bridge);
+            assert_eq!(manifest.contains("standards.md"), excludes, "{document}");
+        }
+        fs::write(root.join("AGENTS.md"), "<!-- lgtm-pi-guidance:start -->\n").expect("orphan");
+        let orphaned = plan_project(root, InitAgent::Antigravity, &detect(root), &[]);
+        assert!(matches!(orphaned, Err(InitError::MalformedGuidance { .. })));
     }
 }

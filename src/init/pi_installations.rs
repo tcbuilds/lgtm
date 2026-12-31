@@ -43,8 +43,8 @@ impl Tally {
     }
 }
 
-/// Register a Pi extension, keeping a personal Antigravity manifest tracked only
-/// if this installation already tracks one.
+/// Register a Pi extension, keeping the wider guidance that an earlier init
+/// recorded for this same installation.
 pub(crate) fn register(
     home: &Path,
     target: &Path,
@@ -52,10 +52,8 @@ pub(crate) fn register(
     scope: ExtensionScope,
 ) -> Result<(), InitError> {
     let mut installation = extension_installation(home, target, binary, scope)?;
-    if installation.global {
-        let previous = recorded_guidance(home, &installation)?;
-        retain_global_bridge(&mut installation, &previous);
-    }
+    let previous = recorded_guidance(home, &installation)?;
+    retain_recorded_guidance(&mut installation, &previous);
     persist(home, installation)
 }
 
@@ -77,19 +75,59 @@ fn recorded_guidance(home: &Path, installation: &Installation) -> Result<Vec<Pat
     if read_if_exists(&path)?.is_none() {
         return Ok(Vec::new());
     }
-    let recorded =
-        read_installation(&path).map_err(|reason| InitError::UnwritableTarget { path, reason })?;
+    let recorded = read_installation(&path).map_err(|reason| InitError::UnwritableTarget {
+        path: path.clone(),
+        reason,
+    })?;
+    if !is_same_installation(&recorded, installation) {
+        return Err(InitError::UnwritableTarget {
+            path,
+            reason:
+                "the registration describes a different installation; move it aside, then retry"
+                    .to_string(),
+        });
+    }
     Ok(recorded
         .managed
         .map(|managed| managed.guidance)
         .unwrap_or_default())
 }
 
-fn retain_global_bridge(installation: &mut Installation, previous: &[PathBuf]) {
-    if let Some(managed) = installation.managed.as_mut() {
+/// The binary and rules-only flag may change between two inits of one target.
+fn is_same_installation(recorded: &Installation, expected: &Installation) -> bool {
+    let identity = |installation: &Installation| {
+        installation
+            .managed
+            .as_ref()
+            .map(|managed| (managed.root.clone(), managed.agent.clone()))
+    };
+    recorded.target == expected.target
+        && recorded.global == expected.global
+        && identity(recorded) == identity(expected)
+}
+
+/// Keep an enrolled Antigravity manifest, and for a project the whole default
+/// selection. Only fixed paths are added, never one read from the record.
+fn retain_recorded_guidance(installation: &mut Installation, previous: &[PathBuf]) {
+    let Some(managed) = installation.managed.as_mut() else {
+        return;
+    };
+    let (bridge, retained) = if installation.global {
         let bridge = BridgeScope::Global.target(&managed.root);
-        if previous.contains(&bridge) {
-            managed.guidance.push(bridge);
+        (bridge.clone(), vec![bridge])
+    } else {
+        (
+            BridgeScope::WorkspaceWithEntry.target(&managed.root),
+            super::rules::target_paths(&managed.root, super::InitAgent::ProjectDefault),
+        )
+    };
+    let can_be_combined = matches!(managed.agent.as_str(), "pi" | "claude");
+    if !can_be_combined || !previous.contains(&bridge) {
+        return;
+    }
+    for path in retained {
+        if !managed.guidance.contains(&path) {
+            managed.guidance.push(path);
         }
     }
 }
@@ -137,7 +175,7 @@ pub(super) fn managed_record(
 ) -> ManagedInstallation {
     ManagedInstallation {
         root: root.to_path_buf(),
-        agent: format!("{agent:?}").to_lowercase(),
+        agent: adapter_name(agent).to_string(),
         rules_only,
         guidance: super::managed_refresh::guidance_paths(root, agent, global),
         codex_digest: (agent == super::InitAgent::Codex && !global).then(|| {
@@ -149,65 +187,122 @@ pub(super) fn managed_record(
     }
 }
 
-pub(crate) fn register_adapter(
+/// What one project init leaves for later refreshes to maintain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RegistrationScope {
+    Full,
+    RulesOnly,
+    /// Everything except the owner's own `.pi/extensions/lgtm.ts`.
+    ForeignPiExtension,
+}
+
+/// A project record that passed every check `persist` makes.
+pub(super) struct PreparedRegistration {
+    home: PathBuf,
+    installation: Installation,
+}
+
+impl PreparedRegistration {
+    pub(super) fn persist(self) -> Result<(), InitError> {
+        persist(&self.home, self.installation)
+    }
+}
+
+/// Build and check a project's record before init changes any project file.
+pub(super) fn prepare_registration(
     root: &Path,
     agent: super::InitAgent,
-    rules_only: bool,
-) -> Result<(), InitError> {
+    scope: RegistrationScope,
+) -> Result<PreparedRegistration, InitError> {
     let home = std::env::var_os("HOME").ok_or_else(|| InitError::UnwritableTarget {
         path: root.to_path_buf(),
         reason: "HOME is required to track installations".to_string(),
     })?;
+    prepare_registration_at(Path::new(&home), root, agent, scope)
+}
+
+fn prepare_registration_at(
+    home: &Path,
+    root: &Path,
+    agent: super::InitAgent,
+    scope: RegistrationScope,
+) -> Result<PreparedRegistration, InitError> {
     let root = std::fs::canonicalize(root).map_err(|source| InitError::Read {
         path: root.to_path_buf(),
         source,
     })?;
-    let target = root.join(match agent {
-        super::InitAgent::Claude => {
-            if rules_only {
-                ".claude/rules"
-            } else {
-                ".claude/settings.json"
-            }
+    let identity = record_identity(agent, scope);
+    let mut managed = managed_record(&root, agent, false, identity.rules_only);
+    managed.agent = identity.adapter.to_string();
+    let mut installation = Installation {
+        version: 1,
+        target: root.join(identity.target),
+        binary: PathBuf::from(pi::hook_binary()?),
+        global: false,
+        managed: Some(managed),
+    };
+    let previous = recorded_guidance(home, &installation)?;
+    retain_recorded_guidance(&mut installation, &previous);
+    Ok(PreparedRegistration {
+        home: home.to_path_buf(),
+        installation,
+    })
+}
+
+struct RecordIdentity {
+    adapter: &'static str,
+    /// Relative to the project root; it need not exist yet.
+    target: &'static str,
+    rules_only: bool,
+}
+
+fn record_identity(agent: super::InitAgent, scope: RegistrationScope) -> RecordIdentity {
+    use super::InitAgent::{Antigravity, Claude, Codex, Pi, ProjectDefault};
+    use RegistrationScope::{ForeignPiExtension, Full, RulesOnly};
+    let (target, rules_only) = match (agent, scope) {
+        (Claude, RulesOnly) => (".claude/rules", true),
+        (Claude, Full | ForeignPiExtension) | (ProjectDefault, ForeignPiExtension) => {
+            (".claude/settings.json", false)
         }
-        super::InitAgent::Codex => {
-            if rules_only {
-                "AGENTS.md"
-            } else {
-                ".codex/hooks.json"
-            }
-        }
-        super::InitAgent::Pi => {
-            if rules_only {
-                "AGENTS.md"
-            } else {
-                ".pi/extensions/lgtm.ts"
-            }
-        }
-    });
-    let managed = managed_record(&root, agent, false, rules_only);
-    persist(
-        Path::new(&home),
-        Installation {
-            version: 1,
-            target,
-            binary: PathBuf::from(pi::hook_binary()?),
-            global: false,
-            managed: Some(managed),
-        },
-    )
+        (Codex, RulesOnly) => ("AGENTS.md", true),
+        (Codex, Full | ForeignPiExtension) => (".codex/hooks.json", false),
+        (Pi | ProjectDefault, Full) => (".pi/extensions/lgtm.ts", false),
+        (Pi, RulesOnly | ForeignPiExtension) | (ProjectDefault, RulesOnly) => ("AGENTS.md", true),
+        (Antigravity, RulesOnly) => (".agents/rules.json", true),
+        (Antigravity, Full | ForeignPiExtension) => (".agents/rules.json", false),
+    };
+    let adapter = if (agent, scope) == (ProjectDefault, ForeignPiExtension) {
+        "claude"
+    } else {
+        adapter_name(agent)
+    };
+    RecordIdentity {
+        adapter,
+        target,
+        rules_only,
+    }
+}
+
+/// The stored adapter. The default selection has no name of its own: its record
+/// is a Pi record that also lists the other guidance.
+fn adapter_name(agent: super::InitAgent) -> &'static str {
+    match agent {
+        super::InitAgent::Claude => "claude",
+        super::InitAgent::Codex => "codex",
+        super::InitAgent::Pi | super::InitAgent::ProjectDefault => "pi",
+        super::InitAgent::Antigravity => "antigravity",
+    }
+}
+
+/// Make every registration check for a guidance-only init, without writing.
+pub fn check_rules_registration(root: &Path, agent: super::InitAgent) -> Result<(), InitError> {
+    prepare_registration(root, agent, RegistrationScope::RulesOnly).map(|_| ())
 }
 
 pub fn register_rules(root: &Path, agent: super::InitAgent) -> Result<(), String> {
-    register_adapter(root, agent, true).map_err(|error| error.to_string())
-}
-
-pub(crate) fn register_project(target: &Path, binary: &str) -> Result<(), InitError> {
-    let home = std::env::var_os("HOME").ok_or_else(|| InitError::UnwritableTarget {
-        path: target.to_path_buf(),
-        reason: "HOME is required to track Pi installations".to_string(),
-    })?;
-    register(Path::new(&home), target, binary, ExtensionScope::Project)
+    prepare_registration(root, agent, RegistrationScope::RulesOnly)
+        .and_then(PreparedRegistration::persist)
+        .map_err(|error| error.to_string())
 }
 
 /// Refresh registered managed output, and the current project's Pi installation,
@@ -426,6 +521,7 @@ pub(super) fn refresh_managed(
         "claude" => super::InitAgent::Claude,
         "codex" => super::InitAgent::Codex,
         "pi" => super::InitAgent::Pi,
+        "antigravity" => super::InitAgent::Antigravity,
         _ => return Err("registered adapter is unsupported".to_string()),
     };
     if !managed.root.is_absolute() || !installation.target.starts_with(&managed.root) {
@@ -470,9 +566,7 @@ pub(super) fn refresh_managed(
             Sha256::digest(super::rules::agents_document().as_bytes())
         ));
     }
-    if installation.global {
-        retain_global_bridge(installation, &previous);
-    }
+    retain_recorded_guidance(installation, &previous);
     Ok(Some(count))
 }
 
@@ -626,5 +720,140 @@ mod tests {
         assert!(init_enrolled && registration_kept && refresh_kept);
         assert!(!recreated, "refresh must not create a missing manifest");
         assert!(matches!(corrupt, Err(InitError::UnwritableTarget { .. })));
+    }
+
+    struct Project(PathBuf);
+
+    impl Project {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("lgtm-registration-{}-{name}", std::process::id()));
+            fs::create_dir_all(&path).expect("project");
+            Self(fs::canonicalize(path).expect("resolved project"))
+        }
+
+        fn prepare(
+            &self,
+            agent: crate::init::InitAgent,
+            scope: RegistrationScope,
+        ) -> Result<PreparedRegistration, InitError> {
+            prepare_registration_at(&self.0, &self.0, agent, scope)
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn records_use_the_documented_identity_and_guidance() {
+        use crate::init::InitAgent::{Antigravity, ProjectDefault};
+        use RegistrationScope::{ForeignPiExtension, Full, RulesOnly};
+        let project = Project::new("identity");
+        for (agent, scope, adapter, target, rules_only, guidance) in [
+            (
+                ProjectDefault,
+                Full,
+                "pi",
+                ".pi/extensions/lgtm.ts",
+                false,
+                36,
+            ),
+            (ProjectDefault, RulesOnly, "pi", "AGENTS.md", true, 36),
+            (
+                ProjectDefault,
+                ForeignPiExtension,
+                "claude",
+                ".claude/settings.json",
+                false,
+                36,
+            ),
+            (
+                Antigravity,
+                Full,
+                "antigravity",
+                ".agents/rules.json",
+                false,
+                35,
+            ),
+            (
+                Antigravity,
+                RulesOnly,
+                "antigravity",
+                ".agents/rules.json",
+                true,
+                35,
+            ),
+        ] {
+            let prepared = project.prepare(agent, scope).expect("prepared");
+            let installation = prepared.installation;
+            let managed = installation.managed.expect("managed");
+            assert_eq!(installation.target, project.0.join(target));
+            assert_eq!(managed.agent, adapter, "{agent:?} {scope:?}");
+            assert_eq!(managed.rules_only, rules_only, "{agent:?} {scope:?}");
+            assert_eq!(managed.guidance.len(), guidance, "{agent:?} {scope:?}");
+            assert!(
+                managed
+                    .guidance
+                    .contains(&project.0.join(".agents/rules.json"))
+            );
+        }
+        assert!(
+            !project.0.join(".local").exists(),
+            "preparing must not write"
+        );
+    }
+
+    #[test]
+    fn a_narrower_init_keeps_the_default_guidance_but_never_adds_it() {
+        use crate::init::InitAgent::{Claude, Pi, ProjectDefault};
+        use RegistrationScope::{ForeignPiExtension, Full, RulesOnly};
+        for (narrow, narrow_scope, default_scope) in [
+            (Pi, Full, Full),
+            (Pi, RulesOnly, RulesOnly),
+            (Claude, Full, ForeignPiExtension),
+        ] {
+            let project = Project::new(&format!("narrow-{narrow:?}-{narrow_scope:?}"));
+            let tracks_bridge = || {
+                let prepared = project.prepare(narrow, narrow_scope).expect("prepared");
+                let guidance = prepared
+                    .installation
+                    .managed
+                    .clone()
+                    .expect("managed")
+                    .guidance;
+                prepared.persist().expect("persist");
+                guidance.contains(&project.0.join(".agents/rules.json"))
+            };
+            assert!(!tracks_bridge(), "{narrow:?}");
+            let default = project.prepare(ProjectDefault, default_scope);
+            default.expect("prepared").persist().expect("persist");
+            assert!(tracks_bridge(), "{narrow:?}");
+        }
+    }
+
+    #[test]
+    fn a_corrupt_or_mismatched_record_is_rejected_and_kept() {
+        let project = Project::new("corrupt");
+        let agent = crate::init::InitAgent::ProjectDefault;
+        let prepare = || project.prepare(agent, RegistrationScope::Full);
+        let prepared = prepare().expect("prepared");
+        let path = record_path(&project.0, &prepared.installation);
+        let mut other = prepared.installation.clone();
+        other.target = project.0.join("elsewhere.ts");
+        prepared.persist().expect("persist");
+        for contents in [
+            "{".to_string(),
+            serde_json::to_string(&other).expect("JSON"),
+        ] {
+            fs::write(&path, &contents).expect("record");
+            assert!(matches!(
+                prepare().map(|_| ()),
+                Err(InitError::UnwritableTarget { .. })
+            ));
+            assert_eq!(fs::read_to_string(&path).expect("record"), contents);
+        }
     }
 }

@@ -58,20 +58,46 @@ use gitignore::{render_gitignore, render_settings};
 pub use global::{GlobalInitSummary, run as run_global};
 pub use rules::{
     ENTRY_DOCUMENT_MARKER, Installed, agents_document_lines, install as install_rules,
-    install_agents_md as install_agents, install_pi_guidance, planned as planned_rules,
-    planned_agents_md,
+    install_agents_md as install_agents, install_guidance, install_pi_guidance,
+    planned as planned_rules, planned_agents_md,
 };
 pub use runner::{
     migrate_config, preview, preview_with_agent, run, run_with_agent, run_with_options,
 };
 pub use settings::{build_config, merge_settings};
 
-/// Agent-specific hook configuration emitted by `lgtm init`.
+/// The harnesses one `lgtm init` configures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InitAgent {
+    /// Claude Code, Pi, and Antigravity together: a project init without `--agent`.
+    ProjectDefault,
     Claude,
     Codex,
     Pi,
+    /// Antigravity guidance only; LGTM has no Antigravity hooks.
+    Antigravity,
+}
+
+impl InitAgent {
+    /// Whether Pi settings, its extension, and the compact `AGENTS.md` entry
+    /// belong to this selection.
+    #[must_use]
+    pub fn includes_pi(self) -> bool {
+        matches!(self, Self::ProjectDefault | Self::Pi)
+    }
+
+    /// Whether `.claude/settings.json` hooks belong to this selection.
+    #[must_use]
+    pub fn includes_claude_hooks(self) -> bool {
+        matches!(self, Self::ProjectDefault | Self::Claude)
+    }
+
+    /// Whether the Antigravity manifest `.agents/rules.json` belongs to this
+    /// selection.
+    #[must_use]
+    pub fn includes_bridge(self) -> bool {
+        matches!(self, Self::ProjectDefault | Self::Antigravity)
+    }
 }
 #[cfg(test)]
 use settings::{commands_match, entry_runs_command};

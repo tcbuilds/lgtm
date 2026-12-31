@@ -20,6 +20,10 @@ const ENTRY_RULE_SPELLINGS: [&str; 2] = [ENTRY_RULE, "standards"];
 pub(super) enum BridgeScope {
     /// The user's personal manifest, below the home directory.
     Global,
+    /// A project whose `AGENTS.md` already carries the entry rule.
+    WorkspaceWithEntry,
+    /// A project where the rule directory is the only source of the entry rule.
+    WorkspaceOnly,
 }
 
 impl BridgeScope {
@@ -27,6 +31,24 @@ impl BridgeScope {
     pub(super) fn target(self, root: &Path) -> PathBuf {
         match self {
             Self::Global => root.join(".gemini/config/rules.json"),
+            Self::WorkspaceWithEntry | Self::WorkspaceOnly => root.join(".agents/rules.json"),
+        }
+    }
+
+    /// Whether another always-on document already supplies the entry rule.
+    fn excludes_entry_rule(self) -> bool {
+        match self {
+            Self::Global | Self::WorkspaceWithEntry => true,
+            Self::WorkspaceOnly => false,
+        }
+    }
+
+    /// How a new entry spells a rule directory. A project manifest stays
+    /// portable; a personal one has no project to be relative to.
+    fn directory_path(self, root: &Path, relative: &str) -> Result<String, InitError> {
+        match self {
+            Self::Global => absolute_directory(root, relative),
+            Self::WorkspaceWithEntry | Self::WorkspaceOnly => Ok(relative.to_string()),
         }
     }
 }
@@ -43,7 +65,7 @@ pub(super) fn plan_manifest(
         Some(contents) => validate_manifest(&target, contents)?,
     };
     let mut merged = original.clone();
-    merge_entries(&target, root, &mut merged)?;
+    merge_entries(root, scope, &mut merged)?;
     if merged == original {
         return Ok(None);
     }
@@ -101,29 +123,35 @@ fn wrong_type(target: &Path, field: String) -> InitError {
 
 /// Add only what is missing, leaving owner entries, order, and filters alone.
 fn merge_entries(
-    target: &Path,
     root: &Path,
+    scope: BridgeScope,
     manifest: &mut Map<String, Value>,
 ) -> Result<(), InitError> {
     let resolved = resolve_root(root)?;
     let roots = [resolved.as_path(), root];
-    let top = directory_path(&resolved, TOP_DIRECTORY)?;
-    let patterns = directory_path(&resolved, PATTERNS_DIRECTORY)?;
+    let top = scope.directory_path(&resolved, TOP_DIRECTORY)?;
+    let patterns = scope.directory_path(&resolved, PATTERNS_DIRECTORY)?;
     let entries = manifest
         .entry("entries")
         .or_insert_with(|| json!([]))
         .as_array_mut()
-        .ok_or_else(|| wrong_type(target, "entries".to_string()))?;
+        .ok_or_else(|| wrong_type(&scope.target(root), "entries".to_string()))?;
 
     let mut has_top = false;
     for entry in entries.iter_mut() {
         if names_directory(entry, &roots, TOP_DIRECTORY) {
             has_top = true;
-            exclude_entry_rule(entry);
+            if scope.excludes_entry_rule() {
+                exclude_entry_rule(entry);
+            }
         }
     }
     if !has_top {
-        entries.push(json!({"path": top, "exclude": [ENTRY_RULE]}));
+        let mut entry = json!({"path": top});
+        if scope.excludes_entry_rule() {
+            exclude_entry_rule(&mut entry);
+        }
+        entries.push(entry);
     }
     if !entries
         .iter()
@@ -147,7 +175,7 @@ fn resolve_root(root: &Path) -> Result<PathBuf, InitError> {
     }
 }
 
-fn directory_path(root: &Path, relative: &str) -> Result<String, InitError> {
+fn absolute_directory(root: &Path, relative: &str) -> Result<String, InitError> {
     let path = root.join(relative);
     match path.to_str() {
         Some(text) => Ok(text.to_string()),
@@ -392,6 +420,49 @@ mod tests {
         for ((filters, expected), entry) in cases.iter().zip(merged) {
             assert_eq!(entry.get("exclude"), expected.as_ref(), "{filters}");
             assert_eq!(entry.get("include_only"), filters.get("include_only"));
+        }
+    }
+
+    fn plan_workspace(scope: BridgeScope, existing: Option<&Value>) -> Option<Value> {
+        let existing = existing.map(Value::to_string);
+        plan_manifest(Path::new(HOME), scope, existing.as_deref())
+            .expect("valid manifest")
+            .map(|bytes| serde_json::from_slice(&bytes).expect("JSON"))
+    }
+
+    #[test]
+    fn workspace_entries_are_relative_and_exclude_standards_only_beside_an_entry_document() {
+        let patterns = json!({"path": ".claude/rules/patterns"});
+        let with_entry = json!({"entries": [
+            {"path": ".claude/rules", "exclude": ["standards.md"]}, patterns,
+        ]});
+        let alone = json!({"entries": [{"path": ".claude/rules"}, patterns]});
+        for (scope, expected) in [
+            (BridgeScope::WorkspaceWithEntry, &with_entry),
+            (BridgeScope::WorkspaceOnly, &alone),
+        ] {
+            assert_eq!(plan_workspace(scope, None).as_ref(), Some(expected));
+            assert_eq!(plan_workspace(scope, Some(expected)), None, "{scope:?}");
+        }
+        let upgraded = plan_workspace(BridgeScope::WorkspaceWithEntry, Some(&alone));
+        assert_eq!(upgraded.as_ref(), Some(&with_entry));
+        let kept = plan_workspace(BridgeScope::WorkspaceOnly, Some(&with_entry));
+        assert_eq!(kept, None, "an existing exclusion is never removed");
+    }
+
+    #[test]
+    fn workspace_aliases_and_absolute_spellings_are_not_duplicated() {
+        for spelling in [
+            "./.claude/rules".to_string(),
+            ".claude/rules/".to_string(),
+            ".claude//rules".to_string(),
+            format!("{HOME}/.claude/rules"),
+        ] {
+            let manifest = json!({"entries": [
+                {"path": spelling}, {"path": format!("{spelling}/patterns")},
+            ]});
+            let plan = plan_workspace(BridgeScope::WorkspaceOnly, Some(&manifest));
+            assert_eq!(plan, None, "{spelling}");
         }
     }
 

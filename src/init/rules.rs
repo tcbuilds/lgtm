@@ -12,17 +12,20 @@
 //! so it gets [`install_agents_md`] instead: every template concatenated into a
 //! single `AGENTS.md`. Pi gets the same refreshed `.claude/rules/` files plus a
 //! compact entry document in a managed `AGENTS.md` block; enforcement is added
-//! by the Pi extension. These choices trade away or preserve lazy loading
+//! by the Pi extension. Antigravity reads the same files through a manifest,
+//! `.agents/rules.json`. These choices trade away or preserve lazy loading
 //! explicitly rather than hiding it.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use super::antigravity::{BridgeScope, plan_manifest};
 use super::fs::{Mode, preflight_file_targets, preflight_targets, read_if_exists};
 use super::runner::{PlannedWrite, select_changes, stage_and_commit};
 use super::template_digests::LEGACY_TEMPLATE_DIGESTS;
-use super::{InitAgent, InitError};
+use super::{InitAgent, InitError, MAX_READ_BYTES};
 
 const PREFIX: &str = ".claude/rules";
 
@@ -32,6 +35,8 @@ pub const ENTRY_DOCUMENT_MARKER: &str = "<!-- lgtm-entry-document: standards-v1 
 
 /// The single file Codex and Pi read for repository guidance.
 const AGENTS_FILE: &str = "AGENTS.md";
+/// How reports name the project Antigravity manifest.
+const BRIDGE_FILE: &str = ".agents/rules.json";
 const PI_GUIDANCE_START: &str = "<!-- lgtm-pi-guidance:start -->";
 const PI_GUIDANCE_END: &str = "<!-- lgtm-pi-guidance:end -->";
 
@@ -222,6 +227,9 @@ fn wrap_list_item(line: &str) -> String {
 }
 
 /// Outcome of a rules-only installation.
+///
+/// Rule files are named relative to `.claude/rules/`. The entry document and the
+/// Antigravity manifest are named `AGENTS.md` and `.agents/rules.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Installed {
     pub written: Vec<String>,
@@ -244,22 +252,23 @@ pub(super) struct PlannedRuleBackup {
 
 /// Return every guidance destination for an agent, including locally edited files.
 pub(super) fn target_paths(root: &Path, agent: InitAgent) -> Vec<PathBuf> {
-    match agent {
-        InitAgent::Claude | InitAgent::Pi => {
-            let mut paths =
-                Vec::with_capacity(TEMPLATES.len() + usize::from(agent == InitAgent::Pi));
-            paths.extend(
-                TEMPLATES
-                    .iter()
-                    .map(|(relative, _)| root.join(PREFIX).join(relative)),
-            );
-            if agent == InitAgent::Pi {
-                paths.push(root.join(AGENTS_FILE));
-            }
-            paths
-        }
-        InitAgent::Codex => vec![root.join(AGENTS_FILE)],
+    if agent == InitAgent::Codex {
+        return vec![root.join(AGENTS_FILE)];
     }
+    // The catalog, plus at most the entry document and the bridge.
+    let mut paths = Vec::with_capacity(TEMPLATES.len() + 2);
+    paths.extend(
+        TEMPLATES
+            .iter()
+            .map(|(relative, _)| root.join(PREFIX).join(relative)),
+    );
+    if agent.includes_pi() {
+        paths.push(root.join(AGENTS_FILE));
+    }
+    if agent.includes_bridge() {
+        paths.push(BridgeScope::WorkspaceOnly.target(root));
+    }
+    paths
 }
 
 /// Move planned guidance into init's shared batch, each backup before its rule.
@@ -294,31 +303,84 @@ pub(super) fn plan(
 ) -> Result<(Vec<PlannedRuleWrite>, Installed), InitError> {
     let mut planned = Vec::new();
     let mut outcome = Installed::default();
-    if matches!(agent, InitAgent::Claude | InitAgent::Pi) {
-        for (relative, contents) in TEMPLATES {
-            let target = root.join(PREFIX).join(relative);
-            plan_one(
-                &target,
-                (*relative).to_string(),
-                contents.as_bytes(),
-                &mut planned,
-                &mut outcome,
-            )?;
-        }
+    if agent == InitAgent::Codex {
+        let document = agents_document();
+        let target = root.join(AGENTS_FILE);
+        plan_codex_document(&target, document.as_bytes(), &mut planned, &mut outcome)?;
+        return Ok((planned, outcome));
     }
-    match agent {
-        InitAgent::Claude => {}
-        InitAgent::Codex => {
-            let document = agents_document();
-            let target = root.join(AGENTS_FILE);
-            plan_codex_document(&target, document.as_bytes(), &mut planned, &mut outcome)?;
-        }
-        InitAgent::Pi => {
-            let target = root.join(AGENTS_FILE);
-            plan_pi_guidance(&target, &mut planned, &mut outcome)?;
-        }
+    for (relative, contents) in TEMPLATES {
+        let target = root.join(PREFIX).join(relative);
+        plan_one(
+            &target,
+            (*relative).to_string(),
+            contents.as_bytes(),
+            &mut planned,
+            &mut outcome,
+        )?;
+    }
+    if agent.includes_pi() {
+        plan_pi_guidance(&root.join(AGENTS_FILE), &mut planned, &mut outcome)?;
+    }
+    if agent.includes_bridge() {
+        let scope = bridge_scope(root, agent)?;
+        plan_bridge(root, scope, &mut planned, &mut outcome)?;
     }
     Ok((planned, outcome))
+}
+
+/// Choose whether the bridge may leave the entry rule to `AGENTS.md`. The
+/// default selection plans that entry itself; Antigravity alone only reads it.
+fn bridge_scope(root: &Path, agent: InitAgent) -> Result<BridgeScope, InitError> {
+    if agent.includes_pi() {
+        return Ok(BridgeScope::WorkspaceWithEntry);
+    }
+    let entry = root.join(AGENTS_FILE);
+    preflight_targets(root, &[&entry])?;
+    preflight_file_targets(&[&entry])?;
+    let Some(existing) = read_if_exists(&entry)? else {
+        return Ok(BridgeScope::WorkspaceOnly);
+    };
+    let has_entry = find_pi_guidance(&entry, &existing)?.is_some_and(|block| {
+        existing[block]
+            .lines()
+            .any(|line| line.trim() == ENTRY_DOCUMENT_MARKER)
+    });
+    Ok(if has_entry {
+        BridgeScope::WorkspaceWithEntry
+    } else {
+        BridgeScope::WorkspaceOnly
+    })
+}
+
+/// Plan the Antigravity manifest; its merge keeps owner content, so it needs no
+/// backup.
+fn plan_bridge(
+    root: &Path,
+    scope: BridgeScope,
+    planned: &mut Vec<PlannedRuleWrite>,
+    outcome: &mut Installed,
+) -> Result<(), InitError> {
+    let target = scope.target(root);
+    preflight_targets(root, &[&target])?;
+    preflight_file_targets(&[&target])?;
+    let existing = read_if_exists(&target)?;
+    let label = BRIDGE_FILE.to_string();
+    let Some(contents) = plan_manifest(root, scope, existing.as_deref())? else {
+        outcome.unchanged.push(label);
+        return Ok(());
+    };
+    planned.push(PlannedRuleWrite {
+        path: target,
+        contents,
+        backup: None,
+    });
+    if existing.is_some() {
+        outcome.updated.push(label);
+    } else {
+        outcome.written.push(label);
+    }
+    Ok(())
 }
 
 /// Plan the compact Pi entry while preserving all user-authored content.
@@ -331,6 +393,13 @@ fn plan_pi_guidance(
     match read_if_exists(target)? {
         Some(existing) => {
             let merged = merge_pi_guidance(target, &existing, &managed)?;
+            // The next run could not read a larger file back.
+            if merged.len() as u64 > MAX_READ_BYTES {
+                return Err(InitError::FileTooLarge {
+                    path: target.to_path_buf(),
+                    max_bytes: MAX_READ_BYTES,
+                });
+            }
             if merged == existing {
                 outcome.unchanged.push(AGENTS_FILE.to_string());
             } else {
@@ -397,8 +466,8 @@ fn pi_guidance_document() -> String {
     )
 }
 
-/// Merge the owned Pi block without changing bytes outside its markers.
-fn merge_pi_guidance(path: &Path, existing: &str, managed: &str) -> Result<String, InitError> {
+/// Find the owned Pi block, markers included. Ambiguous markers are an error.
+fn find_pi_guidance(path: &Path, existing: &str) -> Result<Option<Range<usize>>, InitError> {
     let start_count = existing.matches(PI_GUIDANCE_START).count();
     let end_count = existing.matches(PI_GUIDANCE_END).count();
     if start_count > 1 || end_count > 1 {
@@ -407,34 +476,39 @@ fn merge_pi_guidance(path: &Path, existing: &str, managed: &str) -> Result<Strin
             reason: "found duplicate Pi managed-block markers".to_string(),
         });
     }
-
-    let start = existing.find(PI_GUIDANCE_START);
-    let end = existing.find(PI_GUIDANCE_END);
-    match (start, end) {
-        (Some(start), Some(end)) if start <= end => {
-            let after = end + PI_GUIDANCE_END.len();
-            let mut merged = String::with_capacity(existing.len() + managed.len());
-            merged.push_str(&existing[..start]);
-            merged.push_str(managed.trim_end_matches('\n'));
-            merged.push_str(&existing[after..]);
-            Ok(merged)
-        }
-        (None, None) if existing.is_empty() => Ok(managed.to_string()),
-        (None, None) => {
-            let separator = if existing.ends_with("\n\n") {
-                ""
-            } else if existing.ends_with('\n') {
-                "\n"
-            } else {
-                "\n\n"
-            };
-            Ok(format!("{existing}{separator}{managed}"))
-        }
+    match (
+        existing.find(PI_GUIDANCE_START),
+        existing.find(PI_GUIDANCE_END),
+    ) {
+        (Some(start), Some(end)) if start <= end => Ok(Some(start..end + PI_GUIDANCE_END.len())),
+        (None, None) => Ok(None),
         _ => Err(InitError::MalformedGuidance {
             path: path.to_path_buf(),
             reason: "found only one Pi managed-block marker".to_string(),
         }),
     }
+}
+
+/// Merge the owned Pi block without changing bytes outside its markers.
+fn merge_pi_guidance(path: &Path, existing: &str, managed: &str) -> Result<String, InitError> {
+    if let Some(block) = find_pi_guidance(path, existing)? {
+        let mut merged = String::with_capacity(existing.len() + managed.len());
+        merged.push_str(&existing[..block.start]);
+        merged.push_str(managed.trim_end_matches('\n'));
+        merged.push_str(&existing[block.end..]);
+        return Ok(merged);
+    }
+    if existing.is_empty() {
+        return Ok(managed.to_string());
+    }
+    let separator = if existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    Ok(format!("{existing}{separator}{managed}"))
 }
 
 /// Classify one destination and add it to the staged batch when it is new or stale.
@@ -572,6 +646,11 @@ pub fn install_agents_md(root: &Path) -> Result<Installed, String> {
 /// Merge the compact Pi entry document into the repository guidance file.
 pub fn install_pi_guidance(root: &Path) -> Result<Installed, String> {
     install_transaction(root, InitAgent::Pi).map_err(|error| error.to_string())
+}
+
+/// Install only the guidance files of the selected agent, without hooks.
+pub fn install_guidance(root: &Path, agent: InitAgent) -> Result<Installed, InitError> {
+    install_transaction(root, agent)
 }
 
 /// Apply guidance files only after every destination has passed preflight.
