@@ -5,6 +5,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use serde::de::IgnoredAny;
 use serde_json::{Map, Value, json};
 
 use super::{InitError, MAX_READ_BYTES};
@@ -36,11 +37,23 @@ impl BridgeScope {
         }
     }
 
-    /// Whether another always-on document already supplies the entry rule.
+    /// Whether the rule directory leaves out the entry rule. A project does so
+    /// when its `AGENTS.md` supplies that rule. The personal manifest does so
+    /// without a replacement, so as not to repeat a project's own guidance.
     fn excludes_entry_rule(self) -> bool {
+        self.exclusion_reason().is_some()
+    }
+
+    /// Why the entry rule is left out, and what an owner route to it may do.
+    fn exclusion_reason(self) -> Option<&'static str> {
         match self {
-            Self::Global | Self::WorkspaceWithEntry => true,
-            Self::WorkspaceOnly => false,
+            Self::WorkspaceWithEntry => Some(
+                "LGTM excludes standards.md because the managed AGENTS.md block supplies it; Antigravity may load standards.md twice.",
+            ),
+            Self::Global => Some(
+                "The personal bridge excludes standards.md to avoid duplicating a project's always-on guidance. It provides no always-on replacement; Antigravity may load standards.md twice in an initialized project.",
+            ),
+            Self::WorkspaceOnly => None,
         }
     }
 
@@ -70,23 +83,37 @@ pub(super) fn plan_manifest(
     scope: BridgeScope,
     existing: Option<&str>,
 ) -> Result<PlannedManifest, InitError> {
-    let target = scope.target(root);
-    let original = match existing {
-        None => Map::new(),
+    plan_manifest_at(root, &resolve_root(root)?, scope, existing)
+}
+
+/// Merge below a root that the caller has already resolved. `spelled_root` is
+/// only a second spelling that owner entries may use; new personal entries are
+/// always written below `resolved_root`.
+pub(super) fn plan_manifest_at(
+    spelled_root: &Path,
+    resolved_root: &Path,
+    scope: BridgeScope,
+    existing: Option<&str>,
+) -> Result<PlannedManifest, InitError> {
+    let target = match scope {
+        BridgeScope::Global => scope.target(resolved_root),
+        BridgeScope::WorkspaceWithEntry | BridgeScope::WorkspaceOnly => scope.target(spelled_root),
+    };
+    let OwnerManifest {
+        fields: original,
+        numbers,
+    } = match existing {
+        None => OwnerManifest::default(),
         Some(contents) => validate_manifest(&target, contents)?,
     };
     let mut merged = original.clone();
-    let resolved = resolve_root(root)?;
-    merge_entries(root, &resolved, scope, &mut merged)?;
-    let warnings = if scope.excludes_entry_rule() {
-        entry_rule_conflicts(&target, &[&resolved, root], &merged)
-    } else {
-        Vec::new()
-    };
+    let roots = [resolved_root, spelled_root];
+    merge_entries(&target, &roots, scope, &mut merged)?;
+    let warnings = entry_rule_conflicts(&target, &roots, scope, &merged);
     let bytes = if merged == original {
         None
     } else {
-        Some(render(&target, &Value::Object(merged))?)
+        Some(render(&target, &Value::Object(merged), &numbers)?)
     };
     Ok(PlannedManifest { bytes, warnings })
 }
@@ -96,8 +123,12 @@ pub(super) fn plan_manifest(
 fn entry_rule_conflicts(
     target: &Path,
     roots: &[&Path],
+    scope: BridgeScope,
     manifest: &Map<String, Value>,
 ) -> Vec<String> {
+    let Some(exclusion) = scope.exclusion_reason() else {
+        return Vec::new();
+    };
     let entries = manifest.get("entries").and_then(Value::as_array);
     let mut conflicts = Vec::new();
     for (index, entry) in entries.into_iter().flatten().enumerate() {
@@ -111,30 +142,114 @@ fn entry_rule_conflicts(
             continue;
         };
         conflicts.push(format!(
-            "warning: {} entries[{index}] {reason} {ENTRY_RULE}, which LGTM excludes because another always-on document supplies it; LGTM kept the entry, so Antigravity may load standards.md twice; remove that route unless you need it",
+            "warning: {} entries[{index}] {reason} {ENTRY_RULE}; LGTM kept the entry. {exclusion}",
             target.display()
         ));
     }
     conflicts
 }
 
+/// A validated manifest. Each number in `fields` is an index into `numbers`,
+/// which holds the owner's exact text for it.
+#[derive(Default)]
+struct OwnerManifest<'a> {
+    fields: Map<String, Value>,
+    numbers: Vec<&'a [u8]>,
+}
+
 /// Parse a manifest and check every field the merge reads or keeps by shape.
-fn validate_manifest(target: &Path, contents: &str) -> Result<Map<String, Value>, InitError> {
-    let value = serde_json::from_str(contents).map_err(|error| InitError::MalformedSettings {
+fn validate_manifest<'a>(target: &Path, contents: &'a str) -> Result<OwnerManifest<'a>, InitError> {
+    let malformed = |error: serde_json::Error| InitError::MalformedSettings {
         path: target.to_path_buf(),
         reason: error.to_string(),
-    })?;
-    let Value::Object(manifest) = value else {
+    };
+    // Check the whole document first, so that errors locate the owner's text.
+    serde_json::from_str::<IgnoredAny>(contents).map_err(malformed)?;
+    let (indexed, numbers) = index_numbers(contents.as_bytes()).map_err(malformed)?;
+    let value = serde_json::from_slice(&indexed).map_err(malformed)?;
+    let Value::Object(fields) = value else {
         return Err(InitError::SettingsNotObject {
             path: target.to_path_buf(),
         });
     };
     for list in ["entries", "inherits"] {
-        if let Some(value) = manifest.get(list) {
+        if let Some(value) = fields.get(list) {
             validate_list(list, value).map_err(|field| wrong_type(target, field))?;
         }
     }
-    Ok(manifest)
+    if let Some(filter) = invalid_filter(&fields) {
+        return Err(wrong_type(target, filter.to_string()));
+    }
+    Ok(OwnerManifest { fields, numbers })
+}
+
+/// The first filter of an object that is present but not a list of strings.
+fn invalid_filter(object: &Map<String, Value>) -> Option<&'static str> {
+    ["exclude", "include_only"].into_iter().find(|filter| {
+        object.get(*filter).is_some_and(|value| {
+            !value
+                .as_array()
+                .is_some_and(|names| names.iter().all(Value::is_string))
+        })
+    })
+}
+
+/// Copy a valid JSON document, passing each number token to `replace`, which
+/// writes its substitute. Strings, and so keys, are never looked into.
+fn replace_numbers<'a>(
+    document: &'a [u8],
+    mut replace: impl FnMut(&'a [u8], &mut Vec<u8>) -> Result<(), serde_json::Error>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut output = Vec::with_capacity(document.len());
+    let mut position = 0;
+    while let Some(&byte) = document.get(position) {
+        if !matches!(byte, b'"' | b'-' | b'0'..=b'9') {
+            output.push(byte);
+            position += 1;
+            continue;
+        }
+        let rest = &document[position..];
+        let mut scalars = serde_json::Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
+        scalars.next().transpose()?;
+        // The scalar starts at `rest`, so at least one byte is consumed.
+        let token = &rest[..scalars.byte_offset().max(1)];
+        if byte == b'"' {
+            output.extend_from_slice(token);
+        } else {
+            replace(token, &mut output)?;
+        }
+        position += token.len();
+    }
+    Ok(output)
+}
+
+/// Replace every number by its index among the returned original tokens. The
+/// merge never reads or adds a number, and parsing one could round it.
+fn index_numbers(document: &[u8]) -> Result<(Vec<u8>, Vec<&[u8]>), serde_json::Error> {
+    let mut numbers = Vec::new();
+    let indexed = replace_numbers(document, |token, output| {
+        serde_json::to_writer(output, &numbers.len())?;
+        numbers.push(token);
+        Ok(())
+    })?;
+    Ok((indexed, numbers))
+}
+
+/// Put back the original tokens, each exactly once.
+fn restore_numbers(document: &[u8], numbers: &[&[u8]]) -> Result<Vec<u8>, serde_json::Error> {
+    let lost =
+        || serde::de::Error::custom("cannot keep every number exactly; look for a repeated key");
+    let mut unused: Vec<Option<&[u8]>> = numbers.iter().copied().map(Some).collect();
+    let restored = replace_numbers(document, |token, output| {
+        let index: usize = serde_json::from_slice(token)?;
+        let original = unused.get_mut(index).and_then(Option::take);
+        output.extend_from_slice(original.ok_or_else(lost)?);
+        Ok(())
+    })?;
+    if unused.iter().any(Option::is_some) {
+        return Err(lost());
+    }
+    Ok(restored)
 }
 
 /// Check one list of path objects; the error names the invalid field.
@@ -146,15 +261,8 @@ fn validate_list(list: &str, value: &Value) -> Result<(), String> {
         if path.is_none_or(|path| path.trim().is_empty()) {
             return Err(format!("{list}[{index}].path"));
         }
-        for filter in ["exclude", "include_only"] {
-            let is_valid = item.get(filter).is_none_or(|value| {
-                value
-                    .as_array()
-                    .is_some_and(|names| names.iter().all(Value::is_string))
-            });
-            if !is_valid {
-                return Err(format!("{list}[{index}].{filter}"));
-            }
+        if let Some(filter) = invalid_filter(item) {
+            return Err(format!("{list}[{index}].{filter}"));
         }
     }
     Ok(())
@@ -169,23 +277,23 @@ fn wrong_type(target: &Path, field: String) -> InitError {
 
 /// Add only what is missing, leaving owner entries, order, and filters alone.
 fn merge_entries(
-    root: &Path,
-    resolved: &Path,
+    target: &Path,
+    roots: &[&Path; 2],
     scope: BridgeScope,
     manifest: &mut Map<String, Value>,
 ) -> Result<(), InitError> {
-    let roots = [resolved, root];
+    let [resolved, _] = *roots;
     let top = scope.directory_path(resolved, TOP_DIRECTORY)?;
     let patterns = scope.directory_path(resolved, PATTERNS_DIRECTORY)?;
     let entries = manifest
         .entry("entries")
         .or_insert_with(|| json!([]))
         .as_array_mut()
-        .ok_or_else(|| wrong_type(&scope.target(root), "entries".to_string()))?;
+        .ok_or_else(|| wrong_type(target, "entries".to_string()))?;
 
     let mut has_top = false;
     for entry in entries.iter_mut() {
-        if names_path(entry, &roots, TOP_DIRECTORY) {
+        if names_path(entry, roots, TOP_DIRECTORY) {
             has_top = true;
             if scope.excludes_entry_rule() {
                 exclude_entry_rule(entry);
@@ -201,24 +309,71 @@ fn merge_entries(
     }
     if !entries
         .iter()
-        .any(|entry| names_path(entry, &roots, PATTERNS_DIRECTORY))
+        .any(|entry| names_path(entry, roots, PATTERNS_DIRECTORY))
     {
         entries.push(json!({"path": patterns}));
     }
     Ok(())
 }
 
-/// Resolve an existing root alias as the installation registry does. A root
-/// that init has yet to create has no alias to resolve.
-fn resolve_root(root: &Path) -> Result<PathBuf, InitError> {
-    match std::fs::canonicalize(root) {
-        Ok(resolved) => Ok(resolved),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(root.to_path_buf()),
-        Err(source) => Err(InitError::Read {
-            path: root.to_path_buf(),
-            source,
-        }),
+/// Resolve every alias in `root`, which init may have yet to create: its deepest
+/// existing ancestor is resolved, and the absent names are appended. This reads
+/// only, and the result stays the same once those names are created.
+pub(super) fn resolve_root(root: &Path) -> Result<PathBuf, InitError> {
+    let read_error = |path: &Path, source| InitError::Read {
+        path: path.to_path_buf(),
+        source,
+    };
+    let unresolved = |path: &Path, reason: &str| InitError::UnwritableTarget {
+        path: path.to_path_buf(),
+        reason: reason.to_string(),
+    };
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| read_error(root, source))?
+            .join(root)
+    };
+    for ancestor in absolute.ancestors() {
+        let mut resolved = match std::fs::canonicalize(ancestor) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // An entry that exists here is a link that leads nowhere.
+                match std::fs::symlink_metadata(ancestor) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(source) => return Err(read_error(ancestor, source)),
+                    Ok(_) => {
+                        return Err(unresolved(
+                            ancestor,
+                            "the path is a link to a missing target",
+                        ));
+                    }
+                }
+            }
+            Err(source) => return Err(read_error(ancestor, source)),
+        };
+        if !resolved.is_dir() {
+            return Err(unresolved(ancestor, "the path is not a directory"));
+        }
+        let absent = absolute
+            .strip_prefix(ancestor)
+            .map_err(|_| unresolved(&absolute, "the path has no existing ancestor"))?;
+        for component in absent.components() {
+            match component {
+                Component::Normal(name) => resolved.push(name),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(unresolved(
+                        &absolute,
+                        "the path uses `..` below a directory that does not exist",
+                    ));
+                }
+            }
+        }
+        return Ok(resolved);
     }
+    Err(unresolved(&absolute, "the path has no existing ancestor"))
 }
 
 fn absolute_directory(root: &Path, relative: &str) -> Result<String, InitError> {
@@ -277,16 +432,21 @@ fn exclude_entry_rule(entry: &mut Value) {
     }
 }
 
-/// Serialize within the cap the next run reads under, compactly if needed.
-fn render(target: &Path, manifest: &Value) -> Result<Vec<u8>, InitError> {
+/// Serialize with the original numbers, within the cap the next run reads
+/// under, compactly if needed.
+fn render(target: &Path, manifest: &Value, numbers: &[&[u8]]) -> Result<Vec<u8>, InitError> {
     let serialize_error = |error: serde_json::Error| InitError::UnwritableTarget {
         path: target.to_path_buf(),
         reason: format!("serialize Antigravity manifest ({error})"),
     };
-    let mut bytes = serde_json::to_vec_pretty(manifest).map_err(serialize_error)?;
+    let mut bytes = serde_json::to_vec_pretty(manifest)
+        .and_then(|bytes| restore_numbers(&bytes, numbers))
+        .map_err(serialize_error)?;
     bytes.push(b'\n');
     if bytes.len() as u64 > MAX_READ_BYTES {
-        bytes = serde_json::to_vec(manifest).map_err(serialize_error)?;
+        bytes = serde_json::to_vec(manifest)
+            .and_then(|bytes| restore_numbers(&bytes, numbers))
+            .map_err(serialize_error)?;
         bytes.push(b'\n');
     }
     if bytes.len() as u64 > MAX_READ_BYTES {

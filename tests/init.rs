@@ -3111,6 +3111,17 @@ fn explicit_antigravity_excludes_the_entry_rule_only_beside_a_managed_entry() {
     owned.succeed(ANTIGRAVITY);
     assert_eq!(owned.repo.read_json(BRIDGE), bridge_without_entry());
     assert_eq!(owned.repo.read("AGENTS.md"), "# House rules\n");
+
+    // The entry marker alone brings none of the standards.
+    let marker = "<!-- lgtm-entry-document: standards-v1 -->";
+    let marked = Project::new();
+    let document = format!("{GUIDANCE_START}\n{marker}\n{GUIDANCE_END}\n");
+    marked.repo.write("AGENTS.md", &document);
+    for _ in 0..2 {
+        marked.succeed(ANTIGRAVITY);
+        assert_eq!(marked.repo.read_json(BRIDGE), bridge_without_entry());
+        assert_eq!(marked.repo.read("AGENTS.md"), document);
+    }
 }
 
 #[cfg(unix)]
@@ -3329,8 +3340,12 @@ fn other_spellings_of_the_rule_directories_are_not_duplicated() {
 fn an_unreadable_bridge_is_refused_without_touching_the_project_or_home() {
     let malformed = "existing settings are malformed";
     let not_object = "existing settings are not a JSON object";
-    let cases: [(&[u8], &str); 9] = [
+    let cases: [(&[u8], &str); 13] = [
         (b"", malformed),
+        (b"{\"custom\": 01}", malformed),
+        (b"{\"custom\": 1.}", malformed),
+        (b"{\"custom\": 1e+}", malformed),
+        (b"{\"custom\": -}", malformed),
         (b" \n\t", malformed),
         (b"{\"entries\": [}", malformed),
         (b"[]", not_object),
@@ -3353,6 +3368,12 @@ fn an_unreadable_bridge_is_refused_without_touching_the_project_or_home() {
 #[test]
 fn a_mistyped_bridge_field_is_named_without_touching_the_project_or_home() {
     let cases = [
+        (json!({"exclude": false}), "exclude"),
+        (json!({"exclude": "a.md"}), "exclude"),
+        (json!({"exclude": ["ok", 1]}), "exclude"),
+        (json!({"include_only": null}), "include_only"),
+        (json!({"include_only": {}}), "include_only"),
+        (json!({"include_only": ["ok", 1]}), "include_only"),
         (json!({"entries": {}}), "entries"),
         (json!({"entries": null}), "entries"),
         (json!({"inherits": "a"}), "inherits"),
@@ -3598,4 +3619,141 @@ fn an_unreadable_compatibility_policy_stops_only_the_new_full_selections() {
             }
         }
     }
+}
+
+/// A manifest that needs a merge, whose numbers no native type can hold, and
+/// its merged form. Both omit whitespace; the merge sorts object keys.
+fn exact_number_manifests(rules: &str, patterns: &str) -> (String, String) {
+    const LOOKALIKE: &str = r#""lookalike":"-0\"1.2300E+040\"\\7""#;
+    const PRIVATE: &str = r#""private":{"$serde_json::private::Number":"17"}"#;
+    const TOKENS: &str =
+        r#""tokens":[-9223372036854775809,0.12345678901234567890100,-0,1.2300E+040]"#;
+    let owner = format!(
+        r#"{{"weight":18446744073709551617,"custom":{{{TOKENS},{PRIVATE},{LOOKALIKE}}},"inherits":[{{"path":"/shared","order":1.2300E+040}}],"entries":[{{"path":"{rules}","weight":-0}}]}}"#
+    );
+    let merged = format!(
+        r#"{{"custom":{{{LOOKALIKE},{PRIVATE},{TOKENS}}},"entries":[{{"exclude":["standards.md"],"path":"{rules}","weight":-0}},{{"path":"{patterns}"}}],"inherits":[{{"order":1.2300E+040,"path":"/shared"}}],"weight":18446744073709551617}}"#
+    );
+    (owner, merged)
+}
+
+/// Drop the layout of a document whose strings hold no whitespace.
+fn without_whitespace(document: &str) -> String {
+    document.split_whitespace().collect()
+}
+
+#[test]
+fn default_init_keeps_the_exact_text_of_owner_numbers() {
+    let project = Project::new();
+    let (owner, merged) = exact_number_manifests(".claude/rules", ".claude/rules/patterns");
+    project.repo.write(BRIDGE, &owner);
+    let before = project.snapshots();
+    project.succeed(&["init", "--dry-run"]);
+    project.assert_untouched(&before, "preview");
+
+    project.succeed(DEFAULT);
+
+    assert_eq!(without_whitespace(&project.repo.read(BRIDGE)), merged);
+    let before = project.snapshots();
+    project.succeed(DEFAULT);
+    project.assert_untouched(&before, "second init");
+}
+
+#[test]
+fn a_long_owner_number_counts_in_full_towards_the_size_cap() {
+    let manifest = |digits: usize| format!(r#"{{"long":{}}}"#, "7".repeat(digits));
+    let merged = |digits: usize| {
+        let bridge = bridge_with_entry().to_string();
+        let open = bridge.strip_suffix('}').expect("JSON object");
+        format!("{open},\"long\":{}}}\n", "7".repeat(digits))
+    };
+    let largest = READ_CAP - merged(0).len();
+    let project = Project::new();
+
+    project.repo.write(BRIDGE, &manifest(largest + 1));
+    project.assert_refused(DEFAULT, BRIDGE, "file exceeds maximum size");
+
+    project.repo.write(BRIDGE, &manifest(largest));
+    project.succeed(DEFAULT);
+    let written = project.repo.read(BRIDGE);
+    assert_eq!(written.len(), READ_CAP);
+    assert!(written == merged(largest), "compact output differs");
+    project.succeed(DEFAULT);
+    assert!(project.repo.read(BRIDGE) == written, "second init");
+}
+
+#[test]
+fn a_repeated_key_that_would_lose_an_owner_number_is_refused() {
+    let project = Project::new();
+    project.repo.write(BRIDGE, r#"{"custom":1,"custom":2}"#);
+    project.assert_refused(DEFAULT, BRIDGE, "repeated key");
+}
+
+#[test]
+fn default_init_keeps_valid_root_filters_and_unknown_fields() {
+    let project = Project::new();
+    let mut expected = json!({
+        "exclude": ["z.md", "a.md"],
+        "include_only": [],
+        "custom": {"exclude": false, "include_only": null},
+    });
+    project.repo.write(BRIDGE, &expected.to_string());
+    expected["entries"] = bridge_with_entry()["entries"].clone();
+    for _ in 0..2 {
+        project.succeed(DEFAULT);
+        assert_eq!(project.repo.read_json(BRIDGE), expected);
+    }
+}
+
+#[test]
+fn init_never_uses_up_its_own_discovery_budget() {
+    const ENTRY_LIMIT: usize = 4_096;
+    let ignore = Some("**/.lgtm/evidence/\n");
+    for (ordinary, ignore) in [(ENTRY_LIMIT - 3, ignore), (ENTRY_LIMIT, None)] {
+        let project = Project::new();
+        for index in 0..ordinary {
+            project.repo.write(&format!("owner-{index}.txt"), "");
+        }
+        if let Some(ignore) = ignore {
+            project.repo.write(".gitignore", ignore);
+        }
+        project.succeed(DEFAULT);
+
+        let before = project.snapshots();
+        let preview = project.succeed(&["init", "--dry-run"]);
+        assert!(preview.contains("files: already up to date"), "{preview}");
+        project.assert_untouched(&before, "preview");
+        project.succeed(DEFAULT);
+        project.assert_untouched(&before, "second init");
+        project.assert_only_record(PROJECT_EXTENSION, "pi");
+
+        // Everything else below `.agents` still counts.
+        for index in ordinary..=ENTRY_LIMIT {
+            project
+                .repo
+                .write(&format!(".agents/owner-{index}.txt"), "");
+        }
+        let before = project.snapshots();
+        for args in [DEFAULT, &["init", "--dry-run"]] {
+            let output = project.run(args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            let reason = "discovery exceeded 4096 admitted entries";
+            assert!(stderr.contains(reason), "{args:?}: {stderr}");
+            project.assert_untouched(&before, "over the limit");
+        }
+    }
+}
+
+#[test]
+fn a_workspace_below_the_agents_directory_is_still_discovered() {
+    let repo = TempRepo::new();
+    repo.write(BRIDGE, "{}");
+    repo.write(".agents/tool/Cargo.toml", "[package]\nname = \"tool\"\n");
+    let workspaces = lgtm::discovery::discover(repo.path()).expect("discovery");
+    let found: Vec<_> = workspaces
+        .iter()
+        .map(|workspace| (workspace.root.as_path(), workspace.language.as_str()))
+        .collect();
+    assert_eq!(found, [(Path::new(".agents/tool"), "rust")]);
 }

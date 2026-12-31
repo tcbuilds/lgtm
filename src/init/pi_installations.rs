@@ -68,30 +68,30 @@ pub(crate) fn register(
     persist(home, installation)
 }
 
-/// Make every registration check for a global init before it changes a file. The
-/// extension, and even the home directory, may not exist yet.
-pub(super) fn check_global_registration(home: &Path, binary: &str) -> Result<(), InitError> {
-    let root = match std::fs::canonicalize(home) {
-        Ok(root) => root,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => home.to_path_buf(),
-        Err(source) => {
-            return Err(InitError::Read {
-                path: home.to_path_buf(),
-                source,
-            });
-        }
-    };
-    let mut managed = managed_record(&root, super::InitAgent::Pi, true, false);
-    managed.guidance.push(BridgeScope::Global.target(&root));
+/// Build and check the record of a global init before it changes a file. Only
+/// global init starts tracking the personal Antigravity manifest. The extension,
+/// and even the home directory, may not exist yet, so the caller resolves it.
+pub(super) fn prepare_global_registration(
+    resolved_home: &Path,
+    binary: &str,
+) -> Result<PreparedRegistration, InitError> {
+    let mut managed = managed_record(resolved_home, super::InitAgent::Pi, true, false);
+    managed
+        .guidance
+        .push(BridgeScope::Global.target(resolved_home));
     let installation = Installation {
         version: 1,
-        target: root.join(".pi/agent/extensions/lgtm.ts"),
+        target: resolved_home.join(".pi/agent/extensions/lgtm.ts"),
         binary: PathBuf::from(binary),
         global: true,
         managed: Some(managed),
     };
-    recorded_scope(home, &installation)?;
-    check_serialized_record(home, &installation)
+    recorded_scope(resolved_home, &installation)?;
+    check_serialized_record(resolved_home, &installation)?;
+    Ok(PreparedRegistration {
+        home: resolved_home.to_path_buf(),
+        installation,
+    })
 }
 
 /// Check that a finished record can be stored, in the form `persist` writes, and
@@ -103,17 +103,6 @@ fn check_serialized_record(home: &Path, installation: &Installation) -> Result<(
         reason: format!("serialize the installation record ({error})"),
     })?;
     check_output_size(&path, &bytes)
-}
-
-/// Register a global init, the only caller that starts tracking the personal
-/// Antigravity manifest.
-pub(super) fn register_global(home: &Path, target: &Path, binary: &str) -> Result<(), InitError> {
-    let mut installation = extension_installation(home, target, binary, ExtensionScope::Global)?;
-    if let Some(managed) = installation.managed.as_mut() {
-        let bridge = BridgeScope::Global.target(&managed.root);
-        managed.guidance.push(bridge);
-    }
-    persist(home, installation)
 }
 
 /// The managed scope recorded for this same installation, if it is registered.
@@ -309,16 +298,33 @@ pub(super) enum RegistrationScope {
     ForeignPiExtension,
 }
 
-/// A project record that passed every check `persist` makes.
+/// A record that passed every check `persist` makes.
 pub(super) struct PreparedRegistration {
     home: PathBuf,
     installation: Installation,
 }
 
 impl PreparedRegistration {
+    /// Write the record as prepared, once the installed files are in place.
     pub(super) fn persist(self) -> Result<(), InitError> {
+        if self.installation.global {
+            require_installed_file(&self.home, &self.installation.target)?;
+        }
         persist(&self.home, self.installation)
     }
+}
+
+/// A global record always stands for an extension that exists, be it LGTM's or
+/// an owner's, and that no link redirects.
+fn require_installed_file(home: &Path, target: &Path) -> Result<(), InitError> {
+    preflight_targets(home, &[target])?;
+    preflight_file_targets(&[target])?;
+    std::fs::symlink_metadata(target)
+        .map(|_| ())
+        .map_err(|source| InitError::Read {
+            path: target.to_path_buf(),
+            source,
+        })
 }
 
 /// Build and check a project's record before init changes any project file.
@@ -855,6 +861,9 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::init::antigravity::plan_manifest;
+    use crate::init::fs::Mode;
+    use crate::init::runner::{PlannedWrite, labels, select_changes, stage_and_register};
 
     const BINARY: &str = "/opt/lgtm/bin/lgtm";
 
@@ -876,7 +885,9 @@ mod tests {
 
         register().expect("first registration");
         let session_start_enrolled = tracks_bridge(&home, &target);
-        register_global(&home, &target, BINARY).expect("global init");
+        prepare_global_registration(&home, BINARY)
+            .and_then(PreparedRegistration::persist)
+            .expect("global init");
         let init_enrolled = tracks_bridge(&home, &target);
         register().expect("second registration");
         let registration_kept = tracks_bridge(&home, &target);
@@ -897,6 +908,110 @@ mod tests {
         assert!(init_enrolled && registration_kept && refresh_kept);
         assert!(!recreated, "refresh must not create a missing manifest");
         assert!(matches!(corrupt, Err(InitError::UnwritableTarget { .. })));
+    }
+
+    /// Publish `writes` with a record that passed its checks, but whose path a
+    /// directory then takes; then clear the path and run the same init again.
+    fn assert_late_failure_is_disclosed_and_retried(
+        root: &Path,
+        writes: impl Fn() -> Vec<PlannedWrite>,
+        prepare: impl Fn() -> PreparedRegistration,
+    ) {
+        let changes = select_changes(root, writes()).expect("changes");
+        let files = labels(&changes);
+        assert!(!files.is_empty());
+        let prepared = prepare();
+        let record = record_path(&prepared.home, &prepared.installation);
+        assert!(!record.exists(), "preparing must not write");
+        fs::create_dir_all(&record).expect("obstacle");
+
+        let error = stage_and_register(changes, prepared).expect_err("late failure");
+
+        let message = error.to_string();
+        let InitError::RegistrationIncomplete { cause, files: kept } = error else {
+            panic!("{message}");
+        };
+        assert_eq!(kept, files.join(", "));
+        assert!(cause.contains(&record.display().to_string()), "{cause}");
+        assert!(cause.contains("not a regular file"), "{cause}");
+        assert!(message.contains("rerun") && message.contains("lgtm init"));
+        let retried = select_changes(root, writes()).expect("no rollback");
+        assert_eq!(labels(&retried), Vec::<String>::new(), "bytes were kept");
+
+        fs::remove_dir(&record).expect("clear the obstacle");
+        let written = stage_and_register(retried, prepare()).expect("retry");
+        assert_eq!(written, Vec::<String>::new());
+        read_installation(&record).expect("readable record");
+        let after = select_changes(root, writes()).expect("unchanged files");
+        assert_eq!(labels(&after), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_late_global_registration_failure_keeps_the_installed_files() {
+        let project = Project::new("late-global");
+        let home = project.0.as_path();
+        let writes = || {
+            let extension = home.join(".pi/agent/extensions/lgtm.ts");
+            let backup = extension.with_file_name("lgtm.ts.bak");
+            let pi = pi::plan(&extension, &backup, BINARY, ExtensionScope::Global);
+            let bridge = BridgeScope::Global.target(home);
+            let existing = read_if_exists(&bridge).expect("readable bridge");
+            let plan = plan_manifest(home, BridgeScope::Global, existing.as_deref());
+            let codex = home.join(".codex/AGENTS.md");
+            let agents = crate::init::global::render_agents(&codex).expect("Codex entry");
+            [
+                (extension, pi.expect("extension").target_contents),
+                (bridge, plan.expect("bridge").bytes),
+                (codex, agents),
+            ]
+            .into_iter()
+            .map(|(path, bytes)| PlannedWrite::new(home, path, bytes, Mode::Project))
+            .collect()
+        };
+        assert_late_failure_is_disclosed_and_retried(home, writes, || {
+            prepare_global_registration(home, BINARY).expect("prepared")
+        });
+    }
+
+    #[test]
+    fn a_late_project_registration_failure_keeps_the_installed_files() {
+        let (project, home) = (Project::new("late-project"), Project::new("late-home"));
+        let root = project.0.as_path();
+        let writes = || {
+            let scope = BridgeScope::WorkspaceWithEntry;
+            let bridge = scope.target(root);
+            let existing = read_if_exists(&bridge).expect("readable bridge");
+            let plan = plan_manifest(root, scope, existing.as_deref()).expect("bridge");
+            let config = root.join(".lgtm/config.json");
+            [(bridge, plan.bytes), (config, Some(b"{}\n".to_vec()))]
+                .into_iter()
+                .map(|(path, bytes)| PlannedWrite::new(root, path, bytes, Mode::Project))
+                .collect()
+        };
+        assert_late_failure_is_disclosed_and_retried(root, writes, || {
+            let agent = crate::init::InitAgent::ProjectDefault;
+            prepare_registration_at(&home.0, root, agent, RegistrationScope::Full)
+                .expect("prepared")
+        });
+    }
+
+    #[test]
+    fn a_global_record_needs_its_extension_to_be_a_present_regular_file() {
+        let home = Project::new("late-target");
+        let home = home.0.as_path();
+        let target = home.join(".pi/agent/extensions/lgtm.ts");
+        let persist = || {
+            prepare_global_registration(home, BINARY)
+                .expect("prepared")
+                .persist()
+        };
+        assert!(matches!(persist(), Err(InitError::Read { .. })), "absent");
+        fs::create_dir_all(&target).expect("directory");
+        assert!(matches!(persist(), Err(InitError::UnwritableTarget { .. })));
+        assert!(!home.join(".local").exists(), "nothing is recorded");
+        fs::remove_dir(&target).expect("remove directory");
+        fs::write(&target, "// owner extension").expect("owner extension");
+        persist().expect("an owner's extension counts");
     }
 
     struct Project(PathBuf);

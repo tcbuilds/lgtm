@@ -187,7 +187,9 @@ fn walk(
         {
             continue;
         }
-        consume_admitted_entry(state.entries_seen)?;
+        if !is_installed_metadata(root, &path, &entry) {
+            consume_admitted_entry(state.entries_seen)?;
+        }
         if entry.is_dir {
             walk(root, &path, depth + 1, gitignore, state)?;
         } else if entry.is_file && is_marker(path.file_name().and_then(|name| name.to_str())) {
@@ -197,6 +199,21 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Whether an entry sits at a fixed location that init itself creates. Such an
+/// entry is walked like any other, but init must not use up its own budget.
+fn is_installed_metadata(root: &Path, path: &Path, entry: &ScannedEntry) -> bool {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return false;
+    };
+    if entry.is_dir {
+        return relative == Path::new(".agents");
+    }
+    entry.is_file
+        && ["AGENTS.md", ".agents/rules.json", ".gitignore"]
+            .iter()
+            .any(|installed| relative == Path::new(installed))
 }
 
 fn consume_filesystem_entry(entries_seen: &mut usize, limit: usize) -> Result<(), DiscoveryError> {
@@ -1958,6 +1975,23 @@ mod tests {
         }
         add_cargo_workspace(&root, "kept");
         assert_eq!(workspace_roots(&root), ["kept"]);
+    }
+
+    #[test]
+    fn only_the_fixed_root_locations_are_free_of_the_entry_limit() {
+        for file in ["AGENTS.md", ".gitignore"] {
+            let root = unique_discovery_root("nested-metadata-budget");
+            for index in 0..MAX_ENTRIES - 1 {
+                std::fs::write(root.join(format!("owner-{index}")), "").expect("owner file");
+            }
+            std::fs::create_dir(root.join("docs")).expect("directory");
+            assert!(discover(&root).is_ok(), "the directory fills the budget");
+            std::fs::write(root.join("docs").join(file), "").expect("nested file");
+            assert!(
+                matches!(discover(&root), Err(DiscoveryError::EntryLimit { .. })),
+                "docs/{file}"
+            );
+        }
     }
 
     #[test]

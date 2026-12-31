@@ -421,16 +421,24 @@ fn bridge_scope(root: &Path, agent: InitAgent) -> Result<BridgeScope, InitError>
     let Some(existing) = read_if_exists(&entry)? else {
         return Ok(BridgeScope::WorkspaceOnly);
     };
-    let has_entry = find_pi_guidance(&entry, &existing)?.is_some_and(|block| {
-        existing[block]
-            .lines()
-            .any(|line| line.trim() == ENTRY_DOCUMENT_MARKER)
-    });
+    let has_entry = find_pi_guidance(&entry, &existing)?
+        .is_some_and(|block| supplies_entry_rule(&existing[block]));
     Ok(if has_entry {
         BridgeScope::WorkspaceWithEntry
     } else {
         BridgeScope::WorkspaceOnly
     })
+}
+
+/// Whether a managed block, markers included, holds the whole entry rule: the
+/// current layout, or the template body that releases through v0.16.0 wrote.
+fn supplies_entry_rule(block: &str) -> bool {
+    let interior = block
+        .trim_start_matches(PI_GUIDANCE_START)
+        .trim_end_matches(PI_GUIDANCE_END)
+        .trim();
+    let is_shipped = |document: &str| interior.lines().eq(document.lines());
+    is_shipped(&entry_document()) || is_shipped(strip_frontmatter(TEMPLATES[0].1).trim())
 }
 
 /// Plan the Antigravity manifest; its merge keeps owner content, so it needs no

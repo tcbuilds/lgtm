@@ -1100,7 +1100,7 @@ fn an_orphaned_guidance_marker_aborts_the_whole_batch() {
 }
 
 /// Contents that no tracked manifest may have, with the reason for each.
-fn invalid_manifests() -> [(&'static str, String, &'static str); 6] {
+fn invalid_manifests() -> [(&'static str, String, &'static str); 8] {
     let oversized = json!({"entries": [], "pad": "x".repeat(262_144)});
     [
         ("malformed", "{".to_string(), "malformed"),
@@ -1115,6 +1115,16 @@ fn invalid_manifests() -> [(&'static str, String, &'static str); 6] {
             "wrong filter",
             json!({"entries": [{"path": "a", "exclude": "b"}]}).to_string(),
             "field=entries[0].exclude ",
+        ),
+        (
+            "wrong root exclude",
+            json!({"exclude": false}).to_string(),
+            "field=exclude ",
+        ),
+        (
+            "wrong root include_only",
+            json!({"include_only": null}).to_string(),
+            "field=include_only ",
         ),
         ("oversized", oversized.to_string(), "exceeds maximum size"),
     ]
@@ -1411,4 +1421,65 @@ fn global_guidance_that_outgrows_the_read_cap_stops_every_refresh_write() {
     refresh(home.path());
     assert_eq!(home.read(AGENTS).len(), READ_CAP);
     assert_refresh_is_settled(&repo, &home, "at the cap");
+}
+
+/// A manifest that needs a merge, whose numbers no native type can hold, and
+/// its merged form. Both omit whitespace; the merge sorts object keys.
+fn exact_number_manifests(rules: &str, patterns: &str) -> (String, String) {
+    const LOOKALIKE: &str = r#""lookalike":"-0\"1.2300E+040\"\\7""#;
+    const PRIVATE: &str = r#""private":{"$serde_json::private::Number":"17"}"#;
+    const TOKENS: &str =
+        r#""tokens":[-9223372036854775809,0.12345678901234567890100,-0,1.2300E+040]"#;
+    let owner = format!(
+        r#"{{"weight":18446744073709551617,"custom":{{{TOKENS},{PRIVATE},{LOOKALIKE}}},"inherits":[{{"path":"/shared","order":1.2300E+040}}],"entries":[{{"path":"{rules}","weight":-0}}]}}"#
+    );
+    let merged = format!(
+        r#"{{"custom":{{{LOOKALIKE},{PRIVATE},{TOKENS}}},"entries":[{{"exclude":["standards.md"],"path":"{rules}","weight":-0}},{{"path":"{patterns}"}}],"inherits":[{{"order":1.2300E+040,"path":"/shared"}}],"weight":18446744073709551617}}"#
+    );
+    (owner, merged)
+}
+
+/// Drop the layout of a document whose strings hold no whitespace.
+fn without_whitespace(document: &str) -> String {
+    document.split_whitespace().collect()
+}
+
+#[test]
+fn a_repaired_tracked_manifest_keeps_the_exact_text_of_owner_numbers() {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(DEFAULT, &home, &repo);
+    let (owner, merged) = exact_number_manifests(".claude/rules", ".claude/rules/patterns");
+    repo.write(BRIDGE, &owner);
+    refresh(home.path());
+    assert_eq!(without_whitespace(&repo.read(BRIDGE)), merged);
+    assert_refresh_is_settled(&repo, &home, "project manifest");
+
+    let home = global_init();
+    let root = fs::canonicalize(home.path()).expect("resolved home");
+    let [rules, patterns] = [".claude/rules", ".claude/rules/patterns"]
+        .map(|directory| root.join(directory).to_str().expect("UTF-8").to_string());
+    let (owner, merged) = exact_number_manifests(&rules, &patterns);
+    home.write(GLOBAL_BRIDGE, &owner);
+    refresh(home.path());
+    assert_eq!(without_whitespace(&home.read(GLOBAL_BRIDGE)), merged);
+    assert_refresh_is_settled(&repo, &home, "personal manifest");
+}
+
+#[test]
+fn an_explicit_refresh_does_not_take_a_bare_marker_for_the_entry_rule() {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(ANTIGRAVITY, &home, &repo);
+    let marker = "<!-- lgtm-entry-document: standards-v1 -->";
+    let document = format!("{GUIDANCE_START}\n{marker}\n{GUIDANCE_END}\n");
+    repo.write("AGENTS.md", &document);
+    repo.write(BRIDGE, r#"{"entries":[{"path":".claude/rules"}]}"#);
+
+    refresh(home.path());
+
+    assert_eq!(
+        repo.read_json(BRIDGE),
+        json!({"entries": [{"path": ".claude/rules"}, {"path": ".claude/rules/patterns"}]})
+    );
+    assert_eq!(repo.read("AGENTS.md"), document);
+    assert_refresh_is_settled(&repo, &home, "marker only");
 }

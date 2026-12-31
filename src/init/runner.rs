@@ -1,5 +1,5 @@
 use super::fs::{BatchWrite, Commit, Mode, commit_batch};
-use super::pi_installations::{RegistrationScope, prepare_registration};
+use super::pi_installations::{PreparedRegistration, RegistrationScope, prepare_registration};
 use super::*;
 
 /// Migrate `.lgtm/config.json` from V1 shell strings to validated V2 argv.
@@ -121,14 +121,10 @@ pub fn run_with_agent(
         reject_guesses(&workspaces)?;
     }
     let plan = plan_project(root, agent, &detection, &workspaces)?;
-    let files_written = labels(&plan.writes);
     let registration = prepare_registration(root, agent, plan.registration)?;
 
     create_private_dir_all(&evidence_dir(root))?;
-    stage_and_commit(plan.writes)?;
-    registration
-        .persist()
-        .map_err(|error| InitError::after_install(error, &files_written))?;
+    let files_written = stage_and_register(plan.writes, registration)?;
 
     let mut notes = plan.notes;
     notes.push("LGTM-managed files registered for automatic refresh by lgtm update".to_string());
@@ -512,6 +508,20 @@ pub(super) fn labels(writes: &[PlannedWrite]) -> Vec<String> {
     writes.iter().map(|write| write.label.clone()).collect()
 }
 
+/// Publish the batch, then record the installation. Returns the changed files. A
+/// record that fails now leaves those files in place, and the error lists them.
+pub(super) fn stage_and_register(
+    writes: Vec<PlannedWrite>,
+    registration: PreparedRegistration,
+) -> Result<Vec<String>, InitError> {
+    let files_written = labels(&writes);
+    stage_and_commit(writes)?;
+    registration
+        .persist()
+        .map_err(|error| InitError::after_install(error, &files_written))?;
+    Ok(files_written)
+}
+
 /// Publish every planned write, or restore the files already replaced.
 pub(super) fn stage_and_commit(planned: Vec<PlannedWrite>) -> Result<(), InitError> {
     stage_and_commit_with(planned, &mut commit_write)
@@ -794,7 +804,8 @@ mod tests {
         for (document, excludes) in [
             (format!("# Owner\n{ENTRY_DOCUMENT_MARKER}\n"), false),
             (block("owner text"), false),
-            (block(ENTRY_DOCUMENT_MARKER), true),
+            (block(ENTRY_DOCUMENT_MARKER), false),
+            (block(&rules::entry_document()), true),
         ] {
             fs::write(root.join("AGENTS.md"), &document).expect("document");
             let plan = plan_project(root, InitAgent::Antigravity, &detect(root), &[]);

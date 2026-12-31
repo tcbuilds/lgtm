@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::antigravity::{BridgeScope, plan_manifest};
+use super::antigravity::{BridgeScope, plan_manifest_at, resolve_root};
 use super::fs::Mode;
-use super::runner::{PlannedWrite, labels, select_changes, stage_and_commit};
+use super::pi_installations::prepare_global_registration;
+use super::runner::{PlannedWrite, labels, select_changes, stage_and_register};
 use super::*;
 
 const MANAGED_START: &str = "<!-- lgtm-global-guidance:start -->";
@@ -28,6 +29,13 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
             reason: "HOME must be an absolute path".to_string(),
         });
     }
+
+    // Everything below uses this one identity; HOME as spelled only helps to
+    // recognize the owner's own manifest entries.
+    let spelled_home = home;
+    let resolved_home = resolve_root(home)?;
+    let home = resolved_home.as_path();
+    let binary = pi::hook_binary()?;
 
     let claude_settings = home.join(".claude/settings.json");
     let codex_hooks = home.join(".codex/hooks.json");
@@ -61,7 +69,8 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     let pi_agents_render = render_agents(&pi_agents)?;
     let pi_settings_render =
         pi_config::render_codemode_settings(pi_config::validate_settings(&pi_settings)?);
-    let antigravity_plan = plan_manifest(
+    let antigravity_plan = plan_manifest_at(
+        spelled_home,
         home,
         BridgeScope::Global,
         read_if_exists(&antigravity_manifest)?.as_deref(),
@@ -70,7 +79,7 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     let pi_plan = pi::plan(
         &pi_extension,
         &pi_backup,
-        &pi::hook_binary()?,
+        &binary,
         pi::ExtensionScope::Global,
     )?;
 
@@ -89,7 +98,6 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     .collect();
     planned.extend(rules::into_planned_writes(home, guidance));
     let changes = select_changes(home, planned)?;
-    let files_written = labels(&changes);
     let mut notes = vec![
         "global install targets $HOME; no repository .lgtm config was written".to_string(),
         "Pi global extension handles initialized repositories, including nested cwd launches"
@@ -111,8 +119,8 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
                 .to_string(),
         );
     }
-    let binary = pi::hook_binary()?;
-    super::pi_installations::check_global_registration(home, &binary)?;
+    // The record a real run would write must pass the same checks here.
+    let registration = prepare_global_registration(home, &binary)?;
     if dry_run {
         notes.insert(0, "dry-run: no files changed".to_string());
         notes.push(
@@ -120,15 +128,13 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
                 .to_string(),
         );
         return Ok(GlobalInitSummary {
-            files_written,
+            files_written: labels(&changes),
             notes,
             rules,
         });
     }
 
-    stage_and_commit(changes)?;
-    super::pi_installations::register_global(home, &pi_extension, &binary)
-        .map_err(|error| InitError::after_install(error, &files_written))?;
+    let files_written = stage_and_register(changes, registration)?;
     notes.push(
         "LGTM-managed global files registered for automatic refresh by lgtm update".to_string(),
     );

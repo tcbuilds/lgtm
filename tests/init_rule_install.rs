@@ -732,6 +732,21 @@ fn a_linked_registry_stops_the_preview_and_the_install() {
     }
 }
 
+/// Whether this process is really refused a new entry in `directory`. Any probe
+/// that it could create is removed again.
+#[cfg(unix)]
+fn is_creation_denied(directory: &Path) -> bool {
+    let probe = directory.join(format!("probe-{}", std::process::id()));
+    match std::fs::create_dir(&probe) {
+        Ok(()) => {
+            std::fs::remove_dir(&probe).expect("probe should be removable");
+            false
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => true,
+        Err(error) => panic!("probe {}: {error}", probe.display()),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_late_registration_failure_lists_the_installed_files_and_how_to_retry() {
@@ -752,8 +767,14 @@ fn a_late_registration_failure_lists_the_installed_files_and_how_to_retry() {
         let args = init_args(agent, &[flag]);
 
         set_mode(0o500);
-        let output = run_isolated(&repo, &home, &args);
+        let is_denied = is_creation_denied(&state);
+        let output = is_denied.then(|| run_isolated(&repo, &home, &args));
         set_mode(0o700);
+        // A process that may write anyway cannot show this failure. The unit
+        // tests of the registration cover it without relying on permissions.
+        let Some(output) = output else {
+            return;
+        };
 
         assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -779,7 +800,15 @@ fn a_conflicting_owner_standards_route_is_reported_and_kept() {
     let direct = json!({"path": "./.claude/rules/standards.md"});
     let filtered = json!({"path": ".claude/rules", "include_only": ["standards.md", "rust.md"]});
     let runs: [&[&str]; 3] = [&["--accept-guesses"], &["--dry-run"], &["--rules-only"]];
-    for (entry, named) in [(direct, "entries[0]"), (filtered, "include_only")] {
+    for (entry, reason) in [
+        (direct, "routes directly to"),
+        (filtered, "has an include_only filter that names"),
+    ] {
+        let expected = format!(
+            "rules.json entries[0] {reason} standards.md; LGTM kept the entry. \
+             LGTM excludes standards.md because the managed AGENTS.md block supplies it; \
+             Antigravity may load standards.md twice."
+        );
         for first in runs {
             let (repo, home) = (TempRepo::new(), TempRepo::new());
             repo.write(BRIDGE, &json!({"entries": [entry]}).to_string());
@@ -791,7 +820,8 @@ fn a_conflicting_owner_standards_route_is_reported_and_kept() {
                     .lines()
                     .find(|line| line.contains("standards.md twice"));
                 let warning = warning.unwrap_or_else(|| panic!("{first:?}: {stdout}"));
-                assert!(warning.contains(named), "{first:?}: {warning}");
+                assert!(warning.contains("warning: "), "{first:?}: {warning}");
+                assert!(warning.ends_with(&expected), "{first:?}: {warning}");
                 let bytes = repo.read(BRIDGE);
                 assert!(previous.is_none_or(|previous| previous == bytes));
                 previous = Some(bytes);
@@ -818,4 +848,140 @@ fn an_owner_standards_route_is_not_reported_when_nothing_else_supplies_the_entry
     repo.write(BRIDGE, &omitted.to_string());
     let stdout = succeed(&repo, &home, &init_args(None, &["--accept-guesses"]));
     assert!(!stdout.contains("standards.md twice"), "{stdout}");
+}
+
+/// Each `AGENTS.md` that only looks like it supplies the entry rule, and each
+/// that does, by whether the bridge may exclude `standards.md`.
+fn entry_documents() -> Vec<(&'static str, String, bool)> {
+    const START: &str = "<!-- lgtm-pi-guidance:start -->";
+    const END: &str = "<!-- lgtm-pi-guidance:end -->";
+    const MARKER: &str = "<!-- lgtm-entry-document: standards-v1 -->";
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    succeed(&repo, &home, &init_args(Some("pi"), &["--rules-only"]));
+    let current = repo.read("AGENTS.md");
+    let interior = current.trim().strip_prefix(START).expect("start marker");
+    let interior = interior.strip_suffix(END).expect("end marker").trim();
+    let (_, template) = RULE_DOCUMENT_SOURCES
+        .iter()
+        .find(|(source, _)| source.ends_with("claude-rules/CLAUDE.md"))
+        .expect("entry template");
+    // Releases through v0.16.0 wrote the template body without a new layout.
+    let legacy = body(template).expect("template body").trim();
+    assert_ne!(legacy, interior);
+    let block = |text: &str| format!("{START}\n{text}\n{END}\n");
+    let truncated = &interior[..interior.len() / 2];
+    assert!(truncated.contains(MARKER));
+    vec![
+        ("empty file", String::new(), false),
+        ("no block", interior.to_string(), false),
+        ("touching markers", format!("{START}{END}\n"), false),
+        ("blank block", block(" \n\t"), false),
+        ("marker only", block(MARKER), false),
+        ("comment only", block("<!-- owner note -->"), false),
+        ("heading only", block("# Engineering Standards"), false),
+        (
+            "marker and prose",
+            block(&format!("{MARKER}\nOwner text.")),
+            false,
+        ),
+        ("truncated", block(truncated), false),
+        (
+            "extra line",
+            block(&format!("{interior}\nOwner text.")),
+            false,
+        ),
+        ("current", current.clone(), true),
+        ("legacy", block(legacy), true),
+        ("CRLF", current.replace('\n', "\r\n"), true),
+        ("CRLF legacy", block(legacy).replace('\n', "\r\n"), true),
+        (
+            "owner text around",
+            format!("Before.\n\n{current}\nAfter.\n"),
+            true,
+        ),
+    ]
+}
+
+#[test]
+fn antigravity_excludes_the_entry_rule_only_beside_its_whole_text() {
+    let args = init_args(Some("antigravity"), &["--rules-only"]);
+    for (case, document, is_supplied) in entry_documents() {
+        let top = [top_with_entry_rule, top_without_entry_rule][usize::from(is_supplied)];
+        let (repo, home) = (TempRepo::new(), TempRepo::new());
+        repo.write("AGENTS.md", &document);
+        for _ in 0..2 {
+            succeed(&repo, &home, &args);
+            assert_eq!(repo.read_json(BRIDGE), manifest(top()), "{case}");
+            assert_eq!(repo.read("AGENTS.md"), document, "{case}");
+        }
+
+        // An exclusion that the owner already has always stays.
+        let owner = manifest(top_without_entry_rule()).to_string();
+        repo.write(BRIDGE, &owner);
+        succeed(&repo, &home, &args);
+        assert_eq!(repo.read(BRIDGE), owner, "{case}");
+    }
+}
+
+#[test]
+fn a_mistyped_root_filter_stops_a_rules_only_install() {
+    for (manifest, field) in [
+        (json!({"exclude": false}), "exclude"),
+        (json!({"exclude": ["ok", 1]}), "exclude"),
+        (json!({"include_only": null}), "include_only"),
+        (json!({"include_only": "a.md"}), "include_only"),
+    ] {
+        let (repo, home) = (TempRepo::new(), TempRepo::new());
+        repo.write(BRIDGE, &manifest.to_string());
+        for agent in [None, Some("antigravity")] {
+            let args = init_args(agent, &["--rules-only"]);
+            assert_refused(&repo, &home, &args, &format!("field={field} "));
+        }
+    }
+
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    let owner = json!({"exclude": ["a.md"], "include_only": [], "custom": {"exclude": false}});
+    repo.write(BRIDGE, &owner.to_string());
+    let mut expected = owner;
+    expected["entries"] = manifest(top_without_entry_rule())["entries"].clone();
+    for _ in 0..2 {
+        succeed(&repo, &home, &init_args(None, &["--rules-only"]));
+        assert_eq!(repo.read_json(BRIDGE), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_project_reached_through_an_aliased_parent_has_one_resolved_record() {
+    let (tree, home) = (TempRepo::new(), TempRepo::new());
+    std::fs::create_dir_all(tree.path().join("real/project")).expect("project");
+    std::os::unix::fs::symlink(tree.path().join("real"), tree.path().join("alias")).expect("alias");
+    let resolved = std::fs::canonicalize(tree.path().join("real/project")).expect("project");
+    for spelled in ["alias/project", "alias/project", "real/project"] {
+        let directory = tree.path().join(spelled);
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(init_args(None, &["--accept-guesses"]))
+            .env("HOME", home.path())
+            .env("PWD", &directory)
+            .current_dir(&directory)
+            .output()
+            .expect("lgtm init should execute");
+        assert!(output.status.success(), "{spelled}: {output:?}");
+        assert_eq!(
+            tree.read_json("real/project/.agents/rules.json"),
+            manifest(top_without_entry_rule())
+        );
+        let records: Vec<_> = std::fs::read_dir(home.path().join(REGISTRY))
+            .expect("registry")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(records.len(), 1, "{spelled}");
+        let text = std::fs::read_to_string(&records[0]).expect("record");
+        let record: Value = serde_json::from_str(&text).expect("record JSON");
+        assert_eq!(record["managed"]["root"], json!(resolved));
+        assert_eq!(
+            record["target"],
+            json!(resolved.join(".pi/extensions/lgtm.ts"))
+        );
+    }
 }
