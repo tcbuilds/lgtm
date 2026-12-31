@@ -1030,7 +1030,8 @@ fn run_init_rules_only(agent: init::InitAgent) -> ExitCode {
     match init::install_guidance(root, agent) {
         Ok(summary) => {
             if let Err(error) = init::pi_installations::register_rules(root, agent) {
-                eprintln!("init failed: register rules ({error})");
+                let error = init::InitError::after_install(error, &summary.files_changed);
+                eprintln!("init failed: {error}");
                 return ExitCode::FAILURE;
             }
             report_rules_only_summary(agent, &summary);
@@ -1064,6 +1065,9 @@ fn report_rules_only_summary(agent: init::InitAgent, summary: &init::Installed) 
     }
     for (file, state) in shared {
         println!("  {file}: {}", state.applied());
+    }
+    for warning in &summary.warnings {
+        println!("  note: {warning}");
     }
     if agent == init::InitAgent::Codex {
         println!(

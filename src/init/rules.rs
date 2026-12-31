@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use super::antigravity::{BridgeScope, plan_manifest};
 use super::fs::{Mode, preflight_file_targets, preflight_targets, read_if_exists};
-use super::runner::{PlannedWrite, select_changes, stage_and_commit};
+use super::runner::{PlannedWrite, labels, select_changes, stage_and_commit};
 use super::template_digests::LEGACY_TEMPLATE_DIGESTS;
 use super::{InitAgent, InitError, MAX_READ_BYTES};
 
@@ -236,6 +236,11 @@ pub struct Installed {
     pub updated: Vec<String>,
     pub unchanged: Vec<String>,
     pub kept: Vec<String>,
+    /// Owner manifest entries that conflict with the installed guidance.
+    pub warnings: Vec<String>,
+    /// Every file a guidance-only install changed, backups included, relative to
+    /// the project. A full init reports its files itself and leaves this empty.
+    pub files_changed: Vec<String>,
 }
 
 /// One rule document that is ready to enter init's staged-write batch.
@@ -351,25 +356,46 @@ pub(super) fn plan_refresh(
     let mut planned = Vec::new();
     let mut outcome = Installed::default();
     plan_catalog(root, &mut planned, &mut outcome)?;
-    let entry = root.join(AGENTS_FILE);
-    let has_block = agent.includes_pi()
-        && match read_if_exists(&entry)? {
-            Some(existing) => find_pi_guidance(&entry, &existing)?.is_some(),
-            None => false,
-        };
+    let has_block = agent.includes_pi() && has_pi_block(root)?;
     if has_block {
-        plan_pi_guidance(&entry, &mut planned, &mut outcome)?;
+        plan_pi_guidance(&root.join(AGENTS_FILE), &mut planned, &mut outcome)?;
     }
     if agent.includes_bridge() && is_tracked_bridge_present(root, known)? {
-        // Without a block, `AGENTS.md` no longer supplies the entry rule.
-        let scope = if has_block {
-            BridgeScope::WorkspaceWithEntry
-        } else {
-            bridge_scope(root, InitAgent::Antigravity)?
-        };
+        let scope = refreshed_bridge_scope(root, has_block)?;
         plan_bridge(root, scope, &mut planned, &mut outcome)?;
     }
     Ok(planned)
+}
+
+/// Without a block, `AGENTS.md` no longer supplies the entry rule.
+fn refreshed_bridge_scope(root: &Path, has_block: bool) -> Result<BridgeScope, InitError> {
+    if has_block {
+        return Ok(BridgeScope::WorkspaceWithEntry);
+    }
+    bridge_scope(root, InitAgent::Antigravity)
+}
+
+/// The conflicts in a tracked manifest, judged as [`plan_refresh`] judges it.
+pub(super) fn tracked_bridge_warnings(
+    root: &Path,
+    agent: InitAgent,
+    known: &[PathBuf],
+) -> Result<Vec<String>, InitError> {
+    let mut outcome = Installed::default();
+    if agent.includes_bridge() && is_tracked_bridge_present(root, known)? {
+        let has_block = agent.includes_pi() && has_pi_block(root)?;
+        let scope = refreshed_bridge_scope(root, has_block)?;
+        plan_bridge(root, scope, &mut Vec::new(), &mut outcome)?;
+    }
+    Ok(outcome.warnings)
+}
+
+fn has_pi_block(root: &Path) -> Result<bool, InitError> {
+    let entry = root.join(AGENTS_FILE);
+    match read_if_exists(&entry)? {
+        Some(existing) => Ok(find_pi_guidance(&entry, &existing)?.is_some()),
+        None => Ok(false),
+    }
 }
 
 /// A linked manifest is an error, not an absent one.
@@ -420,7 +446,9 @@ fn plan_bridge(
     preflight_file_targets(&[&target])?;
     let existing = read_if_exists(&target)?;
     let label = BRIDGE_FILE.to_string();
-    let Some(contents) = plan_manifest(root, scope, existing.as_deref())? else {
+    let manifest = plan_manifest(root, scope, existing.as_deref())?;
+    outcome.warnings.extend(manifest.warnings);
+    let Some(contents) = manifest.bytes else {
         outcome.unchanged.push(label);
         return Ok(());
     };
@@ -657,9 +685,7 @@ pub fn planned() -> Installed {
             .iter()
             .map(|(relative, _)| (*relative).to_string())
             .collect(),
-        updated: Vec::new(),
-        unchanged: Vec::new(),
-        kept: Vec::new(),
+        ..Installed::default()
     }
 }
 
@@ -667,9 +693,7 @@ pub fn planned() -> Installed {
 pub fn planned_agents_md() -> Installed {
     Installed {
         written: vec![AGENTS_FILE.to_string()],
-        updated: Vec::new(),
-        unchanged: Vec::new(),
-        kept: Vec::new(),
+        ..Installed::default()
     }
 }
 
@@ -713,8 +737,9 @@ fn install_transaction(root: &Path, agent: InitAgent) -> Result<Installed, InitE
     let target_refs: Vec<&Path> = targets.iter().map(PathBuf::as_path).collect();
     preflight_targets(root, &target_refs)?;
     preflight_file_targets(&target_refs)?;
-    let (planned, outcome) = plan(root, agent)?;
+    let (planned, mut outcome) = plan(root, agent)?;
     let changes = select_changes(root, into_planned_writes(root, planned))?;
+    outcome.files_changed = labels(&changes);
     stage_and_commit(changes)?;
     Ok(outcome)
 }

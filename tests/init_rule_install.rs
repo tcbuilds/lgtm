@@ -632,3 +632,190 @@ fn an_invalid_selected_destination_fails_without_any_write() {
         }
     }
 }
+
+const BRIDGE: &str = ".agents/rules.json";
+const REGISTRY: &str = ".local/state/lgtm/pi-installations";
+
+/// Every args vector must fail with `reason` and leave both trees unchanged.
+#[track_caller]
+fn assert_refused(repo: &TempRepo, home: &TempRepo, args: &[&str], reason: &str) {
+    let before = (snapshot(repo.path()), snapshot(home.path()));
+    let output = run_isolated(repo, home, args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+    assert!(stderr.contains(reason), "{args:?}: {stderr}");
+    let after = (snapshot(repo.path()), snapshot(home.path()));
+    assert!(before == after, "{args:?} must not write");
+}
+
+#[test]
+fn an_ignore_file_that_grows_past_the_read_cap_is_refused_before_any_write() {
+    const READ_CAP: usize = 262_144;
+    const GROWTH: usize = "**/.lgtm/evidence/\n".len();
+    let ignore = |length: usize| format!("{}\n", "x".repeat(length - 1));
+    for agent in [None, Some("claude")] {
+        let (repo, home) = (TempRepo::new(), TempRepo::new());
+        repo.write(".gitignore", &ignore(READ_CAP - GROWTH + 1));
+        for flag in ["--dry-run", "--accept-guesses"] {
+            let reason = "file exceeds maximum size: path=./.gitignore max_bytes=262144";
+            assert_refused(&repo, &home, &init_args(agent, &[flag]), reason);
+        }
+
+        repo.write(".gitignore", &ignore(READ_CAP - GROWTH));
+        for _ in 0..2 {
+            succeed(&repo, &home, &init_args(agent, &["--accept-guesses"]));
+            assert_eq!(repo.read(".gitignore").len(), READ_CAP);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_project_path_that_a_record_cannot_hold_is_refused_before_any_write() {
+    use std::os::unix::ffi::OsStrExt;
+    let (parent, home) = (TempRepo::new(), TempRepo::new());
+    let root = parent
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"project-\xff"));
+    std::fs::create_dir(&root).expect("non-UTF-8 directory");
+    let before = (snapshot(parent.path()), snapshot(home.path()));
+    for flag in ["--accept-guesses", "--rules-only", "--dry-run"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(init_args(Some("antigravity"), &[flag]))
+            .env("HOME", home.path())
+            .current_dir(&root)
+            .output()
+            .expect("lgtm init should execute");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{flag}: {stderr}");
+        assert!(stderr.contains("UTF-8"), "{flag}: {stderr}");
+        let after = (snapshot(parent.path()), snapshot(home.path()));
+        assert!(before == after, "{flag} must not write");
+    }
+}
+
+#[test]
+fn a_bad_same_key_record_stops_the_preview_and_the_install() {
+    for agent in [None, Some("antigravity"), Some("claude")] {
+        let (repo, home) = (TempRepo::new(), TempRepo::new());
+        succeed(&repo, &home, &init_args(agent, &["--accept-guesses"]));
+        let registry = home.path().join(REGISTRY);
+        let entry = std::fs::read_dir(&registry).expect("registry").next();
+        let record = entry.expect("record").expect("entry").path();
+        let relative = record.strip_prefix(home.path()).expect("below HOME");
+        let relative = relative.to_str().expect("UTF-8 record path");
+        let mut mismatched = home.read_json(relative);
+        mismatched["target"] = json!("/elsewhere/AGENTS.md");
+        repo.write(".claude/rules/rust.md", "locally edited\n");
+        for (contents, reason) in [
+            ("{".to_string(), "invalid Pi installation"),
+            (mismatched.to_string(), "describes a different installation"),
+        ] {
+            home.write(relative, &contents);
+            for flag in ["--dry-run", "--accept-guesses"] {
+                assert_refused(&repo, &home, &init_args(agent, &[flag]), reason);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_registry_stops_the_preview_and_the_install() {
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    std::fs::create_dir_all(home.path().join(".local/state/lgtm")).expect("state");
+    std::fs::create_dir(home.path().join("elsewhere")).expect("link target");
+    std::os::unix::fs::symlink(home.path().join("elsewhere"), home.path().join(REGISTRY))
+        .expect("link");
+    for flag in ["--dry-run", "--accept-guesses", "--rules-only"] {
+        assert_refused(&repo, &home, &init_args(None, &[flag]), "symlink");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_registration_failure_lists_the_installed_files_and_how_to_retry() {
+    use std::os::unix::fs::PermissionsExt;
+    for (agent, flag, config) in [
+        (None, "--accept-guesses", true),
+        (Some("antigravity"), "--accept-guesses", true),
+        (Some("antigravity"), "--rules-only", false),
+    ] {
+        let (repo, home) = (TempRepo::new(), TempRepo::new());
+        repo.write(".claude/rules/rust.md", "locally edited\n");
+        let state = home.path().join(".local/state/lgtm");
+        std::fs::create_dir_all(&state).expect("state directory");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        let before = project_files(&repo);
+        let args = init_args(agent, &[flag]);
+
+        set_mode(0o500);
+        let output = run_isolated(&repo, &home, &args);
+        set_mode(0o700);
+
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(REGISTRY), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("rerun") && stderr.contains("lgtm init"),
+            "{stderr}"
+        );
+        let mut installed: BTreeSet<_> = project_files(&repo);
+        installed.retain(|path| !before.contains(path));
+        installed.insert(PathBuf::from(".claude/rules/rust.md"));
+        assert_eq!(installed.contains(Path::new(".lgtm/config.json")), config);
+        let (_, kept) = stderr.split_once("kept: ").expect("list of kept files");
+        let (kept, _) = kept.split_once("; ").expect("end of the list");
+        let kept: BTreeSet<_> = kept.split(", ").map(PathBuf::from).collect();
+        assert_eq!(kept, installed, "{args:?}");
+        succeed(&repo, &home, &args);
+    }
+}
+
+#[test]
+fn a_conflicting_owner_standards_route_is_reported_and_kept() {
+    let direct = json!({"path": "./.claude/rules/standards.md"});
+    let filtered = json!({"path": ".claude/rules", "include_only": ["standards.md", "rust.md"]});
+    let runs: [&[&str]; 3] = [&["--accept-guesses"], &["--dry-run"], &["--rules-only"]];
+    for (entry, named) in [(direct, "entries[0]"), (filtered, "include_only")] {
+        for first in runs {
+            let (repo, home) = (TempRepo::new(), TempRepo::new());
+            repo.write(BRIDGE, &json!({"entries": [entry]}).to_string());
+            // The second run finds a manifest that needs no change.
+            let mut previous = None;
+            for _ in 0..2 {
+                let stdout = succeed(&repo, &home, &[&["init"], first].concat());
+                let warning = stdout
+                    .lines()
+                    .find(|line| line.contains("standards.md twice"));
+                let warning = warning.unwrap_or_else(|| panic!("{first:?}: {stdout}"));
+                assert!(warning.contains(named), "{first:?}: {warning}");
+                let bytes = repo.read(BRIDGE);
+                assert!(previous.is_none_or(|previous| previous == bytes));
+                previous = Some(bytes);
+            }
+            let kept = repo.read_json(BRIDGE)["entries"][0].clone();
+            for (field, value) in entry.as_object().expect("entry") {
+                assert_eq!(&kept[field], value, "{first:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_owner_standards_route_is_not_reported_when_nothing_else_supplies_the_entry() {
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    let direct = json!({"entries": [{"path": ".claude/rules/standards.md"}]});
+    repo.write(BRIDGE, &direct.to_string());
+    let args = init_args(Some("antigravity"), &["--rules-only"]);
+    let stdout = succeed(&repo, &home, &args);
+    assert!(!stdout.contains("standards.md twice"), "{stdout}");
+
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    let omitted = json!({"entries": [{"path": ".claude/rules", "include_only": ["rust.md"]}]});
+    repo.write(BRIDGE, &omitted.to_string());
+    let stdout = succeed(&repo, &home, &init_args(None, &["--accept-guesses"]));
+    assert!(!stdout.contains("standards.md twice"), "{stdout}");
+}

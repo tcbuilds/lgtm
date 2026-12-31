@@ -3556,3 +3556,46 @@ fn a_linked_rule_backup_is_refused_without_following_it() {
     .expect("link");
     project.assert_refused(DEFAULT, &backup, "refusing to write through a symlink");
 }
+
+#[test]
+fn an_unreadable_compatibility_policy_stops_only_the_new_full_selections() {
+    const POLICY: &str = ".lgtm/execpolicy.json";
+    for contents in ["{", "[]", "legacy text\n"] {
+        for (agent, is_rejected) in [
+            (None, true),
+            (Some("antigravity"), true),
+            (Some("claude"), false),
+            (Some("pi"), false),
+            (Some("codex"), false),
+        ] {
+            let repo = TempRepo::new();
+            let home = TempRepo::new();
+            repo.write(POLICY, contents);
+            let mut args = vec!["init", "--accept-guesses"];
+            if let Some(agent) = agent {
+                args.extend(["--agent", agent]);
+            }
+
+            let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
+                .args(&args)
+                .current_dir(repo.path())
+                .env("HOME", home.path())
+                .output()
+                .expect("init runs");
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), !is_rejected, "{args:?}: {stderr}");
+            assert_eq!(repo.read(POLICY), contents, "{args:?}");
+            if is_rejected {
+                assert!(
+                    stderr.contains("execpolicy config is malformed"),
+                    "{stderr}"
+                );
+                let files = fs::read_dir(repo.path()).expect("project").count();
+                let policy_files = fs::read_dir(repo.path().join(".lgtm")).expect("policy");
+                assert_eq!((files, policy_files.count()), (1, 1), "{args:?}");
+                assert_eq!(fs::read_dir(home.path()).expect("HOME").count(), 0);
+            }
+        }
+    }
+}

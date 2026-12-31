@@ -79,6 +79,8 @@ pub fn preview_with_agent(root: &Path, agent: InitAgent) -> Result<InitSummary, 
     let detection = detect(root);
     let workspaces = crate::discovery::discover(root)?;
     let plan = plan_project(root, agent, &detection, &workspaces)?;
+    // The record a real run would write must pass the same checks here.
+    prepare_registration(root, agent, plan.registration)?;
     let mut notes =
         vec!["dry-run: no files changed; other notes describe the planned result".to_string()];
     notes.extend(plan.notes);
@@ -124,7 +126,9 @@ pub fn run_with_agent(
 
     create_private_dir_all(&evidence_dir(root))?;
     stage_and_commit(plan.writes)?;
-    registration.persist()?;
+    registration
+        .persist()
+        .map_err(|error| InitError::after_install(error, &files_written))?;
 
     let mut notes = plan.notes;
     notes.push("LGTM-managed files registered for automatic refresh by lgtm update".to_string());
@@ -184,6 +188,7 @@ fn plan_project(
     let mut writes = plan_policy(root, agent, workspaces, &mut notes)?;
     writes.extend(harness.writes);
     let (guidance, rules) = rules::plan(root, agent)?;
+    notes.extend(rules.warnings.iter().cloned());
     writes.extend(rules::into_planned_writes(root, guidance));
     Ok(ProjectPlan {
         writes: select_changes(root, writes)?,
@@ -241,8 +246,8 @@ fn plan_policy(
     };
     let config = render_config(workspaces, object, &contents, needs_repair, notes)?;
     let (execpolicy, policy) = execpolicy::render_defaults(&execpolicy_path, notes)?;
-    // Codex keeps its own handling of a policy it can no longer read.
-    if agent != InitAgent::Codex {
+    // Older explicit selections keep passing over a policy they never read.
+    if matches!(agent, InitAgent::ProjectDefault | InitAgent::Antigravity) {
         validate_execpolicy(&execpolicy_path, &policy)?;
     }
     let gitignore = render_gitignore(&gitignore_path, notes)?;
@@ -495,6 +500,7 @@ pub(super) fn select_changes(
         };
         preflight_targets(root, &[&write.path])?;
         preflight_file_targets(&[&write.path])?;
+        check_output_size(&write.path, bytes)?;
         if read_if_exists(&write.path)?.as_deref().map(str::as_bytes) != Some(bytes) {
             changes.push(write);
         }
@@ -515,6 +521,11 @@ fn stage_and_commit_with(
     planned: Vec<PlannedWrite>,
     commit: &mut Commit<'_>,
 ) -> Result<(), InitError> {
+    for write in &planned {
+        if let Some(bytes) = &write.render {
+            check_output_size(&write.path, bytes)?;
+        }
+    }
     let mut staged = Vec::with_capacity(planned.len());
     for write in planned {
         let Some(bytes) = write.render else {
@@ -590,6 +601,58 @@ mod tests {
         assert_eq!(scratch.read("last").as_deref(), Some("old last"));
         let entries = fs::read_dir(&scratch.0).expect("entries").count();
         assert_eq!(entries, 2, "no backup or staged file may remain");
+    }
+
+    #[test]
+    fn an_output_past_the_read_cap_stops_the_batch_before_any_directory() {
+        let scratch = Scratch::new("size");
+        let cap = MAX_READ_BYTES as usize;
+        let planned = |length: usize| {
+            vec![
+                scratch.planned("nested/first", "first", Mode::Project),
+                scratch.planned("nested/last", &"x".repeat(length), Mode::Project),
+            ]
+        };
+
+        let selected = select_changes(&scratch.0, planned(cap + 1)).map(|_| ());
+        let committed = stage_and_commit(planned(cap + 1));
+
+        for refused in [selected, committed] {
+            assert!(matches!(refused, Err(InitError::FileTooLarge { .. })));
+        }
+        assert!(!scratch.0.join("nested").exists());
+        stage_and_commit(planned(cap)).expect("a full-size output");
+        assert_eq!(
+            scratch.read("nested/last").map(|text| text.len()),
+            Some(cap)
+        );
+    }
+
+    #[test]
+    fn a_failed_commit_restores_a_file_that_was_replaced_at_the_read_cap() {
+        let scratch = Scratch::new("cap-rollback");
+        fs::write(scratch.0.join("grown"), "owner").expect("owner file");
+        let full = "x".repeat(MAX_READ_BYTES as usize);
+        let planned = vec![
+            scratch.planned("grown", &full, Mode::Project),
+            scratch.planned("last", "last", Mode::Project),
+        ];
+        let last = scratch.0.join("last");
+
+        let error = stage_and_commit_with(planned, &mut |staged| {
+            if staged.final_path == last {
+                return Err(InitError::Write {
+                    path: staged.final_path.clone(),
+                    source: std::io::Error::other("injected"),
+                });
+            }
+            commit_write(staged)
+        })
+        .expect_err("batch must fail");
+
+        assert!(matches!(error, InitError::Write { .. }), "{error}");
+        assert_eq!(scratch.read("grown").as_deref(), Some("owner"));
+        assert_eq!(scratch.read("last"), None);
     }
 
     #[test]

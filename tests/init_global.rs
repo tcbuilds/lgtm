@@ -660,3 +660,123 @@ fn a_symlinked_manifest_or_ancestor_is_refused_without_following_it() {
         assert_refused(&home, &cwd, link, "refusing to write through a symlink");
     }
 }
+
+/// Text of exactly `length` bytes that LGTM's guidance block is not yet in.
+fn owner_text(length: usize) -> String {
+    let mut text = "# Owner\n".to_string();
+    text.push_str(&"x".repeat(length - text.len() - 1));
+    text.push('\n');
+    text
+}
+
+#[test]
+fn guidance_that_grows_past_the_read_cap_is_refused_and_a_full_size_result_is_not() {
+    const AGENTS: &str = ".codex/AGENTS.md";
+    let cwd = caller_repository();
+    let probe = TempRepo::new();
+    probe.write(AGENTS, &owner_text(100));
+    succeed(cwd.path(), probe.path(), &["init", "-g"]);
+    let growth = probe.read(AGENTS).len() - 100;
+
+    let home = owner_home();
+    home.write(AGENTS, &owner_text(READ_CAP - growth + 1));
+    assert_refused(&home, &cwd, AGENTS, "file exceeds maximum size");
+
+    home.write(AGENTS, &owner_text(READ_CAP - growth));
+    succeed(cwd.path(), home.path(), &["init", "-g"]);
+    assert_eq!(home.read(AGENTS).len(), READ_CAP);
+    succeed(cwd.path(), home.path(), &["init", "-g"]);
+}
+
+const REGISTRY: &str = ".local/state/lgtm/pi-installations";
+
+/// The path of the only installation record, relative to HOME.
+fn only_record(home: &TempRepo) -> String {
+    let mut records = std::fs::read_dir(home.path().join(REGISTRY)).expect("registry");
+    let record = records.next().expect("record").expect("entry");
+    assert!(records.next().is_none(), "one record expected");
+    format!("{REGISTRY}/{}", record.file_name().display())
+}
+
+#[test]
+fn a_bad_global_record_stops_the_preview_and_the_install() {
+    let cwd = caller_repository();
+    let home = owner_home();
+    succeed(cwd.path(), home.path(), &["init", "-g"]);
+    let record = only_record(&home);
+    let mut mismatched = home.read_json(&record);
+    mismatched["target"] = json!("/elsewhere/.pi/agent/extensions/lgtm.ts");
+    home.write(".claude/rules/rust.md", "locally edited\n");
+    for (contents, reason) in [
+        ("{".to_string(), "invalid Pi installation"),
+        (mismatched.to_string(), "describes a different installation"),
+    ] {
+        home.write(&record, &contents);
+        // The registry path is reported through the resolved HOME.
+        assert_refused(&home, &cwd, &record, reason);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_late_global_registration_failure_lists_the_installed_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let cwd = caller_repository();
+    let home = owner_home();
+    let state = home.path().join(".local/state/lgtm");
+    std::fs::create_dir_all(&state).expect("state directory");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+
+    set_mode(0o500);
+    let output = run_global_from(&cwd, &home, &["init", "-g"]);
+    set_mode(0o700);
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for expected in [REGISTRY, MANIFEST, ".codex/AGENTS.md", "rerun", "lgtm init"] {
+        assert!(stderr.contains(expected), "expected {expected}: {stderr}");
+    }
+    assert!(home.path().join(MANIFEST).is_file());
+    succeed(cwd.path(), home.path(), &["init", "-g"]);
+    only_record(&home);
+}
+
+#[test]
+fn a_conflicting_owner_standards_route_is_reported_by_every_global_command() {
+    let cwd = caller_repository();
+    for (entry, named) in [
+        (json!({"path": ".claude/rules/standards.md"}), "entries[0]"),
+        (
+            json!({"path": ".claude/rules", "include_only": ["standards.md"]}),
+            "include_only",
+        ),
+    ] {
+        let home = owner_home();
+        home.write(MANIFEST, &json!({"entries": [entry]}).to_string());
+        for args in [
+            &["init", "-g", "--dry-run"][..],
+            &["init", "-g"],
+            &["init", "-g"],
+            &["init", "-g", "--dry-run"],
+            &["refresh"],
+            &["refresh"],
+        ] {
+            let stdout = succeed(cwd.path(), home.path(), args);
+            let warning = stdout
+                .lines()
+                .find(|line| line.contains("standards.md twice"));
+            let warning = warning.unwrap_or_else(|| panic!("{args:?}: {stdout}"));
+            assert!(warning.contains(named), "{args:?}: {warning}");
+        }
+        let kept = home.read_json(MANIFEST)["entries"][0].clone();
+        for (field, value) in entry.as_object().expect("entry") {
+            assert_eq!(&kept[field], value);
+        }
+    }
+
+    let home = owner_home();
+    let stdout = succeed(cwd.path(), home.path(), &["init", "-g"]);
+    assert!(!stdout.contains("standards.md twice"), "{stdout}");
+}

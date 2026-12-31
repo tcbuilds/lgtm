@@ -14,12 +14,13 @@ use super::fs::{
 };
 use super::managed_refresh::AbsentPiSettings;
 use super::pi::{self, ExtensionScope};
-use super::{InitError, current_project, read_if_exists};
+use super::{InitError, check_output_size, current_project, read_if_exists};
 
-pub(super) use record::{Installation, check_record, persist, read_installation, record_path};
+pub(super) use record::{
+    Installation, ManagedInstallation, check_record, persist, read_installation, record_path,
+};
 use record::{
-    MAX_INSTALLATIONS, ManagedInstallation, REFRESH_BUDGET, registry, registry_full_reason,
-    registry_timeout_reason,
+    MAX_INSTALLATIONS, REFRESH_BUDGET, registry, registry_full_reason, registry_timeout_reason,
 };
 
 /// Counts reported in the refresh summary.
@@ -29,9 +30,19 @@ pub(super) struct Tally {
     preserved: usize,
     stale: usize,
     file_writes: usize,
+    warnings: Vec<String>,
 }
 
 impl Tally {
+    /// Keep each warning once: two records can share one manifest.
+    fn warn(&mut self, warnings: Vec<String>) {
+        for warning in warnings {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+    }
+
     /// Count one installation that was processed.
     pub(super) fn record(&mut self, writes: usize) {
         if writes > 0 {
@@ -70,14 +81,28 @@ pub(super) fn check_global_registration(home: &Path, binary: &str) -> Result<(),
             });
         }
     };
+    let mut managed = managed_record(&root, super::InitAgent::Pi, true, false);
+    managed.guidance.push(BridgeScope::Global.target(&root));
     let installation = Installation {
         version: 1,
         target: root.join(".pi/agent/extensions/lgtm.ts"),
         binary: PathBuf::from(binary),
         global: true,
-        managed: Some(managed_record(&root, super::InitAgent::Pi, true, false)),
+        managed: Some(managed),
     };
-    recorded_scope(home, &installation).map(|_| ())
+    recorded_scope(home, &installation)?;
+    check_serialized_record(home, &installation)
+}
+
+/// Check that a finished record can be stored, in the form `persist` writes, and
+/// read back. JSON cannot hold a path that is not UTF-8.
+fn check_serialized_record(home: &Path, installation: &Installation) -> Result<(), InitError> {
+    let path = record_path(home, installation);
+    let bytes = serde_json::to_vec(installation).map_err(|error| InitError::UnwritableTarget {
+        path: path.clone(),
+        reason: format!("serialize the installation record ({error})"),
+    })?;
+    check_output_size(&path, &bytes)
 }
 
 /// Register a global init, the only caller that starts tracking the personal
@@ -331,6 +356,7 @@ fn prepare_registration_at(
     };
     let previous = recorded_guidance(home, &installation)?;
     retain_recorded_guidance(&mut installation, &previous);
+    check_serialized_record(home, &installation)?;
     Ok(PreparedRegistration {
         home: home.to_path_buf(),
         installation,
@@ -457,8 +483,66 @@ fn refresh_at(home: &Path, binary: &Path, cwd: Option<&Path>) -> Result<Outcomes
         .map_err(|error| format!("resolve installation HOME ({error})"))?;
     let mut tally = Tally::default();
     let current = current_project::refresh(cwd, &global_root, home, binary, &mut tally);
+    if current.report.is_ok()
+        && let Some(target) = &current.target
+    {
+        tally.warn(current_project_warnings(home, target, binary));
+    }
     let others = refresh_others(home, &global_root, binary, current.target.as_deref(), tally);
     Ok((current.report, others))
+}
+
+/// The manifest conflicts of the current project, from the record its refresh
+/// has just written.
+fn current_project_warnings(home: &Path, target: &Path, binary: &Path) -> Vec<String> {
+    let mut identity = Installation {
+        version: 1,
+        target: target.to_path_buf(),
+        binary: binary.to_path_buf(),
+        global: false,
+        managed: None,
+    };
+    let recorded = extension_root(&identity)
+        .map(|root| managed_record(root, super::InitAgent::Pi, false, false))
+        .and_then(|managed| {
+            identity.managed = Some(managed);
+            read_installation(&record_path(home, &identity))
+        });
+    match recorded {
+        Ok(installation) => bridge_warnings(&installation, home),
+        Err(error) => vec![unchecked_manifest(&error)],
+    }
+}
+
+/// The manifest conflicts of a refreshed installation. The refresh is already
+/// done, so failing to look again is itself only a warning.
+fn bridge_warnings(installation: &Installation, home: &Path) -> Vec<String> {
+    let Some(managed) = &installation.managed else {
+        return Vec::new();
+    };
+    if lacks_project_config(managed, installation.global) {
+        return Vec::new();
+    }
+    recorded_selection(installation, managed)
+        .and_then(|selection| {
+            super::managed_refresh::bridge_warnings(
+                managed,
+                selection.guidance,
+                installation.global,
+                home,
+            )
+            .map_err(|error| error.to_string())
+        })
+        .unwrap_or_else(|error| vec![unchecked_manifest(&error)])
+}
+
+fn unchecked_manifest(error: &str) -> String {
+    format!("warning: Antigravity manifest not checked for conflicting entries ({error})")
+}
+
+/// A full project installation without its config was removed by its owner.
+fn lacks_project_config(managed: &ManagedInstallation, global: bool) -> bool {
+    !global && !managed.rules_only && !managed.root.join(".lgtm/config.json").is_file()
 }
 
 fn refresh_others(
@@ -480,10 +564,16 @@ fn refresh_others(
         preserved,
         stale,
         file_writes,
+        warnings,
     } = tally;
-    Ok(format!(
+    let mut summary = format!(
         "LGTM installations: {refreshed} refreshed, {preserved} unchanged or preserved, {stale} stale registrations skipped (missing project root; records kept for manual cleanup); {file_writes} managed file writes. Reload running agent sessions. Run lgtm refresh inside an existing Pi project to adopt it; register other untracked installations once with the appropriate lgtm init command."
-    ))
+    );
+    for warning in warnings {
+        summary.push('\n');
+        summary.push_str(&warning);
+    }
+    Ok(summary)
 }
 
 /// Refresh every registration except the current project's Pi installation,
@@ -564,6 +654,7 @@ fn refresh_record(
         0
     };
     tally.record(managed + extension);
+    tally.warn(bridge_warnings(&installation, home));
     Ok(())
 }
 
@@ -618,10 +709,7 @@ pub(super) fn refresh_managed(
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err("registered installation root is not a regular directory".to_string());
     }
-    if !installation.global
-        && !managed.rules_only
-        && !managed.root.join(".lgtm/config.json").is_file()
-    {
+    if lacks_project_config(managed, installation.global) {
         return Ok(Some(0));
     }
     let count = super::managed_refresh::refresh(&super::managed_refresh::Request {
@@ -641,8 +729,13 @@ pub(super) fn refresh_managed(
             managed.root.display()
         )
     })?;
-    let guidance =
+    let mut guidance =
         super::managed_refresh::guidance_paths(&managed.root, agent, installation.global);
+    // Only init starts tracking a manifest, so a record without it stays so.
+    let bridge = BridgeScope::WorkspaceOnly.target(&managed.root);
+    if !managed.guidance.contains(&bridge) {
+        guidance.retain(|path| path != &bridge);
+    }
     let previous = std::mem::replace(&mut managed.guidance, guidance);
     if agent == super::InitAgent::Codex && !installation.global {
         managed.codex_digest = Some(format!(
@@ -939,6 +1032,20 @@ mod tests {
             ));
             assert_eq!(fs::read_to_string(&path).expect("record"), contents);
         }
+    }
+
+    #[test]
+    fn a_record_the_reader_could_not_load_back_is_refused_before_it_is_written() {
+        let project = Project::new("oversized");
+        let agent = crate::init::InitAgent::Antigravity;
+        let prepared = project.prepare(agent, RegistrationScope::Full);
+        let mut installation = prepared.expect("prepared").installation;
+        check_serialized_record(&project.0, &installation).expect("ordinary record");
+        let managed = installation.managed.as_mut().expect("managed");
+        let long = "x".repeat(crate::init::MAX_READ_BYTES as usize);
+        managed.guidance.push(project.0.join(long));
+        let refused = check_serialized_record(&project.0, &installation);
+        assert!(matches!(refused, Err(InitError::FileTooLarge { .. })));
     }
 
     const BRIDGE: &str = ".agents/rules.json";

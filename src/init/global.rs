@@ -61,7 +61,7 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     let pi_agents_render = render_agents(&pi_agents)?;
     let pi_settings_render =
         pi_config::render_codemode_settings(pi_config::validate_settings(&pi_settings)?);
-    let antigravity_render = plan_manifest(
+    let antigravity_plan = plan_manifest(
         home,
         BridgeScope::Global,
         read_if_exists(&antigravity_manifest)?.as_deref(),
@@ -82,7 +82,7 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         (pi_settings, pi_settings_render, Mode::Private),
         (pi_plan.backup, pi_plan.backup_contents, Mode::Project),
         (pi_plan.target, pi_plan.target_contents, Mode::Project),
-        (antigravity_manifest, antigravity_render, Mode::Private),
+        (antigravity_manifest, antigravity_plan.bytes, Mode::Private),
     ]
     .into_iter()
     .map(|(path, render, mode)| PlannedWrite::new(home, path, render, mode))
@@ -104,12 +104,15 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
                 .to_string(),
         );
     }
+    notes.extend(antigravity_plan.warnings);
     if pi_plan.preserved_collision {
         notes.push(
             "preserved existing .pi/agent/extensions/lgtm.ts; Pi enforcement is not installed globally"
                 .to_string(),
         );
     }
+    let binary = pi::hook_binary()?;
+    super::pi_installations::check_global_registration(home, &binary)?;
     if dry_run {
         notes.insert(0, "dry-run: no files changed".to_string());
         notes.push(
@@ -123,10 +126,9 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         });
     }
 
-    let binary = pi::hook_binary()?;
-    super::pi_installations::check_global_registration(home, &binary)?;
     stage_and_commit(changes)?;
-    super::pi_installations::register_global(home, &pi_extension, &binary)?;
+    super::pi_installations::register_global(home, &pi_extension, &binary)
+        .map_err(|error| InitError::after_install(error, &files_written))?;
     notes.push(
         "LGTM-managed global files registered for automatic refresh by lgtm update".to_string(),
     );

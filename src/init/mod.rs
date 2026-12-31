@@ -116,6 +116,18 @@ const EVIDENCE_GITIGNORE_LINE: &str = "**/.lgtm/evidence/";
 /// planted oversized file surfaces to the operator instead of corrupting a merge.
 const MAX_READ_BYTES: u64 = 256 * 1024;
 
+/// Refuse an output that the next run, or a rollback of this one, could not read
+/// back. Callers check every output before they create or stage anything.
+fn check_output_size(path: &Path, bytes: &[u8]) -> Result<(), InitError> {
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(InitError::FileTooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_READ_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// The Claude Code lifecycle events wired by init, paired with the hook
 /// subcommand each invokes.
 ///
@@ -198,8 +210,8 @@ pub enum InitError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
-    /// An existing file init must read (config, settings, or `.gitignore`)
-    /// exceeds [`MAX_READ_BYTES`]. Init refuses to buffer an unbounded
+    /// An existing file init must read (config, settings, or `.gitignore`), or
+    /// the content init would write to it, exceeds [`MAX_READ_BYTES`]. Init refuses to buffer an unbounded
     /// repo-controlled file, so an implausibly large file is rejected rather than
     /// read whole. Non-retryable: the file must be shrunk before init can proceed.
     #[error("file exceeds maximum size: path={path} max_bytes={max_bytes} retryable=false")]
@@ -321,6 +333,16 @@ pub enum InitError {
         /// Each file that still holds newer content, with the reason.
         paths: String,
     },
+    /// Every file was installed, but recording the installation then failed.
+    #[error(
+        "files were installed but registering them for updates failed: {cause}; installed files were kept: {files}; fix the registration path, then rerun the same `lgtm init` command; until then `lgtm refresh` may not maintain these files"
+    )]
+    RegistrationIncomplete {
+        /// Why the installation record could not be written.
+        cause: String,
+        /// Each file this run changed, or a note that it changed none.
+        files: String,
+    },
     /// A destination path that must be written is a symlink; init refuses to
     /// follow it so a write can never land outside the repo.
     #[error("refusing to write through a symlink: path={path} retryable=false")]
@@ -338,6 +360,21 @@ pub enum InitError {
         /// Why the path cannot be written.
         reason: String,
     },
+}
+
+impl InitError {
+    /// Report a registration failure that came after `files` were installed.
+    #[must_use]
+    pub fn after_install(cause: impl std::fmt::Display, files: &[String]) -> Self {
+        Self::RegistrationIncomplete {
+            cause: cause.to_string(),
+            files: if files.is_empty() {
+                "none needed a change".to_string()
+            } else {
+                files.join(", ")
+            },
+        }
+    }
 }
 
 /// Outcome of a completed init, summarizing what was detected and written so the

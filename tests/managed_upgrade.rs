@@ -1334,3 +1334,81 @@ fn refresh_upgrades_every_v0_17_0_rule_and_keeps_its_exact_bytes_privately() {
     );
     assert_refresh_is_settled(&repo, &home, "after the upgrade");
 }
+
+#[test]
+fn refresh_never_enrolls_an_untracked_manifest_of_an_explicit_antigravity_record() {
+    const OWNER: &str = r#"{"owner":true}"#;
+    for args in [ANTIGRAVITY, ANTIGRAVITY_RULES_ONLY] {
+        let (repo, home) = (TempRepo::new(), TempRepo::new());
+        succeed(args, &home, &repo);
+        let path = record_paths(&home).pop().expect("record");
+        let read_record = || -> Value {
+            serde_json::from_slice(&fs::read(&path).expect("record")).expect("record JSON")
+        };
+        let mut record = read_record();
+        let guidance = record["managed"]["guidance"].as_array_mut();
+        guidance
+            .expect("guidance")
+            .retain(|path| !path.as_str().expect("path").ends_with(BRIDGE));
+        fs::write(&path, record.to_string()).expect("record without the manifest");
+        repo.write(BRIDGE, OWNER);
+
+        for pass in 1..=2 {
+            let stale = format!("stale {pass}\n");
+            repo.write(".claude/rules/rust.md", &stale);
+            refresh(home.path());
+            assert_ne!(repo.read(".claude/rules/rust.md"), stale, "{args:?} {pass}");
+            assert_eq!(repo.read(BRIDGE), OWNER, "{args:?} {pass}");
+            assert_eq!(read_record(), record, "{args:?} {pass}");
+        }
+
+        // Only init enrolls the manifest.
+        succeed(args, &home, &repo);
+        assert_eq!(repo.read_json(BRIDGE)["owner"], true);
+        repo.write(BRIDGE, OWNER);
+        refresh(home.path());
+        assert_ne!(repo.read(BRIDGE), OWNER, "{args:?}: a tracked manifest");
+    }
+}
+
+#[test]
+fn a_refreshed_file_that_grows_past_the_read_cap_stops_every_write() {
+    const READ_CAP: usize = 262_144;
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    succeed(PI, &home, &repo);
+    let shipped = repo.read("AGENTS.md");
+    let stale = format!("{GUIDANCE_START}\nstale\n{GUIDANCE_END}\n");
+    let growth = shipped.len() - stale.len();
+    let document = |length: usize| format!("{}{stale}", "x".repeat(length - stale.len()));
+    repo.write(".claude/rules/rust.md", "stale\n");
+
+    repo.write("AGENTS.md", &document(READ_CAP - growth + 1));
+    assert_refresh_aborts(&repo, &home, "file exceeds maximum size", "past the cap");
+
+    repo.write("AGENTS.md", &document(READ_CAP - growth));
+    refresh(home.path());
+    assert_eq!(repo.read("AGENTS.md").len(), READ_CAP);
+    assert_refresh_is_settled(&repo, &home, "at the cap");
+}
+
+#[test]
+fn global_guidance_that_outgrows_the_read_cap_stops_every_refresh_write() {
+    const READ_CAP: usize = 262_144;
+    const AGENTS: &str = ".codex/AGENTS.md";
+    const START: &str = "<!-- lgtm-global-guidance:start -->";
+    const END: &str = "<!-- lgtm-global-guidance:end -->";
+    let (repo, home) = (TempRepo::new(), TempRepo::new());
+    succeed(&["init", "-g"], &home, &repo);
+    let stale = format!("{START}\nstale\n{END}\n");
+    let growth = home.read(AGENTS).len() - stale.len();
+    let document = |length: usize| format!("{}{stale}", "x".repeat(length - stale.len()));
+    home.write(".claude/rules/rust.md", "stale\n");
+
+    home.write(AGENTS, &document(READ_CAP - growth + 1));
+    assert_refresh_aborts(&repo, &home, "file exceeds maximum size", "past the cap");
+
+    home.write(AGENTS, &document(READ_CAP - growth));
+    refresh(home.path());
+    assert_eq!(home.read(AGENTS).len(), READ_CAP);
+    assert_refresh_is_settled(&repo, &home, "at the cap");
+}

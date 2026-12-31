@@ -12,6 +12,7 @@ use super::{InitError, MAX_READ_BYTES};
 const TOP_DIRECTORY: &str = ".claude/rules";
 const PATTERNS_DIRECTORY: &str = ".claude/rules/patterns";
 const ENTRY_RULE: &str = "standards.md";
+const ENTRY_RULE_PATH: &str = ".claude/rules/standards.md";
 /// Both spellings Antigravity accepts for the entry rule in a filter.
 const ENTRY_RULE_SPELLINGS: [&str; 2] = [ENTRY_RULE, "standards"];
 
@@ -53,23 +54,68 @@ impl BridgeScope {
     }
 }
 
-/// Render the merged manifest, or `None` when it already has every LGTM entry.
+/// One manifest merge.
+#[derive(Debug)]
+pub(super) struct PlannedManifest {
+    /// The merged file, or `None` when it already has every LGTM entry.
+    pub(super) bytes: Option<Vec<u8>>,
+    /// Owner entries that work against the entry rule's exclusion. They are kept
+    /// and reported even when nothing else changes.
+    pub(super) warnings: Vec<String>,
+}
+
+/// Merge LGTM's entries into the existing manifest.
 pub(super) fn plan_manifest(
     root: &Path,
     scope: BridgeScope,
     existing: Option<&str>,
-) -> Result<Option<Vec<u8>>, InitError> {
+) -> Result<PlannedManifest, InitError> {
     let target = scope.target(root);
     let original = match existing {
         None => Map::new(),
         Some(contents) => validate_manifest(&target, contents)?,
     };
     let mut merged = original.clone();
-    merge_entries(root, scope, &mut merged)?;
-    if merged == original {
-        return Ok(None);
+    let resolved = resolve_root(root)?;
+    merge_entries(root, &resolved, scope, &mut merged)?;
+    let warnings = if scope.excludes_entry_rule() {
+        entry_rule_conflicts(&target, &[&resolved, root], &merged)
+    } else {
+        Vec::new()
+    };
+    let bytes = if merged == original {
+        None
+    } else {
+        Some(render(&target, &Value::Object(merged))?)
+    };
+    Ok(PlannedManifest { bytes, warnings })
+}
+
+/// Describe each owner entry that asks for the entry rule LGTM excludes. Which
+/// filter Antigravity prefers is unproven, so the text claims no outcome.
+fn entry_rule_conflicts(
+    target: &Path,
+    roots: &[&Path],
+    manifest: &Map<String, Value>,
+) -> Vec<String> {
+    let entries = manifest.get("entries").and_then(Value::as_array);
+    let mut conflicts = Vec::new();
+    for (index, entry) in entries.into_iter().flatten().enumerate() {
+        let reason = if names_path(entry, roots, ENTRY_RULE_PATH) {
+            "routes directly to"
+        } else if names_path(entry, roots, TOP_DIRECTORY)
+            && entry.get("include_only").is_some_and(lists_entry_rule)
+        {
+            "has an include_only filter that names"
+        } else {
+            continue;
+        };
+        conflicts.push(format!(
+            "warning: {} entries[{index}] {reason} {ENTRY_RULE}, which LGTM excludes because another always-on document supplies it; LGTM kept the entry, so Antigravity may load standards.md twice; remove that route unless you need it",
+            target.display()
+        ));
     }
-    render(&target, &Value::Object(merged)).map(Some)
+    conflicts
 }
 
 /// Parse a manifest and check every field the merge reads or keeps by shape.
@@ -124,13 +170,13 @@ fn wrong_type(target: &Path, field: String) -> InitError {
 /// Add only what is missing, leaving owner entries, order, and filters alone.
 fn merge_entries(
     root: &Path,
+    resolved: &Path,
     scope: BridgeScope,
     manifest: &mut Map<String, Value>,
 ) -> Result<(), InitError> {
-    let resolved = resolve_root(root)?;
-    let roots = [resolved.as_path(), root];
-    let top = scope.directory_path(&resolved, TOP_DIRECTORY)?;
-    let patterns = scope.directory_path(&resolved, PATTERNS_DIRECTORY)?;
+    let roots = [resolved, root];
+    let top = scope.directory_path(resolved, TOP_DIRECTORY)?;
+    let patterns = scope.directory_path(resolved, PATTERNS_DIRECTORY)?;
     let entries = manifest
         .entry("entries")
         .or_insert_with(|| json!([]))
@@ -139,7 +185,7 @@ fn merge_entries(
 
     let mut has_top = false;
     for entry in entries.iter_mut() {
-        if names_directory(entry, &roots, TOP_DIRECTORY) {
+        if names_path(entry, &roots, TOP_DIRECTORY) {
             has_top = true;
             if scope.excludes_entry_rule() {
                 exclude_entry_rule(entry);
@@ -155,7 +201,7 @@ fn merge_entries(
     }
     if !entries
         .iter()
-        .any(|entry| names_directory(entry, &roots, PATTERNS_DIRECTORY))
+        .any(|entry| names_path(entry, &roots, PATTERNS_DIRECTORY))
     {
         entries.push(json!({"path": patterns}));
     }
@@ -189,7 +235,7 @@ fn absolute_directory(root: &Path, relative: &str) -> Result<String, InitError> 
 
 /// Compare spellings only: links and `..` are never resolved. A relative path
 /// is taken from the root, and either spelling of an aliased root matches.
-fn names_directory(entry: &Value, roots: &[&Path], relative: &str) -> bool {
+fn names_path(entry: &Value, roots: &[&Path], relative: &str) -> bool {
     let Some(path) = entry.get("path").and_then(Value::as_str) else {
         return false;
     };
@@ -204,17 +250,18 @@ fn lexical_components(path: &Path) -> impl Iterator<Item = Component<'_>> {
         .filter(|component| *component != Component::CurDir)
 }
 
+fn lists_entry_rule(filter: &Value) -> bool {
+    filter.as_array().is_some_and(|names| {
+        names
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|name| ENTRY_RULE_SPELLINGS.contains(&name))
+    })
+}
+
 /// Keep the entry rule out of one top-directory entry, unless its filters
 /// already do.
 fn exclude_entry_rule(entry: &mut Value) {
-    let lists_entry_rule = |filter: &Value| {
-        filter.as_array().is_some_and(|names| {
-            names
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|name| ENTRY_RULE_SPELLINGS.contains(&name))
-        })
-    };
     let is_omitted = entry
         .get("include_only")
         .is_some_and(|filter| !lists_entry_rule(filter));
@@ -259,7 +306,7 @@ mod tests {
     const HOME: &str = "/lgtm-absent-home";
 
     fn plan(existing: Option<&str>) -> Result<Option<Vec<u8>>, InitError> {
-        plan_manifest(Path::new(HOME), BridgeScope::Global, existing)
+        plan_manifest(Path::new(HOME), BridgeScope::Global, existing).map(|plan| plan.bytes)
     }
 
     fn merged(existing: &Value) -> Value {
@@ -378,10 +425,10 @@ mod tests {
         std::fs::remove_dir_all(&scratch).expect("cleanup");
 
         let manifest: Value =
-            serde_json::from_slice(&fresh.expect("plan").expect("changed")).expect("JSON");
+            serde_json::from_slice(&fresh.expect("plan").bytes.expect("changed")).expect("JSON");
         let path = manifest["entries"][0]["path"].as_str();
         assert_eq!(path, resolved.join(TOP_DIRECTORY).to_str());
-        assert_eq!(aliased.expect("plan"), None);
+        assert_eq!(aliased.expect("plan").bytes, None);
     }
 
     #[test]
@@ -427,6 +474,7 @@ mod tests {
         let existing = existing.map(Value::to_string);
         plan_manifest(Path::new(HOME), scope, existing.as_deref())
             .expect("valid manifest")
+            .bytes
             .map(|bytes| serde_json::from_slice(&bytes).expect("JSON"))
     }
 

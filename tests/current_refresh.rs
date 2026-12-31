@@ -885,3 +885,48 @@ fn update_refreshes_a_default_project_as_refresh_does() {
         assert!(!fixture.repo.exists(BRIDGE), "{context}: restored");
     }
 }
+
+#[test]
+fn refresh_reports_a_conflicting_standards_route_from_inside_and_outside_the_project() {
+    const BRIDGE: &str = ".agents/rules.json";
+    for (entry, named) in [
+        (json!({"path": ".claude/rules/standards.md"}), "entries[0]"),
+        (
+            json!({"path": ".claude/rules", "include_only": ["standards"]}),
+            "include_only",
+        ),
+    ] {
+        let fixture = Fixture {
+            home: TempRepo::new(),
+            repo: TempRepo::new(),
+        };
+        let owned = json!({"entries": [entry]}).to_string();
+        fixture.repo.write(BRIDGE, &owned);
+        let args = ["init", "--accept-guesses"];
+        succeed(&args, fixture.home.path(), fixture.repo.path());
+        // The first refresh changes the manifest, and the later ones do not.
+        fixture.repo.write(BRIDGE, &owned);
+        for cwd in [
+            fixture.repo.path(),
+            fixture.repo.path(),
+            fixture.home.path(),
+        ] {
+            let stdout = refresh(&fixture.home, cwd);
+            let warnings: Vec<_> = stdout
+                .lines()
+                .filter(|line| line.contains("standards.md twice"))
+                .collect();
+            assert_eq!(warnings.len(), 1, "{stdout}");
+            assert!(warnings[0].contains(named), "{stdout}");
+        }
+        let kept = fixture.repo.read_json(BRIDGE)["entries"][0].clone();
+        for (field, value) in entry.as_object().expect("entry") {
+            assert_eq!(&kept[field], value);
+        }
+
+        // Without the entry block, the rule directory is the only source.
+        fixture.repo.write("AGENTS.md", "# Owner\n");
+        let stdout = refresh(&fixture.home, fixture.repo.path());
+        assert!(!stdout.contains("standards.md twice"), "{stdout}");
+    }
+}

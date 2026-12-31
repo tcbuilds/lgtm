@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::antigravity::{BridgeScope, plan_manifest};
+use super::antigravity::{BridgeScope, PlannedManifest, plan_manifest};
 use super::fs::{
     BatchWrite, Commit, Mode, commit_batch, commit_write, create_dir_all, preflight_file_targets,
     preflight_targets,
 };
+use super::pi_installations::ManagedInstallation;
 use super::{
-    InitAgent, InitError, codex, config, global, pi_config, read_if_exists, rules, settings,
+    InitAgent, InitError, check_output_size, codex, config, global, pi_config, read_if_exists,
+    rules, settings,
 };
 
 pub(super) fn guidance_paths(root: &Path, agent: InitAgent, is_global: bool) -> Vec<PathBuf> {
@@ -138,22 +140,47 @@ fn plan_global_bridge(
     known: &[PathBuf],
     writes: &mut Vec<(PathBuf, Vec<u8>)>,
 ) -> Result<(), InitError> {
+    let plan = plan_tracked_global_manifest(root, home, known)?;
+    if let Some(bytes) = plan.and_then(|plan| plan.bytes) {
+        writes.push((BridgeScope::Global.target(root), bytes));
+    }
+    Ok(())
+}
+
+fn plan_tracked_global_manifest(
+    root: &Path,
+    home: &Path,
+    known: &[PathBuf],
+) -> Result<Option<PlannedManifest>, InitError> {
     let target = BridgeScope::Global.target(root);
     if !known.contains(&target) {
-        return Ok(());
+        return Ok(None);
     }
     preflight_targets(root, &[&target])?;
     preflight_file_targets(&[&target])?;
     let Some(existing) = read_if_exists(&target)? else {
-        return Ok(());
+        return Ok(None);
     };
     // Entries may spell HOME as the owner does; the registry stores it resolved.
     let is_home = std::fs::canonicalize(home).is_ok_and(|resolved| resolved == root);
     let spelled_root = if is_home { home } else { root };
-    if let Some(bytes) = plan_manifest(spelled_root, BridgeScope::Global, Some(&existing))? {
-        writes.push((target, bytes));
+    plan_manifest(spelled_root, BridgeScope::Global, Some(&existing)).map(Some)
+}
+
+/// The conflicts in the tracked Antigravity manifest of one installation, read
+/// without changing it. `guidance` is the selection [`refresh`] was given.
+pub(super) fn bridge_warnings(
+    managed: &ManagedInstallation,
+    guidance: InitAgent,
+    is_global: bool,
+    home: &Path,
+) -> Result<Vec<String>, InitError> {
+    let (root, known) = (&managed.root, &managed.guidance);
+    if is_global {
+        let plan = plan_tracked_global_manifest(root, home, known)?;
+        return Ok(plan.map(|plan| plan.warnings).unwrap_or_default());
     }
-    Ok(())
+    rules::tracked_bridge_warnings(root, guidance, known)
 }
 
 fn plan_guidance(
@@ -283,6 +310,9 @@ fn write_batch_with(
     let targets: Vec<&Path> = writes.iter().map(|(path, _)| path.as_path()).collect();
     preflight_targets(root, &targets)?;
     preflight_file_targets(&targets)?;
+    for (path, bytes) in &writes {
+        check_output_size(path, bytes)?;
+    }
     let mut staged = Vec::new();
     for (path, bytes) in writes {
         let existing = read_if_exists(&path)?;
@@ -521,6 +551,22 @@ mod tests {
             r#"{"theme":"dark"}"#
         );
         assert_eq!(fs::read_to_string(lsp).expect("LSP config"), owned);
+    }
+
+    #[test]
+    fn an_output_past_the_read_cap_stops_the_batch_before_any_directory() {
+        let scratch = Scratch::new("size");
+        let cap = crate::init::MAX_READ_BYTES as usize;
+        let writes = |length: usize| {
+            vec![
+                (scratch.0.join("nested/first"), b"first".to_vec()),
+                (scratch.0.join("nested/last"), vec![b'x'; length]),
+            ]
+        };
+        let refused = write_batch(&scratch.0, writes(cap + 1));
+        assert!(matches!(refused, Err(InitError::FileTooLarge { .. })));
+        assert!(!scratch.0.join("nested").exists());
+        assert_eq!(write_batch(&scratch.0, writes(cap)).expect("full size"), 2);
     }
 
     #[test]
