@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 
 mod common;
-use common::{TempRepo, update_current};
+use common::{TempRepo, bounded_output, bounded_output_with_stdin, update_current};
 
 const REGISTRY: &str = ".local/state/lgtm/pi-installations";
 const EXTENSION: &str = ".pi/extensions/lgtm.ts";
@@ -44,16 +44,16 @@ fn lgtm(args: &[&str], home: &Path, cwd: &Path) -> Output {
 }
 
 fn lgtm_on(path: std::ffi::OsString, args: &[&str], home: &Path, cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .env("PATH", path)
-        .args(args)
-        .current_dir(cwd)
-        .env("HOME", home)
-        .env_remove("PI_CODING_AGENT_DIR")
-        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
-        .env_remove("LGTM_HOOK_BINARY")
-        .output()
-        .expect("lgtm runs")
+    bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .env("PATH", path)
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
+            .env_remove("LGTM_HOOK_BINARY"),
+    )
 }
 
 fn succeed(args: &[&str], home: &Path, cwd: &Path) -> String {
@@ -626,4 +626,281 @@ fn already_current_update_gives_the_same_managed_files_as_refresh() {
         updated.repo.read_json(SETTINGS)["theme"],
         Value::from("dark")
     );
+}
+
+const BRIDGE: &str = ".agents/rules.json";
+
+/// A registered default project with a nested directory.
+fn combined() -> Fixture {
+    let fixture = Fixture {
+        home: TempRepo::new(),
+        repo: TempRepo::new(),
+    };
+    let args = ["init", "--accept-guesses"];
+    succeed(&args, fixture.home.path(), fixture.repo.path());
+    fs::create_dir_all(fixture.repo.path().join(NESTED)).expect("nested directory");
+    fixture
+}
+
+/// Outdate the Pi files and the guidance that only a default record covers.
+fn make_combined_stale(repo: &TempRepo) {
+    make_stale(repo);
+    repo.write(
+        BRIDGE,
+        r#"{"entries":[{"path":"docs"},{"path":".claude/rules"}]}"#,
+    );
+    let block = repo
+        .read("AGENTS.md")
+        .replace("# Engineering Standards", "# Old Managed Standards");
+    repo.write("AGENTS.md", &format!("Owner prefix\n{block}"));
+}
+
+#[track_caller]
+fn assert_combined_is_current(repo: &TempRepo, context: &str) {
+    assert_eq!(
+        repo.read_json(BRIDGE),
+        json!({"entries": [
+            {"path": "docs"},
+            {"path": ".claude/rules", "exclude": ["standards.md"]},
+            {"path": ".claude/rules/patterns"},
+        ]}),
+        "{context}"
+    );
+    let agents = repo.read("AGENTS.md");
+    assert!(agents.starts_with("Owner prefix\n"), "{context}");
+    assert!(!agents.contains("# Old Managed Standards"), "{context}");
+}
+
+/// The project's only record, which must be a Pi record.
+#[track_caller]
+fn only_record(fixture: &Fixture) -> Value {
+    let records: Vec<PathBuf> = fs::read_dir(fixture.home.path().join(REGISTRY))
+        .expect("registry")
+        .map(|entry| entry.expect("record").path())
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let text = fs::read_to_string(&records[0]).expect("record");
+    let record: Value = serde_json::from_str(&text).expect("record JSON");
+    assert_eq!(record["managed"]["agent"], "pi");
+    record
+}
+
+fn is_bridge_enrolled(fixture: &Fixture) -> bool {
+    let root = fs::canonicalize(fixture.repo.path()).expect("project root");
+    only_record(fixture)["managed"]["guidance"]
+        .as_array()
+        .expect("guidance")
+        .contains(&json!(root.join(BRIDGE)))
+}
+
+#[test]
+fn a_default_project_refreshes_alike_from_its_root_a_nested_directory_and_outside() {
+    let fixtures = [combined(), combined(), combined()];
+    let locations = [
+        fixtures[0].repo.path().to_path_buf(),
+        fixtures[1].repo.path().join(NESTED),
+        fixtures[2].home.path().to_path_buf(),
+    ];
+    for (fixture, cwd) in fixtures.iter().zip(&locations) {
+        let context = cwd.display().to_string();
+        let registered = only_record(fixture);
+        make_combined_stale(&fixture.repo);
+
+        refresh(&fixture.home, cwd);
+
+        assert_combined_is_current(&fixture.repo, &context);
+        assert!(is_bridge_enrolled(fixture), "{context}");
+        assert_eq!(only_record(fixture), registered, "{context}");
+        assert_eq!(
+            managed_bytes(&fixture.repo),
+            managed_bytes(&fixtures[0].repo),
+            "{context}"
+        );
+        let before = [&fixture.repo, &fixture.home].map(|root| snapshot(root.path()));
+        refresh(&fixture.home, cwd);
+        let after = [&fixture.repo, &fixture.home].map(|root| snapshot(root.path()));
+        assert!(after == before, "{context}: second refresh changed a file");
+    }
+}
+
+/// Start a verified Pi session, which registers the project's extension again.
+fn start_pi_session(fixture: &Fixture) {
+    let extension = fixture.repo.read(EXTENSION);
+    let constant = |name: &str| -> String {
+        let prefix = format!("const {name} = ");
+        let line = extension
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix));
+        let literal = line.and_then(|value| value.strip_suffix(';'));
+        serde_json::from_str(literal.expect("constant")).expect("string constant")
+    };
+    let marker = json!({
+        "id": "leaf",
+        "customType": "lgtm-runtime",
+        "data": {
+            "nonce": "nonce",
+            "extensionDigest": constant("TEMPLATE_DIGEST"),
+            "binaryDigest": constant("BINARY_DIGEST"),
+            "scope": "project",
+            "sessionId": "session"
+        }
+    });
+    fixture.home.write("session.jsonl", &format!("{marker}\n"));
+    let payload = json!({
+        "type": "session_start",
+        "scope": "project",
+        "trusted": true,
+        "toolContractsVerified": true,
+        "piVersion": lgtm::pi_state::PI_VERSION,
+        "sessionFile": fixture.home.path().join("session.jsonl"),
+        "sessionEntryId": "leaf",
+        "runtimeNonce": "nonce",
+        "binaryDigest": constant("BINARY_DIGEST"),
+        "runtimeMarkerPosition": 0,
+        "sessionId": "session"
+    });
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lgtm"));
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("PI_") || text.starts_with("LGTM_PI_NONCE_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .args(["hook", "session-start", "--adapter", "pi"])
+        .current_dir(fixture.repo.path())
+        .env("HOME", fixture.home.path());
+    let output = bounded_output_with_stdin(&mut command, payload.to_string().as_bytes());
+    assert!(output.status.success(), "session start failed: {output:?}");
+}
+
+#[test]
+fn a_verified_pi_session_keeps_the_scope_of_a_default_project() {
+    let fixture = combined();
+    let registered = only_record(&fixture);
+
+    start_pi_session(&fixture);
+
+    assert_eq!(only_record(&fixture), registered);
+    assert!(is_bridge_enrolled(&fixture));
+    make_combined_stale(&fixture.repo);
+    refresh(&fixture.home, fixture.repo.path());
+    assert_combined_is_current(&fixture.repo, "after a session");
+
+    // The hook does register: without a record it writes one, for Pi alone.
+    forget_registrations(&fixture.home);
+    start_pi_session(&fixture);
+    assert!(!is_bridge_enrolled(&fixture));
+}
+
+#[test]
+fn adopting_an_untracked_project_leaves_a_foreign_bridge_alone() {
+    for foreign in [r#"{"entries":[{"path":".claude/rules"}]}"#, "{ malformed"] {
+        for nested in ["", NESTED] {
+            let fixture = unregistered();
+            make_stale(&fixture.repo);
+            fixture.repo.write(BRIDGE, foreign);
+
+            let output = refresh(&fixture.home, &fixture.repo.path().join(nested));
+
+            assert!(output.contains("1 refreshed"), "{output}");
+            assert!(!is_bridge_enrolled(&fixture), "{foreign}");
+            for cwd in [fixture.repo.path(), fixture.home.path()] {
+                refresh(&fixture.home, cwd);
+                assert_eq!(fixture.repo.read(BRIDGE), foreign);
+                assert!(!is_bridge_enrolled(&fixture), "{foreign}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_invalid_tracked_bridge_leaves_the_current_project_untouched() {
+    for (contents, reason) in [
+        ("{ malformed", "malformed"),
+        (r#"{"entries":{}}"#, "field=entries "),
+    ] {
+        let fixture = combined();
+        make_combined_stale(&fixture.repo);
+        fixture.repo.write(BRIDGE, contents);
+        let before = [&fixture.repo, &fixture.home].map(|root| snapshot(root.path()));
+
+        let output = lgtm(&["refresh"], fixture.home.path(), fixture.repo.path());
+
+        assert!(!output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(BRIDGE) && stderr.contains(reason),
+            "{stderr}"
+        );
+        let after = [&fixture.repo, &fixture.home].map(|root| snapshot(root.path()));
+        assert!(after == before, "{reason}: a file changed");
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn update_refreshes_a_default_project_as_refresh_does() {
+    let [inside, outside] = [combined(), combined()];
+    let locations = [
+        inside.repo.path().join(NESTED),
+        outside.home.path().to_path_buf(),
+    ];
+    for (fixture, cwd) in [&inside, &outside].into_iter().zip(&locations) {
+        let context = cwd.display().to_string();
+        make_combined_stale(&fixture.repo);
+
+        update_current(fixture.home.path(), cwd);
+
+        assert_combined_is_current(&fixture.repo, &context);
+        assert!(is_bridge_enrolled(fixture), "{context}");
+        fs::remove_file(fixture.repo.path().join(BRIDGE)).expect("opt out");
+        update_current(fixture.home.path(), cwd);
+        assert!(!fixture.repo.exists(BRIDGE), "{context}: restored");
+    }
+}
+
+#[test]
+fn refresh_reports_a_conflicting_standards_route_from_inside_and_outside_the_project() {
+    const BRIDGE: &str = ".agents/rules.json";
+    for (entry, named) in [
+        (json!({"path": ".claude/rules/standards.md"}), "entries[0]"),
+        (
+            json!({"path": ".claude/rules", "include_only": ["standards"]}),
+            "include_only",
+        ),
+    ] {
+        let fixture = Fixture {
+            home: TempRepo::new(),
+            repo: TempRepo::new(),
+        };
+        let owned = json!({"entries": [entry]}).to_string();
+        fixture.repo.write(BRIDGE, &owned);
+        let args = ["init", "--accept-guesses"];
+        succeed(&args, fixture.home.path(), fixture.repo.path());
+        // The first refresh changes the manifest, and the later ones do not.
+        fixture.repo.write(BRIDGE, &owned);
+        for cwd in [
+            fixture.repo.path(),
+            fixture.repo.path(),
+            fixture.home.path(),
+        ] {
+            let stdout = refresh(&fixture.home, cwd);
+            let warnings: Vec<_> = stdout
+                .lines()
+                .filter(|line| line.contains("standards.md twice"))
+                .collect();
+            assert_eq!(warnings.len(), 1, "{stdout}");
+            assert!(warnings[0].contains(named), "{stdout}");
+        }
+        let kept = fixture.repo.read_json(BRIDGE)["entries"][0].clone();
+        for (field, value) in entry.as_object().expect("entry") {
+            assert_eq!(&kept[field], value);
+        }
+
+        // Without the entry block, the rule directory is the only source.
+        fixture.repo.write("AGENTS.md", "# Owner\n");
+        let stdout = refresh(&fixture.home, fixture.repo.path());
+        assert!(!stdout.contains("standards.md twice"), "{stdout}");
+    }
 }

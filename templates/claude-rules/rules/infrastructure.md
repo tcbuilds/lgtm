@@ -7,6 +7,12 @@ paths:
   - "**/docker-compose*.{yml,yaml}"
   - "**/*{.,-,_}docker-compose*.{yml,yaml}"
   - "**/.github/workflows/*.{yml,yaml}"
+trigger: glob
+globs: >-
+  **/*.tf, **/*.tfvars, **/Dockerfile*, **/*.Dockerfile*, **/*.dockerfile*, **/docker-compose*.yml,
+  **/docker-compose*.yaml, **/*.docker-compose*.yml, **/*.docker-compose*.yaml,
+  **/*-docker-compose*.yml, **/*-docker-compose*.yaml, **/*_docker-compose*.yml,
+  **/*_docker-compose*.yaml, **/.github/workflows/*.yml, **/.github/workflows/*.yaml
 headings: ["Infrastructure As Code"]
 rules:
   [

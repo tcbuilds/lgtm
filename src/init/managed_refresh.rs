@@ -5,12 +5,16 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::antigravity::{BridgeScope, PlannedManifest, plan_manifest};
+use super::config::SettingsOwner;
 use super::fs::{
     BatchWrite, Commit, Mode, commit_batch, commit_write, create_dir_all, preflight_file_targets,
     preflight_targets,
 };
+use super::pi_installations::ManagedInstallation;
 use super::{
-    InitAgent, InitError, codex, config, global, pi_config, read_if_exists, rules, settings,
+    InitAgent, InitError, check_output_size, codex, config, global, pi_config, read_if_exists,
+    rules, settings,
 };
 
 pub(super) fn guidance_paths(root: &Path, agent: InitAgent, is_global: bool) -> Vec<PathBuf> {
@@ -34,65 +38,62 @@ pub(super) enum AbsentPiSettings {
 /// One registered or adopted installation to refresh.
 pub(super) struct Request<'a> {
     pub(super) root: &'a Path,
+    /// Whose hooks, settings, and extension LGTM manages here.
     pub(super) agent: InitAgent,
+    /// Which guidance is installed; wider than `agent` for a default init.
+    pub(super) guidance: InitAgent,
     pub(super) is_global: bool,
     pub(super) rules_only: bool,
     pub(super) known_guidance: &'a [PathBuf],
     pub(super) codex_digest: Option<&'a str>,
     pub(super) home: &'a Path,
-    pub(super) absent_pi_settings: AbsentPiSettings,
+    /// `None` leaves the Pi settings alone: LGTM does not own the extension
+    /// they configure.
+    pub(super) pi_settings: Option<AbsentPiSettings>,
 }
 
 pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
     let &Request {
         root,
         agent,
+        guidance,
         is_global,
         rules_only,
         known_guidance,
         codex_digest,
         home,
-        absent_pi_settings,
+        pi_settings,
     } = request;
     let mut writes = Vec::new();
-    let guidance_agent = if is_global { InitAgent::Claude } else { agent };
-    plan_guidance(root, guidance_agent, known_guidance, &mut writes)?;
+    let guidance = if is_global {
+        InitAgent::Claude
+    } else {
+        guidance
+    };
+    plan_guidance(root, guidance, known_guidance, &mut writes)?;
     if agent == InitAgent::Codex && !is_global {
         plan_codex_guidance(root, codex_digest, &mut writes)?;
     }
     if is_global {
         plan_global_guidance(root, known_guidance, &mut writes)?;
+        plan_global_bridge(root, home, known_guidance, &mut writes)?;
     }
     if !rules_only {
-        if is_global || agent == InitAgent::Claude {
-            plan_hooks(
-                &root.join(".claude/settings.json"),
-                InitAgent::Claude,
-                &mut writes,
-            )?;
+        if guidance.includes_claude_hooks() {
+            plan_claude_hooks(&root.join(".claude/settings.json"), &mut writes)?;
         }
         if is_global || agent == InitAgent::Codex {
-            plan_hooks(
-                &root.join(".codex/hooks.json"),
-                InitAgent::Codex,
-                &mut writes,
-            )?;
+            plan_codex_hooks(&root.join(".codex/hooks.json"), &mut writes)?;
         }
         if !is_global && agent == InitAgent::Codex {
             plan_execpolicy(root, &mut writes)?;
         }
-        if is_global && root.join(".pi/agent/extensions/lgtm.ts").is_file() {
-            let path = root.join(".pi/agent/settings.json");
-            let first_migration = !known_guidance.contains(&root.join(".pi/agent/AGENTS.md"));
-            if (path.exists() || first_migration)
-                && let Some(bytes) =
-                    pi_config::render_codemode_settings(pi_config::validate_settings(&path)?)
-            {
-                writes.push((path, bytes));
+        match pi_settings {
+            Some(_) if is_global => {
+                plan_global_pi_settings(root, known_guidance, &mut writes)?;
             }
-        }
-        if !is_global && agent == InitAgent::Pi && root.join(".pi/extensions/lgtm.ts").is_file() {
-            plan_pi_settings(root, home, absent_pi_settings, &mut writes)?;
+            Some(absent) => plan_pi_settings(root, home, absent, &mut writes)?,
+            None => {}
         }
     }
     write_batch(root, writes)
@@ -120,14 +121,64 @@ fn plan_global_guidance(
     Ok(())
 }
 
+/// Refresh a tracked personal Antigravity manifest that still exists. Deleting
+/// it is an opt-out, and one LGTM never enrolled belongs to its owner.
+fn plan_global_bridge(
+    root: &Path,
+    home: &Path,
+    known: &[PathBuf],
+    writes: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), InitError> {
+    let plan = plan_tracked_global_manifest(root, home, known)?;
+    if let Some(bytes) = plan.and_then(|plan| plan.bytes) {
+        writes.push((BridgeScope::Global.target(root), bytes));
+    }
+    Ok(())
+}
+
+fn plan_tracked_global_manifest(
+    root: &Path,
+    home: &Path,
+    known: &[PathBuf],
+) -> Result<Option<PlannedManifest>, InitError> {
+    let target = BridgeScope::Global.target(root);
+    if !known.contains(&target) {
+        return Ok(None);
+    }
+    preflight_targets(root, &[&target])?;
+    preflight_file_targets(&[&target])?;
+    let Some(existing) = read_if_exists(&target)? else {
+        return Ok(None);
+    };
+    // Entries may spell HOME as the owner does; the registry stores it resolved.
+    let is_home = std::fs::canonicalize(home).is_ok_and(|resolved| resolved == root);
+    let spelled_root = if is_home { home } else { root };
+    plan_manifest(spelled_root, BridgeScope::Global, Some(&existing)).map(Some)
+}
+
+/// The conflicts in the tracked Antigravity manifest of one installation, read
+/// without changing it. `guidance` is the selection [`refresh`] was given.
+pub(super) fn bridge_warnings(
+    managed: &ManagedInstallation,
+    guidance: InitAgent,
+    is_global: bool,
+    home: &Path,
+) -> Result<Vec<String>, InitError> {
+    let (root, known) = (&managed.root, &managed.guidance);
+    if is_global {
+        let plan = plan_tracked_global_manifest(root, home, known)?;
+        return Ok(plan.map(|plan| plan.warnings).unwrap_or_default());
+    }
+    rules::tracked_bridge_warnings(root, guidance, known)
+}
+
 fn plan_guidance(
     root: &Path,
     agent: InitAgent,
     known: &[PathBuf],
     writes: &mut Vec<(PathBuf, Vec<u8>)>,
 ) -> Result<(), InitError> {
-    let (planned, _) = rules::plan(root, agent)?;
-    for write in planned {
+    for write in rules::plan_refresh(root, agent, known)? {
         let existing = read_if_exists(&write.path)?;
         if write.path.starts_with(root.join(".claude/rules"))
             && !root.join(".claude/rules").is_dir()
@@ -135,16 +186,6 @@ fn plan_guidance(
             continue;
         }
         if existing.is_none() && (known.is_empty() || known.contains(&write.path)) {
-            continue;
-        }
-        // Removing the owned marker is an explicit opt-out, not an invitation
-        // for the updater to insert it again.
-        if agent == InitAgent::Pi
-            && write.path == root.join("AGENTS.md")
-            && existing
-                .as_deref()
-                .is_none_or(|text| !text.contains("<!-- lgtm-pi-guidance:start -->"))
-        {
             continue;
         }
         if let Some(backup) = write.backup {
@@ -174,27 +215,28 @@ fn plan_codex_guidance(
     Ok(())
 }
 
-fn plan_hooks(
-    path: &Path,
-    agent: InitAgent,
-    writes: &mut Vec<(PathBuf, Vec<u8>)>,
-) -> Result<(), InitError> {
-    if read_if_exists(path)?.is_none() {
-        return Ok(());
+fn plan_claude_hooks(path: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), InitError> {
+    let rendered = config::plan_open_settings(path, SettingsOwner::Claude, |existing, _| {
+        let Some(original) = config::validate_claude_settings(path, existing)? else {
+            return Ok(None);
+        };
+        let updated = settings::refresh_existing_hooks(&original);
+        if updated == original {
+            return Ok(None);
+        }
+        render_json(path, updated).map(Some)
+    })?;
+    if let Some(bytes) = rendered {
+        writes.push((path.to_path_buf(), bytes));
     }
-    let validated = if agent == InitAgent::Claude {
-        config::validate_claude_settings(path)?
-    } else {
-        config::validate_settings(path)?
-    };
-    let Some(original) = validated else {
+    Ok(())
+}
+
+fn plan_codex_hooks(path: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), InitError> {
+    let Some(original) = config::validate_settings(path)? else {
         return Ok(());
     };
-    let updated = if agent == InitAgent::Claude {
-        settings::refresh_existing_hooks(&original)
-    } else {
-        codex::refresh_existing_hooks(&original)
-    };
+    let updated = codex::refresh_existing_hooks(&original);
     if updated != original {
         writes.push((path.to_path_buf(), render_json(path, updated)?));
     }
@@ -218,6 +260,21 @@ fn plan_execpolicy(root: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<
     Ok(())
 }
 
+fn plan_global_pi_settings(
+    root: &Path,
+    known: &[PathBuf],
+    writes: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), InitError> {
+    let path = root.join(".pi/agent/settings.json");
+    let first_migration = !known.contains(&root.join(".pi/agent/AGENTS.md"));
+    if (path.exists() || first_migration)
+        && let Some(bytes) = pi_config::plan_codemode_settings(&path)?
+    {
+        writes.push((path, bytes));
+    }
+    Ok(())
+}
+
 fn plan_pi_settings(
     root: &Path,
     home: &Path,
@@ -233,13 +290,12 @@ fn plan_pi_settings(
         preflight_file_targets(&[&settings, &lsp])?;
     }
     if (create || read_if_exists(&settings)?.is_some())
-        && let Some(bytes) =
-            pi_config::render_settings(pi_config::validate_settings(&settings)?, root, Some(home))
+        && let Some(bytes) = pi_config::plan_settings(&settings, root, Some(home))?
     {
         writes.push((settings, bytes));
     }
     if (create || read_if_exists(&lsp)?.is_some())
-        && let Some(bytes) = pi_config::render_lsp(pi_config::validate_lsp(&lsp)?)
+        && let Some(bytes) = pi_config::plan_lsp(&lsp)?
     {
         writes.push((lsp, bytes));
     }
@@ -258,6 +314,9 @@ fn write_batch_with(
     let targets: Vec<&Path> = writes.iter().map(|(path, _)| path.as_path()).collect();
     preflight_targets(root, &targets)?;
     preflight_file_targets(&targets)?;
+    for (path, bytes) in &writes {
+        check_output_size(path, bytes)?;
+    }
     let mut staged = Vec::new();
     for (path, bytes) in writes {
         let existing = read_if_exists(&path)?;
@@ -267,8 +326,8 @@ fn write_batch_with(
         if let Some(parent) = path.parent() {
             create_dir_all(parent)?;
         }
-        // These two are ordinary project files, not owner-only state.
-        let mode = if [".pi/settings.json", ".pi/pi-lsp.json"]
+        // These are ordinary project files, not owner-only state.
+        let mode = if [".pi/settings.json", ".pi/pi-lsp.json", ".agents/rules.json"]
             .iter()
             .any(|relative| path == root.join(relative))
         {
@@ -343,6 +402,106 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
     }
 
+    /// Refresh a global installation that has one stale managed rule.
+    fn refresh_global(scratch: &Scratch, known: &[PathBuf]) -> Result<usize, InitError> {
+        let rules = scratch.0.join(".claude/rules");
+        fs::create_dir_all(&rules).expect("rules directory");
+        fs::write(rules.join("rust.md"), "stale").expect("stale rule");
+        refresh(&Request {
+            root: &scratch.0,
+            agent: InitAgent::Pi,
+            guidance: InitAgent::Pi,
+            is_global: true,
+            rules_only: false,
+            known_guidance: known,
+            codex_digest: None,
+            home: &scratch.0,
+            pi_settings: None,
+        })
+    }
+
+    fn known_guidance(scratch: &Scratch, bridge: Option<PathBuf>) -> Vec<PathBuf> {
+        let mut known = guidance_paths(&scratch.0, InitAgent::Pi, true);
+        known.extend(bridge);
+        known
+    }
+
+    const BRIDGE: &str = ".gemini/config/rules.json";
+
+    #[test]
+    fn global_refresh_merges_only_a_tracked_manifest_that_still_exists() {
+        for (name, tracked, contents, is_merged) in [
+            ("tracked", true, Some(r#"{"owner":1}"#), true),
+            ("untracked", false, Some(r#"{"owner":1}"#), false),
+            ("deleted", true, None, false),
+        ] {
+            let scratch = Scratch::new(name);
+            let bridge = scratch.0.join(BRIDGE);
+            if let Some(contents) = contents {
+                fs::create_dir_all(scratch.0.join(".gemini/config")).expect("directory");
+                fs::write(&bridge, contents).expect("manifest");
+            }
+            let known = known_guidance(&scratch, tracked.then(|| bridge.clone()));
+
+            refresh_global(&scratch, &known).expect("refresh");
+
+            assert_ne!(
+                scratch.read(".claude/rules/rust.md").as_deref(),
+                Some("stale")
+            );
+            let after = scratch.read(BRIDGE);
+            if !is_merged {
+                assert_eq!(after.as_deref(), contents, "{name}");
+                continue;
+            }
+            let merged: Value = serde_json::from_str(&after.expect("kept")).expect("JSON");
+            assert_eq!(merged["owner"], 1);
+            assert_eq!(merged["entries"].as_array().map(Vec::len), Some(2));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let metadata = fs::metadata(&bridge).expect("metadata");
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unusable_tracked_manifest_stops_every_global_write() {
+        let oversized = " ".repeat(crate::init::MAX_READ_BYTES as usize + 1);
+        for (name, contents) in [("invalid", "{"), ("oversized", oversized.as_str())] {
+            let scratch = Scratch::new(name);
+            let bridge = scratch.0.join(BRIDGE);
+            fs::create_dir_all(scratch.0.join(".gemini/config")).expect("directory");
+            fs::write(&bridge, contents).expect("manifest");
+            let known = known_guidance(&scratch, Some(bridge));
+            refresh_global(&scratch, &known).expect_err(name);
+            assert_eq!(
+                scratch.read(".claude/rules/rust.md").as_deref(),
+                Some("stale")
+            );
+            assert_eq!(scratch.read(BRIDGE).as_deref(), Some(contents));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_tracked_manifest_stops_every_global_write() {
+        let scratch = Scratch::new("linked");
+        let bridge = scratch.0.join(BRIDGE);
+        fs::create_dir_all(scratch.0.join(".gemini/config")).expect("directory");
+        fs::write(scratch.0.join("owner.json"), "{}").expect("owner file");
+        std::os::unix::fs::symlink(scratch.0.join("owner.json"), &bridge).expect("link");
+        let known = known_guidance(&scratch, Some(bridge));
+        let error = refresh_global(&scratch, &known).expect_err("linked manifest");
+        assert!(matches!(error, InitError::SymlinkTarget { .. }), "{error}");
+        assert_eq!(
+            scratch.read(".claude/rules/rust.md").as_deref(),
+            Some("stale")
+        );
+        assert_eq!(scratch.read("owner.json").as_deref(), Some("{}"));
+    }
+
     #[test]
     fn a_failed_commit_restores_replaced_files_and_removes_created_ones() {
         let scratch = Scratch::new("restore");
@@ -396,6 +555,22 @@ mod tests {
             r#"{"theme":"dark"}"#
         );
         assert_eq!(fs::read_to_string(lsp).expect("LSP config"), owned);
+    }
+
+    #[test]
+    fn an_output_past_the_read_cap_stops_the_batch_before_any_directory() {
+        let scratch = Scratch::new("size");
+        let cap = crate::init::MAX_READ_BYTES as usize;
+        let writes = |length: usize| {
+            vec![
+                (scratch.0.join("nested/first"), b"first".to_vec()),
+                (scratch.0.join("nested/last"), vec![b'x'; length]),
+            ]
+        };
+        let refused = write_batch(&scratch.0, writes(cap + 1));
+        assert!(matches!(refused, Err(InitError::FileTooLarge { .. })));
+        assert!(!scratch.0.join("nested").exists());
+        assert_eq!(write_batch(&scratch.0, writes(cap)).expect("full size"), 2);
     }
 
     #[test]

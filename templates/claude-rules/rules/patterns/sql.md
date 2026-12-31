@@ -4,6 +4,9 @@ paths:
   - "**/*.sql"
   - "**/migrations/**"
   - "**/*.py"
+trigger: glob
+globs: >-
+  **/*.sql, **/migrations/**, **/*.py
 rules:
   [
     {

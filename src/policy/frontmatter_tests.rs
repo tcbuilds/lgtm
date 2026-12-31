@@ -21,6 +21,8 @@ fn duplicate_frontmatter_ids_have_both_paths() {
     let document = serde_json::to_string(&RuleFrontmatter {
         description: "Duplicate ID fixture.".to_string(),
         paths: Vec::new(),
+        trigger: None,
+        globs: None,
         headings: Vec::new(),
         rules: vec![rule],
     })

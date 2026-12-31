@@ -138,31 +138,41 @@ fn limits_worker(worker: &Value) -> bool {
 // nested directories, and environment-supplied directories are not inspected.
 fn custom_worker_may_exist(root: &Path, home: &Path) -> bool {
     [
-        root.join(".pi/agents"),
-        root.join(".agents"),
-        home.join(".pi/agent/agents"),
-        home.join(".agents"),
+        (root.join(".pi/agents"), false),
+        (root.join(".agents"), true),
+        (home.join(".pi/agent/agents"), false),
+        (home.join(".agents"), false),
     ]
     .iter()
-    .any(|directory| directory_may_hold_worker(directory))
+    .any(|(directory, ignore_bridge)| directory_may_hold_worker(directory, *ignore_bridge))
 }
 
 // A missing directory is normal. One that cannot be fully inspected may hold a
-// worker, so the answer is then yes.
-fn directory_may_hold_worker(directory: &Path) -> bool {
+// worker, so the answer is then yes. `ignore_bridge` leaves out the regular
+// `rules.json` that LGTM installs in the project's `.agents`: it cannot define a
+// worker, and must not take a place from the owner's files.
+fn directory_may_hold_worker(directory: &Path, ignore_bridge: bool) -> bool {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
             return !matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
         }
     };
-    for (index, entry) in entries.enumerate() {
+    let mut inspected = 0usize;
+    for entry in entries {
         let Ok(entry) = entry else {
             return true;
         };
-        if index >= MAX_DIRECTORY_ENTRIES || file_may_define_worker(&entry.path()) {
+        if ignore_bridge
+            && entry.file_name() == "rules.json"
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        if inspected >= MAX_DIRECTORY_ENTRIES || file_may_define_worker(&entry.path()) {
             return true;
         }
+        inspected += 1;
     }
     false
 }
@@ -224,4 +234,62 @@ fn frontmatter_may_name_worker(head: &str, truncated: bool) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(std::path::PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn agents(name: &str, owner_files: usize) -> Scratch {
+        let path = std::env::temp_dir().join(format!("lgtm-worker-{name}-{}", std::process::id()));
+        fs::create_dir(&path).expect("agent directory");
+        for index in 0..owner_files {
+            fs::write(path.join(format!("owner-{index}.txt")), "").expect("owner file");
+        }
+        Scratch(path)
+    }
+
+    #[test]
+    fn only_a_regular_manifest_in_the_project_is_free_of_the_entry_limit() {
+        let directory = agents("bridge", MAX_DIRECTORY_ENTRIES);
+        let may_hold = |ignore_bridge| directory_may_hold_worker(&directory.0, ignore_bridge);
+        assert!(!may_hold(true) && !may_hold(false), "exactly at the limit");
+
+        let manifest = directory.0.join("rules.json");
+        fs::write(&manifest, "{}").expect("manifest");
+        assert!(!may_hold(true));
+        assert!(may_hold(false), "counted in every other directory");
+
+        fs::remove_file(&manifest).expect("remove manifest");
+        fs::create_dir(&manifest).expect("directory of that name");
+        assert!(may_hold(true), "a directory is an owner entry");
+        fs::remove_dir(&manifest).expect("remove directory");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/lgtm-absent", &manifest).expect("link");
+            assert!(may_hold(true), "a link is an owner entry");
+            fs::remove_file(&manifest).expect("remove link");
+        }
+
+        fs::write(&manifest, "{}").expect("manifest");
+        fs::write(directory.0.join("one-more.txt"), "").expect("owner file");
+        assert!(may_hold(true), "one owner entry over the limit");
+    }
+
+    #[test]
+    fn an_owner_worker_beside_the_manifest_is_detected() {
+        let directory = agents("owner", 1);
+        fs::write(directory.0.join("rules.json"), "{}").expect("manifest");
+        assert!(!directory_may_hold_worker(&directory.0, true));
+        fs::write(directory.0.join("worker.md"), "").expect("owner worker");
+        assert!(directory_may_hold_worker(&directory.0, true));
+    }
 }

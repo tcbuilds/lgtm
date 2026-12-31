@@ -23,9 +23,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Register hooks and scaffold config in the current repository.
+    /// Set up LGTM policy, hooks, and guidance in the current repository.
+    ///
+    /// Without --agent this configures Claude Code, Pi, and Antigravity together:
+    /// Claude hooks, the Pi extension and settings, the shared rules in
+    /// .claude/rules/, a compact AGENTS.md entry, and .agents/rules.json.
+    /// Codex is set up only by --agent codex.
     Init {
-        /// Preview detected workspaces and planned files without writing.
+        /// Preview detected workspaces and exact planned files without writing.
         #[arg(long)]
         dry_run: bool,
         /// Convert an existing V1 config to structured V2 with a backup.
@@ -34,17 +39,22 @@ enum Command {
         /// Allow medium-confidence fallback commands during normal init.
         #[arg(long)]
         accept_guesses: bool,
-        /// Agent hook format to install (defaults to claude for project init).
+        /// Set up only this agent [default: Claude Code, Pi, and Antigravity].
         #[arg(long, value_enum)]
         agent: Option<InitAgentKind>,
-        /// Install every supported harness under $HOME instead of this repository.
+        /// Install every supported harness, including Codex, under $HOME instead of this repository.
         #[arg(
             short = 'g',
             long = "global",
             conflicts_with_all = ["migrate_config", "accept_guesses", "agent", "rules_only"]
         )]
         global: bool,
-        /// Write the standards (.claude/rules/ for claude, AGENTS.md for codex) and register no hooks.
+        /// Write only the selected agent's guidance; no hooks, settings, or .lgtm files.
+        ///
+        /// Default: .claude/rules/, a compact AGENTS.md entry, and .agents/rules.json.
+        /// claude: .claude/rules/. pi: .claude/rules/ and the AGENTS.md entry.
+        /// antigravity: .claude/rules/ and .agents/rules.json.
+        /// codex: every standard in AGENTS.md.
         #[arg(long, conflicts_with_all = ["dry_run", "migrate_config", "accept_guesses"])]
         rules_only: bool,
     },
@@ -140,9 +150,14 @@ enum AgentKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum InitAgentKind {
+    /// Hooks in .claude/settings.json and rules in .claude/rules/
     Claude,
+    /// Hooks in .codex/hooks.json and every standard in AGENTS.md
     Codex,
+    /// Extension and settings in .pi/, .claude/rules/, and an AGENTS.md entry
     Pi,
+    /// Guidance only: .claude/rules/ through .agents/rules.json, without hooks
+    Antigravity,
 }
 
 #[derive(Debug, Subcommand)]
@@ -301,7 +316,7 @@ fn run(command: Command) -> ExitCode {
                 eprintln!("init failed: global Jev auto ({error})");
                 return ExitCode::FAILURE;
             }
-            let agent = agent.unwrap_or(InitAgentKind::Claude);
+            let agent = init_agent(agent);
             let result = if global {
                 run_init_global(dry_run)
             } else if rules_only {
@@ -1005,18 +1020,18 @@ fn compile_exit_code(
 /// any hooks, then prints a concise report to stdout. On failure the precise
 /// cause is written to stderr and the process exits non-zero without partially
 /// reporting success.
-fn run_init_rules_only(agent: InitAgentKind) -> ExitCode {
-    let result = match agent {
-        InitAgentKind::Claude => init::install_rules(Path::new(".")),
-        InitAgentKind::Codex => init::install_agents(Path::new(".")),
-        InitAgentKind::Pi => init::install_pi_guidance(Path::new(".")),
-    };
-    match result {
+fn run_init_rules_only(agent: init::InitAgent) -> ExitCode {
+    let root = Path::new(".");
+    // A registry that cannot take the record must stop before any guidance.
+    if let Err(error) = init::pi_installations::check_rules_registration(root, agent) {
+        eprintln!("init failed: register rules ({error})");
+        return ExitCode::FAILURE;
+    }
+    match init::install_guidance(root, agent) {
         Ok(summary) => {
-            if let Err(error) =
-                init::pi_installations::register_rules(Path::new("."), init_agent(agent))
-            {
-                eprintln!("init failed: register rules ({error})");
+            if let Err(error) = init::pi_installations::register_rules(root, agent) {
+                let error = init::InitError::after_install(error, &summary.files_changed);
+                eprintln!("init failed: {error}");
                 return ExitCode::FAILURE;
             }
             report_rules_only_summary(agent, &summary);
@@ -1031,7 +1046,8 @@ fn run_init_rules_only(agent: InitAgentKind) -> ExitCode {
 
 /// Print the rules-only report, naming the destination each agent actually reads
 /// and stating the cost of inlining every standard for Codex.
-fn report_rules_only_summary(agent: InitAgentKind, summary: &init::Installed) {
+fn report_rules_only_summary(agent: init::InitAgent, summary: &init::Installed) {
+    let (summary, shared) = split_shared_guidance(agent, summary);
     println!("lgtm rules installed");
     println!("  written: {}", summary.written.len());
     if !summary.updated.is_empty() {
@@ -1040,17 +1056,20 @@ fn report_rules_only_summary(agent: InitAgentKind, summary: &init::Installed) {
     if !summary.unchanged.is_empty() {
         println!("  unchanged: {}", summary.unchanged.len());
     }
-    let prefix = match agent {
-        InitAgentKind::Claude => ".claude/rules/",
-        InitAgentKind::Codex | InitAgentKind::Pi => "",
-    };
+    let prefix = rule_prefix(agent);
     for kept in &summary.kept {
         println!("  kept (locally edited): {prefix}{kept}");
     }
     for updated in &summary.updated {
         println!("  updated (previous LGTM template): {prefix}{updated}");
     }
-    if agent == InitAgentKind::Codex {
+    for (file, state) in shared {
+        println!("  {file}: {}", state.applied());
+    }
+    for warning in &summary.warnings {
+        println!("  note: {warning}");
+    }
+    if agent == init::InitAgent::Codex {
         println!(
             "  note: Codex has no path-scoped rules mechanism, so every standard is inlined into AGENTS.md"
         );
@@ -1059,7 +1078,7 @@ fn report_rules_only_summary(agent: InitAgentKind, summary: &init::Installed) {
             init::agents_document_lines()
         );
     }
-    if agent == InitAgentKind::Pi {
+    if agent.includes_pi() {
         println!("  note: Pi receives compact guidance only; enforcement is not installed");
         if Path::new("AGENTS.override.md").is_file() {
             println!(
@@ -1068,7 +1087,11 @@ fn report_rules_only_summary(agent: InitAgentKind, summary: &init::Installed) {
         }
     }
     println!("  note: no hooks registered; these files guide but do not enforce");
-    println!("  note: run `lgtm init` to install enforcement hooks as well");
+    if agent == init::InitAgent::Antigravity {
+        println!("  note: LGTM has no Antigravity hooks to install");
+    } else {
+        println!("  note: run `lgtm init` to install enforcement hooks as well");
+    }
 }
 
 /// Install every supported harness in the current user's home directory.
@@ -1106,9 +1129,8 @@ fn run_init(
     dry_run: bool,
     migrate_config: bool,
     accept_guesses: bool,
-    agent: InitAgentKind,
+    agent: init::InitAgent,
 ) -> ExitCode {
-    let agent = init_agent(agent);
     let result = if migrate_config {
         init::migrate_config(Path::new("."), dry_run)
     } else if dry_run {
@@ -1178,6 +1200,7 @@ fn report_init_summary(
 
 /// Report rule-file changes alongside the normal init summary.
 fn report_rule_files(agent: init::InitAgent, summary: &init::Installed, dry_run: bool) {
+    let (summary, shared) = split_shared_guidance(agent, summary);
     let label = if dry_run { "planned" } else { "written" };
     let planned = summary.written.len() + summary.updated.len();
     println!("  rule files: {label} {planned}");
@@ -1187,16 +1210,84 @@ fn report_rule_files(agent: init::InitAgent, summary: &init::Installed, dry_run:
     if !summary.unchanged.is_empty() {
         println!("  rule files unchanged: {}", summary.unchanged.len());
     }
-    let prefix = match agent {
-        init::InitAgent::Claude => ".claude/rules/",
-        init::InitAgent::Codex | init::InitAgent::Pi => "",
-    };
+    let prefix = rule_prefix(agent);
     for kept in &summary.kept {
         println!("  rule kept (locally edited): {prefix}{kept}");
     }
     for updated in &summary.updated {
         println!("  rule updated (previous LGTM template): {prefix}{updated}");
     }
+    for (file, state) in shared {
+        let state = if dry_run {
+            state.planned()
+        } else {
+            state.applied()
+        };
+        println!("  {file}: {state}");
+    }
+}
+
+/// Where reported rule names start. Pi and Codex reports already mix them with
+/// root files, so those stay as they are.
+fn rule_prefix(agent: init::InitAgent) -> &'static str {
+    match agent {
+        init::InitAgent::ProjectDefault
+        | init::InitAgent::Claude
+        | init::InitAgent::Antigravity => ".claude/rules/",
+        init::InitAgent::Codex | init::InitAgent::Pi => "",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuidanceState {
+    New,
+    Updated,
+    Unchanged,
+}
+
+impl GuidanceState {
+    fn applied(self) -> &'static str {
+        match self {
+            Self::New => "written",
+            Self::Updated => "updated",
+            Self::Unchanged => "unchanged",
+        }
+    }
+
+    fn planned(self) -> &'static str {
+        match self {
+            Self::New => "planned (new)",
+            Self::Updated => "planned (update)",
+            Self::Unchanged => "unchanged",
+        }
+    }
+}
+
+/// Separate the entry document and the Antigravity manifest from the rule files,
+/// so that the rule counts cover only the catalog. Older selections keep their
+/// combined count.
+fn split_shared_guidance(
+    agent: init::InitAgent,
+    summary: &init::Installed,
+) -> (init::Installed, Vec<(&'static str, GuidanceState)>) {
+    let mut catalog = summary.clone();
+    let mut shared = Vec::new();
+    if !agent.includes_bridge() {
+        return (catalog, shared);
+    }
+    for file in ["AGENTS.md", ".agents/rules.json"] {
+        for (names, state) in [
+            (&mut catalog.written, GuidanceState::New),
+            (&mut catalog.updated, GuidanceState::Updated),
+            (&mut catalog.unchanged, GuidanceState::Unchanged),
+        ] {
+            if let Some(index) = names.iter().position(|name| name == file) {
+                names.remove(index);
+                shared.push((file, state));
+            }
+        }
+    }
+    (catalog, shared)
 }
 
 /// Dispatch a lifecycle-event invocation to its handler.
@@ -1537,11 +1628,13 @@ fn run_codex_hook(event: HookEvent) -> ExitCode {
     }
 }
 
-fn init_agent(agent: InitAgentKind) -> init::InitAgent {
+fn init_agent(agent: Option<InitAgentKind>) -> init::InitAgent {
     match agent {
-        InitAgentKind::Claude => init::InitAgent::Claude,
-        InitAgentKind::Codex => init::InitAgent::Codex,
-        InitAgentKind::Pi => init::InitAgent::Pi,
+        None => init::InitAgent::ProjectDefault,
+        Some(InitAgentKind::Claude) => init::InitAgent::Claude,
+        Some(InitAgentKind::Codex) => init::InitAgent::Codex,
+        Some(InitAgentKind::Pi) => init::InitAgent::Pi,
+        Some(InitAgentKind::Antigravity) => init::InitAgent::Antigravity,
     }
 }
 
@@ -1883,6 +1976,30 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn omitted_agent_selects_the_project_default_and_antigravity_has_no_hook_adapter() {
+        for (arguments, expected) in [
+            (vec!["lgtm", "init"], init::InitAgent::ProjectDefault),
+            (
+                vec!["lgtm", "init", "--agent", "antigravity"],
+                init::InitAgent::Antigravity,
+            ),
+        ] {
+            let cli = Cli::try_parse_from(arguments).expect("init should parse");
+            let Command::Init { agent, .. } = cli.command else {
+                panic!("expected init");
+            };
+            assert_eq!(init_agent(agent), expected);
+        }
+        for rejected in [
+            vec!["lgtm", "init", "--agent", "default"],
+            vec!["lgtm", "init", "--agent", "all"],
+            vec!["lgtm", "hook", "stop", "--adapter", "antigravity"],
+        ] {
+            assert!(Cli::try_parse_from(&rejected).is_err(), "{rejected:?}");
+        }
     }
 
     #[test]

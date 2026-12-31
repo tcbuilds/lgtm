@@ -2,6 +2,9 @@
 description: LGTM web UI engineering rules.
 paths:
   - "**/*.{html,htm,tsx,jsx,css,scss,sass,less}"
+trigger: glob
+globs: >-
+  **/*.html, **/*.htm, **/*.tsx, **/*.jsx, **/*.css, **/*.scss, **/*.sass, **/*.less
 headings: ["HTML, CSS, And UI Styling"]
 rules:
   [

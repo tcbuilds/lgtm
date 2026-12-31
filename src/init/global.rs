@@ -4,7 +4,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::fs::stage_private_write;
+use super::antigravity::{BridgeScope, plan_manifest_at, resolve_root};
+use super::config::SettingsOwner;
+use super::fs::Mode;
+use super::pi_installations::prepare_global_registration;
+use super::runner::{PlannedWrite, labels, select_changes, stage_and_register};
 use super::*;
 
 const MANAGED_START: &str = "<!-- lgtm-global-guidance:start -->";
@@ -18,7 +22,7 @@ pub struct GlobalInitSummary {
     pub rules: rules::Installed,
 }
 
-/// Install global Claude, Codex, and Pi configuration below `home`.
+/// Install global Claude, Codex, Pi, and Antigravity configuration below `home`.
 pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     if !home.is_absolute() {
         return Err(InitError::UnwritableTarget {
@@ -27,6 +31,13 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         });
     }
 
+    // Everything below uses this one identity; HOME as spelled only helps to
+    // recognize the owner's own manifest entries.
+    let spelled_home = home;
+    let resolved_home = resolve_root(home)?;
+    let home = resolved_home.as_path();
+    let binary = pi::hook_binary()?;
+
     let claude_settings = home.join(".claude/settings.json");
     let codex_hooks = home.join(".codex/hooks.json");
     let codex_agents = home.join(".codex/AGENTS.md");
@@ -34,16 +45,7 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     let pi_settings = home.join(".pi/agent/settings.json");
     let pi_extension = home.join(".pi/agent/extensions/lgtm.ts");
     let pi_backup = pi_extension.with_file_name("lgtm.ts.bak");
-    let binary = codex::hook_binary();
-    let claude_render =
-        render_claude_hooks(config::validate_claude_settings(&claude_settings)?, &binary);
-    let codex_render = codex::render_hooks(config::validate_settings(&codex_hooks)?);
-    let agents_render = render_agents(&codex_agents)?;
-    let pi_agents_render = render_agents(&pi_agents)?;
-    let pi_settings_render =
-        pi_config::render_codemode_settings(pi_config::validate_settings(&pi_settings)?);
-    let (guidance_plan, rules) = rules::plan(home, InitAgent::Claude)?;
-
+    let antigravity_manifest = BridgeScope::Global.target(home);
     let mut targets = vec![
         claude_settings.clone(),
         codex_hooks.clone(),
@@ -52,146 +54,98 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         pi_settings.clone(),
         pi_extension.clone(),
         pi_backup.clone(),
+        antigravity_manifest.clone(),
     ];
     targets.extend(rules::target_paths(home, InitAgent::Claude));
-    targets.extend(
-        guidance_plan
-            .iter()
-            .filter_map(|write| write.backup.as_ref().map(|backup| backup.path.clone())),
-    );
     let target_refs: Vec<&Path> = targets.iter().map(PathBuf::as_path).collect();
     preflight_targets(home, &target_refs)?;
     preflight_file_targets(&target_refs)?;
 
+    let claude_render =
+        config::plan_open_settings(&claude_settings, SettingsOwner::Claude, |existing, _| {
+            let existing = config::validate_claude_settings(&claude_settings, existing)?;
+            Ok(render_claude_hooks(existing, &codex::hook_binary()))
+        })?;
+    let codex_render = codex::render_hooks(config::validate_settings(&codex_hooks)?);
+    let agents_render = render_agents(&codex_agents)?;
+    let pi_agents_render = render_agents(&pi_agents)?;
     let pi_plan = pi::plan(
         &pi_extension,
         &pi_backup,
-        &pi::hook_binary()?,
+        &binary,
         pi::ExtensionScope::Global,
     )?;
+    let pi_settings_render = if pi_plan.preserved_collision {
+        // The owner's extension reads this file, so it is only checked.
+        pi_config::validate_settings(&pi_settings)?;
+        None
+    } else {
+        pi_config::plan_codemode_settings(&pi_settings)?
+    };
+    let antigravity_plan = plan_manifest_at(
+        spelled_home,
+        home,
+        BridgeScope::Global,
+        read_if_exists(&antigravity_manifest)?.as_deref(),
+    )?;
+    let (guidance, rules) = rules::plan(home, InitAgent::Claude)?;
 
-    let mut planned = vec![
-        PlannedGlobalWrite {
-            path: claude_settings,
-            label: ".claude/settings.json".to_string(),
-            render: claude_render,
-            private: false,
-        },
-        PlannedGlobalWrite {
-            path: codex_hooks,
-            label: ".codex/hooks.json".to_string(),
-            render: codex_render,
-            private: false,
-        },
-        PlannedGlobalWrite {
-            path: codex_agents,
-            label: ".codex/AGENTS.md".to_string(),
-            render: agents_render,
-            private: false,
-        },
-        PlannedGlobalWrite {
-            path: pi_agents,
-            label: ".pi/agent/AGENTS.md".to_string(),
-            render: pi_agents_render,
-            private: true,
-        },
-        PlannedGlobalWrite {
-            path: pi_settings,
-            label: ".pi/agent/settings.json".to_string(),
-            render: pi_settings_render,
-            private: true,
-        },
-    ];
-    if let Some(contents) = pi_plan.backup_contents.as_ref() {
-        planned.push(PlannedGlobalWrite {
-            path: pi_plan.backup.clone(),
-            label: ".pi/agent/extensions/lgtm.ts.bak".to_string(),
-            render: Some(contents.clone()),
-            private: false,
-        });
-    }
-    planned.push(PlannedGlobalWrite {
-        path: pi_plan.target.clone(),
-        label: ".pi/agent/extensions/lgtm.ts".to_string(),
-        render: pi_plan.target_contents.clone(),
-        private: false,
-    });
-    for write in &guidance_plan {
-        if let Some(backup) = write.backup.as_ref() {
-            planned.push(PlannedGlobalWrite {
-                path: backup.path.clone(),
-                label: format!(".claude/rules/{}", backup.label),
-                render: Some(backup.contents.clone()),
-                private: true,
-            });
-        }
-        planned.push(PlannedGlobalWrite {
-            path: write.path.clone(),
-            label: format!(".claude/rules/{}", write.label),
-            render: Some(write.contents.clone()),
-            private: false,
-        });
-    }
-
-    let files_written: Vec<String> = planned
-        .iter()
-        .filter(|write| write.render.is_some())
-        .map(|write| write.label.clone())
-        .collect();
+    let mut planned: Vec<PlannedWrite> = [
+        (claude_settings, claude_render, Mode::Project),
+        (codex_hooks, codex_render, Mode::Project),
+        (codex_agents, agents_render, Mode::Project),
+        (pi_agents, pi_agents_render, Mode::Private),
+        (pi_settings, pi_settings_render, Mode::Private),
+        (pi_plan.backup, pi_plan.backup_contents, Mode::Project),
+        (pi_plan.target, pi_plan.target_contents, Mode::Project),
+        (antigravity_manifest, antigravity_plan.bytes, Mode::Private),
+    ]
+    .into_iter()
+    .map(|(path, render, mode)| PlannedWrite::new(home, path, render, mode))
+    .collect();
+    planned.extend(rules::into_planned_writes(home, guidance));
+    let changes = select_changes(home, planned)?;
     let mut notes = vec![
         "global install targets $HOME; no repository .lgtm config was written".to_string(),
-        "Pi global extension handles initialized repositories, including nested cwd launches"
-            .to_string(),
         "Codex global hooks require review in `/hooks` after changes".to_string(),
+        "Antigravity gets path-scoped rules only from .gemini/config/rules.json, not an always-on entry"
+            .to_string(),
     ];
+    if !pi_plan.preserved_collision {
+        notes.push(
+            "Pi global extension handles initialized repositories, including nested cwd launches"
+                .to_string(),
+        );
+    }
     if home.join(".codex/AGENTS.override.md").is_file() {
         notes.push(
             "Codex AGENTS.override.md is active; it hides .codex/AGENTS.md until removed"
                 .to_string(),
         );
     }
+    notes.extend(antigravity_plan.warnings);
     if pi_plan.preserved_collision {
         notes.push(
             "preserved existing .pi/agent/extensions/lgtm.ts; Pi enforcement is not installed globally"
                 .to_string(),
         );
     }
+    // The record a real run would write must pass the same checks here.
+    let registration = prepare_global_registration(home, &binary)?;
     if dry_run {
         notes.insert(0, "dry-run: no files changed".to_string());
+        notes.push(
+            "a real run also registers these files for lgtm update and maintains personal extensions; the planned files above do not include that"
+                .to_string(),
+        );
         return Ok(GlobalInitSummary {
-            files_written,
+            files_written: labels(&changes),
             notes,
             rules,
         });
     }
 
-    for write in &planned {
-        if write.render.is_some()
-            && let Some(parent) = write.path.parent()
-        {
-            create_dir_all(parent)?;
-        }
-    }
-    let mut staged = Vec::new();
-    for write in planned {
-        if let Some(bytes) = write.render {
-            let handle = if write.private {
-                stage_private_write(&write.path, &bytes)?
-            } else {
-                stage_write(&write.path, &bytes)?
-            };
-            staged.push((handle, write.label));
-        }
-    }
-    for (handle, _) in staged {
-        commit_write(handle)?;
-    }
-    super::pi_installations::register(
-        home,
-        &pi_extension,
-        &pi::hook_binary()?,
-        pi::ExtensionScope::Global,
-    )?;
+    let files_written = stage_and_register(changes, registration)?;
     notes.push(
         "LGTM-managed global files registered for automatic refresh by lgtm update".to_string(),
     );
@@ -201,13 +155,6 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         notes,
         rules,
     })
-}
-
-struct PlannedGlobalWrite {
-    path: PathBuf,
-    label: String,
-    render: Option<Vec<u8>>,
-    private: bool,
 }
 
 fn render_claude_hooks(validated: config::ValidatedSettings, binary: &str) -> Option<Vec<u8>> {

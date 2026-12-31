@@ -3,6 +3,11 @@ description: Android and Material guidance for mobile app UI.
 paths:
   - "**/android/**/*.{kt,java,xml,js,jsx,ts,tsx,dart}"
   - "**/*.android.{js,jsx,ts,tsx}"
+trigger: glob
+globs: >-
+  **/android/**/*.kt, **/android/**/*.java, **/android/**/*.xml, **/android/**/*.js,
+  **/android/**/*.jsx, **/android/**/*.ts, **/android/**/*.tsx, **/android/**/*.dart,
+  **/*.android.js, **/*.android.jsx, **/*.android.ts, **/*.android.tsx
 ---
 
 # Android UI

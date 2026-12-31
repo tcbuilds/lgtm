@@ -2,6 +2,9 @@
 description: LGTM security rules.
 paths:
   - "**/*"
+trigger: glob
+globs: >-
+  **/*
 headings: ["Non-Negotiable Rules", "Security Standards"]
 rules:
   [

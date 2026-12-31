@@ -33,14 +33,38 @@ cargo install --git https://github.com/tcbuilds/lgtm
 
 ## Initialize a Project
 
-From the Python repository you want to protect:
+From the repository you want to set up:
 
 ```bash
 lgtm init
 lgtm doctor
 ```
 
-`lgtm init` adds the project configuration and Claude Code hooks without replacing existing settings. It also merges the official LSP plugin enablement and protected-file permission entries into `.claude/settings.json`; explicit user plugin disablement and unrelated permission rules remain unchanged. `lgtm doctor` shows any optional checking tools you still need to install, including `gitleaks`, `ruff`, and `semgrep`. It also scans the repository's bounded workspace tree and reports advisory, repository-relevant language servers (such as `rust-analyzer`, `gopls`, or `clangd`). These recommendations never run a server or install anything; missing servers do not affect the doctor's successful exit. Doctor also reports whether the commands Pi relies on and each server in `.pi/pi-lsp.json` can be found; it cannot verify what a running session is able to call. JVM projects receive a coarse Java/JVM recommendation and may need a separate Kotlin language server.
+One `lgtm init` sets up Claude Code, Pi, and Google Antigravity together:
+
+| Path | Purpose |
+| --- | --- |
+| `.lgtm/`, `.gitignore` | Project configuration, and an ignore rule for local evidence |
+| `.claude/rules/` | The one rule catalog that all three agents share: 34 files, eight of them in `patterns/` |
+| `.claude/settings.json` | Claude Code hooks |
+| `.pi/` | The Pi extension, package settings, and language-server routes |
+| `AGENTS.md` | A compact LGTM block; your own text stays |
+| `.agents/rules.json` | Points Antigravity at `.claude/rules/` |
+
+**This default is newer than v0.17.0.** In v0.17.0 and earlier, `lgtm init` sets
+up Claude Code only, and `--agent antigravity` does not exist.
+
+Init checks every selected file before it writes. Malformed JSON, a symlinked
+destination, or a file over the size limit stops it with no project changes. The
+files are then written as one batch, and a failed write restores the files already
+replaced. This does not protect against a crash or power loss in the middle.
+Running init again changes nothing when everything is current.
+
+Existing settings are kept. In `.claude/settings.json`, init also merges the
+official LSP plugin enablement and protected-file permission entries; explicit
+user plugin disablement and unrelated permission rules remain unchanged.
+
+`lgtm doctor` shows any optional checking tools you still need to install, including `gitleaks`, `ruff`, and `semgrep`. It also scans the repository's bounded workspace tree and reports advisory, repository-relevant language servers (such as `rust-analyzer`, `gopls`, or `clangd`). These recommendations never run a server or install anything; missing servers do not affect the doctor's successful exit. Doctor also reports whether the commands Pi relies on and each server in `.pi/pi-lsp.json` can be found; it cannot verify what a running session is able to call. JVM projects receive a coarse Java/JVM recommendation and may need a separate Kotlin language server.
 
 Init keeps an empty `.lgtm/execpolicy.json` compatibility marker. Existing files
 are preserved, but LGTM no longer uses their command or path lists to deny work.
@@ -50,22 +74,66 @@ Commit the generated configuration and hook wiring when it is ready.
 Future sessions receive guidance and advisory edit feedback. Commits use ordinary
 Git commands, without an LGTM approval transaction or special shell syntax.
 See the [Claude adapter](doc/adapters/claude.md),
-[Pi adapter](doc/adapters/pi.md), and
+[Pi adapter](doc/adapters/pi.md),
+[Antigravity guide](doc/adapters/antigravity.md), and
 [observer-hook decision](doc/adr/0017-observer-hooks-and-explicit-checks.md).
 
-For Pi, run:
+### Choose what to install
 
-```bash
-lgtm init --agent pi
-```
+| Command | Full setup | With `--rules-only` |
+| --- | --- | --- |
+| `lgtm init` | Everything in the table above | `.claude/rules/`, `AGENTS.md` block, `.agents/rules.json` |
+| `lgtm init --agent claude` | `.claude/rules/`, `.claude/settings.json` | `.claude/rules/` |
+| `lgtm init --agent pi` | `.claude/rules/`, `.pi/`, `AGENTS.md` block | `.claude/rules/`, `AGENTS.md` block |
+| `lgtm init --agent antigravity` | `.claude/rules/`, `.agents/rules.json` | The same two |
+| `lgtm init --agent codex` | `.codex/hooks.json`, every standard in `AGENTS.md` | Every standard in `AGENTS.md` |
 
-Pi init writes the LGTM extension under `.pi/extensions/`, merges unpinned Pi package defaults into `.pi/settings.json`, and merges language-server routes into `.pi/pi-lsp.json` for the shipped servers whose commands are on `PATH` (run `lgtm refresh` inside the project after installing one). The defaults include web search, GitHub PR status, and goal support. Init and refresh remove only the exact old version pins shipped by LGTM; other package versions, package filters, settings, timeouts, and named server routes are preserved. Run `pi update --extensions` to download newer packages; `lgtm update` changes declarations, not installed npm packages. After the project is trusted, Pi loads the extension and installs missing configured packages through its normal package flow. Language-server executables are not installed by LGTM or pi-lsp; use `/lsp` and `lgtm doctor` to identify missing commands.
+- Each full setup also writes `.lgtm/` and the `.gitignore` rule. `--rules-only`
+  writes neither, and no hooks, settings, or extensions.
+- Codex is set up only when you ask for it.
+- `--dry-run` lists the planned files without writing. It works with every
+  command in the first column and with `-g`, but not with `--rules-only`.
+- `-g` cannot be combined with `--agent` or `--rules-only`.
+
+**Personal files.** Every successful init also handles files in your home
+directory: it installs the Pi checkpoint extension at
+`~/.pi/agent/extensions/lgtm-checkpoint.ts` unless you have your own, records the
+installation under `~/.local/state/lgtm/` for later updates, and retires the old
+JEV Auto router. A dry run does none of this.
+
+**Hooks observe only.** Claude Code, Pi, and Codex hooks never deny a tool.
+Antigravity gets guidance and no LGTM hooks.
+
+**Editing installed rules does not change checks.** Agents read the files in
+`.claude/rules/`, but LGTM's checks use the policy compiled into the binary. See
+[ADR-0013](doc/adr/0013-rule-files-as-single-source.md).
+
+### Pi setup
+
+Pi init writes the LGTM extension under `.pi/extensions/`, merges unpinned Pi package defaults into `.pi/settings.json`, and merges language-server routes into `.pi/pi-lsp.json` for the shipped servers whose commands are on `PATH` (run `lgtm refresh` inside the project after installing one; with none installed, init does not create the file). The defaults include web search, GitHub PR status, and goal support. Init and refresh remove only the exact old version pins shipped by LGTM; other package versions, package filters, settings, timeouts, and named server routes are preserved. Run `pi update --extensions` to download newer packages; `lgtm update` changes declarations, not installed npm packages. After the project is trusted, Pi loads the extension and installs missing configured packages through its normal package flow. Language-server executables are not installed by LGTM or pi-lsp; use `/lsp` and `lgtm doctor` to identify missing commands.
 
 The automatic JEV Auto router that earlier releases installed is retired. Init, update, and refresh no longer install it; they back up and remove the copies LGTM shipped. The manual `lgtm_jev_*` advisory tools are unchanged. See [JEV Auto retirement](doc/jev-auto.md).
 
-Pi packages and project extensions execute with the user's permissions. Review the generated files before trusting the project. Roll back by removing only LGTM's extension and generated package/server entries; do not delete either JSON file when it also contains user configuration.
+Pi packages and project extensions execute with the user's permissions. Review the generated files before trusting the project.
 
-To take the standards as guidance with no enforcement hooks, use `lgtm init --rules-only`. It writes `.claude/rules/` for Claude Code and Pi, or the concatenated `AGENTS.md` document with `--agent codex`. Shipped rule files are refreshed on init; changed files are saved once beside the rule as `<rule>.<sha256>.bak`, while custom filenames and Codex `AGENTS.md` content are preserved.
+### Backups and rollback
+
+Init and refresh replace a shipped rule file that you edited, and first save your
+version beside it as `<rule>.<sha256>.bak`. Files with your own names are kept, and
+so is an existing Codex `AGENTS.md`. Put lasting changes in a file of your own.
+
+To roll back, remove only what LGTM added:
+
+- its hooks in `.claude/settings.json`;
+- `.pi/extensions/lgtm.ts`, and its package and server entries in `.pi/`;
+- the block between the `lgtm-pi-guidance` markers in `AGENTS.md`;
+- its two entries in `.agents/rules.json`, or the whole file if LGTM created it.
+
+Do not delete a JSON file that also contains your configuration. Keep
+`.claude/rules/` while any agent uses it. Reload running agent sessions afterward.
+While the project is still registered, refresh can add removed entries back to a
+JSON file that remains; the [Antigravity guide](doc/adapters/antigravity.md#backups-and-rollback)
+explains how to stop that.
 
 ## Initialize All Harnesses Globally
 
@@ -78,8 +146,14 @@ lgtm init -g
 Global init writes or merges `$HOME/.claude/settings.json`, installs the rule
 documents under `$HOME/.claude/rules/`, writes or merges
 `$HOME/.codex/hooks.json`, and adds an LGTM-managed section to
-`$HOME/.codex/AGENTS.md`. Existing hooks and instruction text are preserved.
-It does not create repository `.lgtm` configuration; run normal `lgtm init`
+`$HOME/.codex/AGENTS.md` and `$HOME/.pi/agent/AGENTS.md`. It installs the Pi
+extension and default tools under `$HOME/.pi/agent/`, and points Antigravity at
+the home rules through `$HOME/.gemini/config/rules.json`. Existing hooks,
+settings, and instruction text are preserved.
+
+The Antigravity part covers path-scoped rules only, and its discovery in a live
+session is [not verified yet](doc/adapters/antigravity.md#personal-scope).
+Global init does not create repository `.lgtm` configuration; run normal `lgtm init`
 inside each repository that needs project commands, overrides, or execpolicy.
 
 Preview global writes without changing files with `lgtm init -g --dry-run`.
@@ -297,6 +371,12 @@ starts register installations automatically. LGTM does not search your disk for
 unregistered repositories. A Pi project with an owned extension can be adopted by
 running `lgtm refresh` inside it instead. Future upgrades need no per-repo
 reinitialization.
+
+**Opting out:** delete `.agents/rules.json`, a rule file, or the whole LGTM block
+in `AGENTS.md`, and refresh leaves it out. Running init again restores it.
+
+**Adding Antigravity to an existing project:** update and refresh never add it.
+Run `lgtm init` once, or `lgtm init --agent antigravity` for Antigravity alone.
 
 ## Common Commands
 

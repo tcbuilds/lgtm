@@ -12,19 +12,20 @@
 //! so it gets [`install_agents_md`] instead: every template concatenated into a
 //! single `AGENTS.md`. Pi gets the same refreshed `.claude/rules/` files plus a
 //! compact entry document in a managed `AGENTS.md` block; enforcement is added
-//! by the Pi extension. These choices trade away or preserve lazy loading
+//! by the Pi extension. Antigravity reads the same files through a manifest,
+//! `.agents/rules.json`. These choices trade away or preserve lazy loading
 //! explicitly rather than hiding it.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::fs::{
-    commit_write, create_dir_all, preflight_file_targets, preflight_targets, read_if_exists,
-    stage_private_write, stage_write,
-};
+use super::antigravity::{BridgeScope, check_unselected_manifest, plan_manifest};
+use super::fs::{Mode, preflight_file_targets, preflight_targets, read_if_exists};
+use super::runner::{PlannedWrite, labels, select_changes, stage_and_commit};
 use super::template_digests::LEGACY_TEMPLATE_DIGESTS;
-use super::{InitAgent, InitError};
+use super::{InitAgent, InitError, MAX_READ_BYTES};
 
 const PREFIX: &str = ".claude/rules";
 
@@ -34,6 +35,8 @@ pub const ENTRY_DOCUMENT_MARKER: &str = "<!-- lgtm-entry-document: standards-v1 
 
 /// The single file Codex and Pi read for repository guidance.
 const AGENTS_FILE: &str = "AGENTS.md";
+/// How reports name the project Antigravity manifest.
+const BRIDGE_FILE: &str = ".agents/rules.json";
 const PI_GUIDANCE_START: &str = "<!-- lgtm-pi-guidance:start -->";
 const PI_GUIDANCE_END: &str = "<!-- lgtm-pi-guidance:end -->";
 
@@ -224,46 +227,78 @@ fn wrap_list_item(line: &str) -> String {
 }
 
 /// Outcome of a rules-only installation.
+///
+/// Rule files are named relative to `.claude/rules/`. The entry document and the
+/// Antigravity manifest are named `AGENTS.md` and `.agents/rules.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Installed {
     pub written: Vec<String>,
     pub updated: Vec<String>,
     pub unchanged: Vec<String>,
     pub kept: Vec<String>,
+    /// Owner manifest entries that conflict with the installed guidance.
+    pub warnings: Vec<String>,
+    /// Every file a guidance-only install changed, backups included, relative to
+    /// the project. A full init reports its files itself and leaves this empty.
+    pub files_changed: Vec<String>,
 }
 
 /// One rule document that is ready to enter init's staged-write batch.
 pub(super) struct PlannedRuleWrite {
     pub(super) path: PathBuf,
-    pub(super) label: String,
     pub(super) contents: Vec<u8>,
     pub(super) backup: Option<PlannedRuleBackup>,
 }
 
 pub(super) struct PlannedRuleBackup {
     pub(super) path: PathBuf,
-    pub(super) label: String,
     pub(super) contents: Vec<u8>,
 }
 
 /// Return every guidance destination for an agent, including locally edited files.
 pub(super) fn target_paths(root: &Path, agent: InitAgent) -> Vec<PathBuf> {
-    match agent {
-        InitAgent::Claude | InitAgent::Pi => {
-            let mut paths =
-                Vec::with_capacity(TEMPLATES.len() + usize::from(agent == InitAgent::Pi));
-            paths.extend(
-                TEMPLATES
-                    .iter()
-                    .map(|(relative, _)| root.join(PREFIX).join(relative)),
-            );
-            if agent == InitAgent::Pi {
-                paths.push(root.join(AGENTS_FILE));
-            }
-            paths
-        }
-        InitAgent::Codex => vec![root.join(AGENTS_FILE)],
+    if agent == InitAgent::Codex {
+        return vec![root.join(AGENTS_FILE)];
     }
+    // The catalog, plus at most the entry document and the bridge.
+    let mut paths = Vec::with_capacity(TEMPLATES.len() + 2);
+    paths.extend(
+        TEMPLATES
+            .iter()
+            .map(|(relative, _)| root.join(PREFIX).join(relative)),
+    );
+    if agent.includes_pi() {
+        paths.push(root.join(AGENTS_FILE));
+    }
+    if agent.includes_bridge() {
+        paths.push(BridgeScope::WorkspaceOnly.target(root));
+    }
+    paths
+}
+
+/// Move planned guidance into init's shared batch, each backup before its rule.
+pub(super) fn into_planned_writes(
+    root: &Path,
+    guidance: Vec<PlannedRuleWrite>,
+) -> Vec<PlannedWrite> {
+    let mut writes = Vec::with_capacity(guidance.len());
+    for write in guidance {
+        if let Some(backup) = write.backup {
+            writes.push(PlannedWrite::new(
+                root,
+                backup.path,
+                Some(backup.contents),
+                Mode::Private,
+            ));
+        }
+        writes.push(PlannedWrite::new(
+            root,
+            write.path,
+            Some(write.contents),
+            Mode::Project,
+        ));
+    }
+    writes
 }
 
 /// Plan missing guidance files without changing the repository.
@@ -273,31 +308,172 @@ pub(super) fn plan(
 ) -> Result<(Vec<PlannedRuleWrite>, Installed), InitError> {
     let mut planned = Vec::new();
     let mut outcome = Installed::default();
-    if matches!(agent, InitAgent::Claude | InitAgent::Pi) {
-        for (relative, contents) in TEMPLATES {
-            let target = root.join(PREFIX).join(relative);
-            plan_one(
-                &target,
-                (*relative).to_string(),
-                contents.as_bytes(),
-                &mut planned,
-                &mut outcome,
-            )?;
-        }
+    if agent == InitAgent::Codex {
+        let document = agents_document();
+        let target = root.join(AGENTS_FILE);
+        plan_codex_document(&target, document.as_bytes(), &mut planned, &mut outcome)?;
+        return Ok((planned, outcome));
     }
-    match agent {
-        InitAgent::Claude => {}
-        InitAgent::Codex => {
-            let document = agents_document();
-            let target = root.join(AGENTS_FILE);
-            plan_codex_document(&target, document.as_bytes(), &mut planned, &mut outcome)?;
-        }
-        InitAgent::Pi => {
-            let target = root.join(AGENTS_FILE);
-            plan_pi_guidance(&target, &mut planned, &mut outcome)?;
-        }
+    plan_catalog(root, &mut planned, &mut outcome)?;
+    if agent.includes_pi() {
+        plan_pi_guidance(&root.join(AGENTS_FILE), &mut planned, &mut outcome)?;
+    }
+    if agent == InitAgent::Pi {
+        outcome.warnings.extend(check_unselected_manifest(root)?);
+    }
+    if agent.includes_bridge() {
+        let scope = bridge_scope(root, agent)?;
+        plan_bridge(root, scope, &mut planned, &mut outcome)?;
     }
     Ok((planned, outcome))
+}
+
+fn plan_catalog(
+    root: &Path,
+    planned: &mut Vec<PlannedRuleWrite>,
+    outcome: &mut Installed,
+) -> Result<(), InitError> {
+    for (relative, contents) in TEMPLATES {
+        let target = root.join(PREFIX).join(relative);
+        plan_one(
+            &target,
+            (*relative).to_string(),
+            contents.as_bytes(),
+            planned,
+            outcome,
+        )?;
+    }
+    Ok(())
+}
+
+/// Plan the guidance a refresh may change. Unlike [`plan`], an entry block or a
+/// manifest that is gone stays gone: removing either is an explicit opt-out.
+pub(super) fn plan_refresh(
+    root: &Path,
+    agent: InitAgent,
+    known: &[PathBuf],
+) -> Result<Vec<PlannedRuleWrite>, InitError> {
+    if agent == InitAgent::Codex {
+        return Ok(plan(root, agent)?.0);
+    }
+    let mut planned = Vec::new();
+    let mut outcome = Installed::default();
+    plan_catalog(root, &mut planned, &mut outcome)?;
+    let has_block = agent.includes_pi() && has_pi_block(root)?;
+    if has_block {
+        plan_pi_guidance(&root.join(AGENTS_FILE), &mut planned, &mut outcome)?;
+    }
+    if agent.includes_bridge() && is_tracked_bridge_present(root, known)? {
+        let scope = refreshed_bridge_scope(root, has_block)?;
+        plan_bridge(root, scope, &mut planned, &mut outcome)?;
+    }
+    Ok(planned)
+}
+
+/// Without a block, `AGENTS.md` no longer supplies the entry rule.
+fn refreshed_bridge_scope(root: &Path, has_block: bool) -> Result<BridgeScope, InitError> {
+    if has_block {
+        return Ok(BridgeScope::WorkspaceWithEntry);
+    }
+    bridge_scope(root, InitAgent::Antigravity)
+}
+
+/// The conflicts in a tracked manifest, judged as [`plan_refresh`] judges it.
+pub(super) fn tracked_bridge_warnings(
+    root: &Path,
+    agent: InitAgent,
+    known: &[PathBuf],
+) -> Result<Vec<String>, InitError> {
+    let mut outcome = Installed::default();
+    if agent.includes_bridge() && is_tracked_bridge_present(root, known)? {
+        let has_block = agent.includes_pi() && has_pi_block(root)?;
+        let scope = refreshed_bridge_scope(root, has_block)?;
+        plan_bridge(root, scope, &mut Vec::new(), &mut outcome)?;
+    }
+    Ok(outcome.warnings)
+}
+
+fn has_pi_block(root: &Path) -> Result<bool, InitError> {
+    let entry = root.join(AGENTS_FILE);
+    match read_if_exists(&entry)? {
+        Some(existing) => Ok(find_pi_guidance(&entry, &existing)?.is_some()),
+        None => Ok(false),
+    }
+}
+
+/// A linked manifest is an error, not an absent one.
+fn is_tracked_bridge_present(root: &Path, known: &[PathBuf]) -> Result<bool, InitError> {
+    let target = BridgeScope::WorkspaceOnly.target(root);
+    if !known.contains(&target) {
+        return Ok(false);
+    }
+    preflight_targets(root, &[&target])?;
+    preflight_file_targets(&[&target])?;
+    Ok(read_if_exists(&target)?.is_some())
+}
+
+/// Choose whether the bridge may leave the entry rule to `AGENTS.md`. The
+/// default selection plans that entry itself; Antigravity alone only reads it.
+fn bridge_scope(root: &Path, agent: InitAgent) -> Result<BridgeScope, InitError> {
+    if agent.includes_pi() {
+        return Ok(BridgeScope::WorkspaceWithEntry);
+    }
+    let entry = root.join(AGENTS_FILE);
+    preflight_targets(root, &[&entry])?;
+    preflight_file_targets(&[&entry])?;
+    let Some(existing) = read_if_exists(&entry)? else {
+        return Ok(BridgeScope::WorkspaceOnly);
+    };
+    let has_entry = find_pi_guidance(&entry, &existing)?
+        .is_some_and(|block| supplies_entry_rule(&existing[block]));
+    Ok(if has_entry {
+        BridgeScope::WorkspaceWithEntry
+    } else {
+        BridgeScope::WorkspaceOnly
+    })
+}
+
+/// Whether a managed block, markers included, holds the whole entry rule: the
+/// current layout, or the template body that releases through v0.16.0 wrote.
+fn supplies_entry_rule(block: &str) -> bool {
+    let interior = block
+        .trim_start_matches(PI_GUIDANCE_START)
+        .trim_end_matches(PI_GUIDANCE_END)
+        .trim();
+    let is_shipped = |document: &str| interior.lines().eq(document.lines());
+    is_shipped(&entry_document()) || is_shipped(strip_frontmatter(TEMPLATES[0].1).trim())
+}
+
+/// Plan the Antigravity manifest; its merge keeps owner content, so it needs no
+/// backup.
+fn plan_bridge(
+    root: &Path,
+    scope: BridgeScope,
+    planned: &mut Vec<PlannedRuleWrite>,
+    outcome: &mut Installed,
+) -> Result<(), InitError> {
+    let target = scope.target(root);
+    preflight_targets(root, &[&target])?;
+    preflight_file_targets(&[&target])?;
+    let existing = read_if_exists(&target)?;
+    let label = BRIDGE_FILE.to_string();
+    let manifest = plan_manifest(root, scope, existing.as_deref())?;
+    outcome.warnings.extend(manifest.warnings);
+    let Some(contents) = manifest.bytes else {
+        outcome.unchanged.push(label);
+        return Ok(());
+    };
+    planned.push(PlannedRuleWrite {
+        path: target,
+        contents,
+        backup: None,
+    });
+    if existing.is_some() {
+        outcome.updated.push(label);
+    } else {
+        outcome.written.push(label);
+    }
+    Ok(())
 }
 
 /// Plan the compact Pi entry while preserving all user-authored content.
@@ -310,12 +486,18 @@ fn plan_pi_guidance(
     match read_if_exists(target)? {
         Some(existing) => {
             let merged = merge_pi_guidance(target, &existing, &managed)?;
+            // The next run could not read a larger file back.
+            if merged.len() as u64 > MAX_READ_BYTES {
+                return Err(InitError::FileTooLarge {
+                    path: target.to_path_buf(),
+                    max_bytes: MAX_READ_BYTES,
+                });
+            }
             if merged == existing {
                 outcome.unchanged.push(AGENTS_FILE.to_string());
             } else {
                 planned.push(PlannedRuleWrite {
                     path: target.to_path_buf(),
-                    label: AGENTS_FILE.to_string(),
                     contents: merged.into_bytes(),
                     backup: None,
                 });
@@ -325,7 +507,6 @@ fn plan_pi_guidance(
         None => {
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: AGENTS_FILE.to_string(),
                 contents: managed.into_bytes(),
                 backup: None,
             });
@@ -352,7 +533,6 @@ fn plan_codex_document(
         Some(existing) if matches_legacy_template(AGENTS_FILE, existing.as_bytes()) => {
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: AGENTS_FILE.to_string(),
                 contents: contents.to_vec(),
                 backup: None,
             });
@@ -362,7 +542,6 @@ fn plan_codex_document(
         None => {
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: AGENTS_FILE.to_string(),
                 contents: contents.to_vec(),
                 backup: None,
             });
@@ -380,8 +559,8 @@ fn pi_guidance_document() -> String {
     )
 }
 
-/// Merge the owned Pi block without changing bytes outside its markers.
-fn merge_pi_guidance(path: &Path, existing: &str, managed: &str) -> Result<String, InitError> {
+/// Find the owned Pi block, markers included. Ambiguous markers are an error.
+fn find_pi_guidance(path: &Path, existing: &str) -> Result<Option<Range<usize>>, InitError> {
     let start_count = existing.matches(PI_GUIDANCE_START).count();
     let end_count = existing.matches(PI_GUIDANCE_END).count();
     if start_count > 1 || end_count > 1 {
@@ -390,34 +569,39 @@ fn merge_pi_guidance(path: &Path, existing: &str, managed: &str) -> Result<Strin
             reason: "found duplicate Pi managed-block markers".to_string(),
         });
     }
-
-    let start = existing.find(PI_GUIDANCE_START);
-    let end = existing.find(PI_GUIDANCE_END);
-    match (start, end) {
-        (Some(start), Some(end)) if start <= end => {
-            let after = end + PI_GUIDANCE_END.len();
-            let mut merged = String::with_capacity(existing.len() + managed.len());
-            merged.push_str(&existing[..start]);
-            merged.push_str(managed.trim_end_matches('\n'));
-            merged.push_str(&existing[after..]);
-            Ok(merged)
-        }
-        (None, None) if existing.is_empty() => Ok(managed.to_string()),
-        (None, None) => {
-            let separator = if existing.ends_with("\n\n") {
-                ""
-            } else if existing.ends_with('\n') {
-                "\n"
-            } else {
-                "\n\n"
-            };
-            Ok(format!("{existing}{separator}{managed}"))
-        }
+    match (
+        existing.find(PI_GUIDANCE_START),
+        existing.find(PI_GUIDANCE_END),
+    ) {
+        (Some(start), Some(end)) if start <= end => Ok(Some(start..end + PI_GUIDANCE_END.len())),
+        (None, None) => Ok(None),
         _ => Err(InitError::MalformedGuidance {
             path: path.to_path_buf(),
             reason: "found only one Pi managed-block marker".to_string(),
         }),
     }
+}
+
+/// Merge the owned Pi block without changing bytes outside its markers.
+fn merge_pi_guidance(path: &Path, existing: &str, managed: &str) -> Result<String, InitError> {
+    if let Some(block) = find_pi_guidance(path, existing)? {
+        let mut merged = String::with_capacity(existing.len() + managed.len());
+        merged.push_str(&existing[..block.start]);
+        merged.push_str(managed.trim_end_matches('\n'));
+        merged.push_str(&existing[block.end..]);
+        return Ok(merged);
+    }
+    if existing.is_empty() {
+        return Ok(managed.to_string());
+    }
+    let separator = if existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    Ok(format!("{existing}{separator}{managed}"))
 }
 
 /// Classify one destination and add it to the staged batch when it is new or stale.
@@ -434,10 +618,9 @@ fn plan_one(
             outcome.unchanged.push(label);
         }
         Some(existing) => {
-            let backup = plan_rule_backup(target, &label, existing.as_bytes())?;
+            let backup = plan_rule_backup(target, existing.as_bytes())?;
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: label.clone(),
                 contents: contents.to_vec(),
                 backup,
             });
@@ -446,7 +629,6 @@ fn plan_one(
         None => {
             planned.push(PlannedRuleWrite {
                 path: target.to_path_buf(),
-                label: label.clone(),
                 contents: contents.to_vec(),
                 backup: None,
             });
@@ -486,7 +668,6 @@ fn matches_legacy_template(path: &str, contents: &[u8]) -> bool {
 
 fn plan_rule_backup(
     target: &Path,
-    label: &str,
     existing: &[u8],
 ) -> Result<Option<PlannedRuleBackup>, InitError> {
     let digest = format!("{:x}", Sha256::digest(existing));
@@ -497,7 +678,6 @@ fn plan_rule_backup(
     match read_if_exists(&backup)? {
         None => Ok(Some(PlannedRuleBackup {
             path: backup,
-            label: format!("{label}.{digest}.bak"),
             contents: existing.to_vec(),
         })),
         Some(previous) if previous.as_bytes() == existing => Ok(None),
@@ -516,9 +696,7 @@ pub fn planned() -> Installed {
             .iter()
             .map(|(relative, _)| (*relative).to_string())
             .collect(),
-        updated: Vec::new(),
-        unchanged: Vec::new(),
-        kept: Vec::new(),
+        ..Installed::default()
     }
 }
 
@@ -526,9 +704,7 @@ pub fn planned() -> Installed {
 pub fn planned_agents_md() -> Installed {
     Installed {
         written: vec![AGENTS_FILE.to_string()],
-        updated: Vec::new(),
-        unchanged: Vec::new(),
-        kept: Vec::new(),
+        ..Installed::default()
     }
 }
 
@@ -561,47 +737,21 @@ pub fn install_pi_guidance(root: &Path) -> Result<Installed, String> {
     install_transaction(root, InitAgent::Pi).map_err(|error| error.to_string())
 }
 
+/// Install only the guidance files of the selected agent, without hooks.
+pub fn install_guidance(root: &Path, agent: InitAgent) -> Result<Installed, InitError> {
+    install_transaction(root, agent)
+}
+
 /// Apply guidance files only after every destination has passed preflight.
 fn install_transaction(root: &Path, agent: InitAgent) -> Result<Installed, InitError> {
     let targets = target_paths(root, agent);
     let target_refs: Vec<&Path> = targets.iter().map(PathBuf::as_path).collect();
     preflight_targets(root, &target_refs)?;
     preflight_file_targets(&target_refs)?;
-    let (planned, outcome) = plan(root, agent)?;
-    let backup_refs: Vec<&Path> = planned
-        .iter()
-        .filter_map(|write| write.backup.as_ref().map(|backup| backup.path.as_path()))
-        .collect();
-    preflight_targets(root, &backup_refs)?;
-    preflight_file_targets(&backup_refs)?;
-
-    for write in &planned {
-        if let Some(parent) = write.path.parent() {
-            create_dir_all(parent)?;
-        }
-        if let Some(backup) = write.backup.as_ref()
-            && let Some(parent) = backup.path.parent()
-        {
-            create_dir_all(parent)?;
-        }
-    }
-
-    let mut staged = Vec::new();
-    for write in &planned {
-        if let Some(backup) = write.backup.as_ref() {
-            staged.push((
-                stage_private_write(&backup.path, &backup.contents)?,
-                "backup",
-            ));
-        }
-        staged.push((
-            stage_write(&write.path, &write.contents)?,
-            write.label.as_str(),
-        ));
-    }
-    for (handle, _) in staged {
-        commit_write(handle)?;
-    }
+    let (planned, mut outcome) = plan(root, agent)?;
+    let changes = select_changes(root, into_planned_writes(root, planned))?;
+    outcome.files_changed = labels(&changes);
+    stage_and_commit(changes)?;
     Ok(outcome)
 }
 

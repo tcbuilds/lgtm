@@ -153,7 +153,17 @@ their own trusted runtime and governed-read bindings.
 
 ## Installation and rollback
 
-Project setup uses `lgtm init --agent pi`. It writes the owned extension to
+Plain `lgtm init` sets up Pi together with [Claude Code](claude.md) and
+[Antigravity](antigravity.md). Use `lgtm init --agent pi` for Pi alone. Up to
+v0.17.0, only the second form set up Pi.
+
+Both forms install the shared rules under `.claude/rules/` and a compact managed
+block in `AGENTS.md`. If `.pi/extensions/lgtm.ts` is your own extension, init
+leaves it unchanged, prints a note that Pi enforcement is not installed, and
+finishes the other files. With `--rules-only`, init writes no `.pi/` files in the
+project.
+
+Project setup writes the owned extension to
 `.pi/extensions/lgtm.ts`, merges unpinned project package defaults into
 `.pi/settings.json`, and merges the configured language-server routes into
 `.pi/pi-lsp.json`. Init and refresh remove only the exact old pins shipped by
@@ -273,7 +283,7 @@ Limits:
 
 Global setup uses the existing `lgtm init -g` command and writes the owned
 extension to `~/.pi/agent/extensions/lgtm.ts` alongside the other global harness
-files. Both generated extension files embed the absolute executable path, are
+files, including Antigravity's `~/.gemini/config/rules.json`. Both generated extension files embed the absolute executable path, are
 upgraded only when their LGTM ownership markers match, and keep one
 collision-safe `.bak` copy before a first upgrade. A user-authored extension at
 either path is preserved. Remove the owned extension and its backup to roll back
@@ -306,7 +316,9 @@ them. Only canonical Pi extensions pointing to that executable are changed;
 customized, repointed, missing, or disabled extensions are preserved. Existing
 hook events are reconciled without re-adding removed events, except for the
 one-time Claude failure-hook migration described in
-[shell change tracking](../shell-change-tracking.md). Repo policy and
+[shell change tracking](../shell-change-tracking.md). A deleted
+`.agents/rules.json` or `AGENTS.md` block stays removed, and projects set up before
+Antigravity support do not gain a manifest until you run init. Repo policy and
 command configuration, owner settings, and custom files remain untouched. Edited
 shipped rules are backed up using the existing init backup behavior.
 
@@ -369,7 +381,7 @@ exits with status 0. Registered installations are refreshed as usual.
 
 | Reason | What to do |
 | --- | --- |
-| Not an LGTM project | Change directory, or run `lgtm init --agent pi`. |
+| Not an LGTM project | Change directory, or run `lgtm init` (`--agent pi` for Pi alone). |
 | Pi extension missing or disabled | Run `lgtm init --agent pi` to enable it. |
 | Edited Pi extension | Keep your edits, or move the file away and run init. |
 | Different executable | Run that `lgtm`, or run init again with this one. |
@@ -949,6 +961,42 @@ The supported built-in input paths captured by the fixture are:
 | `bash` | `command` | `timeout` |
 | `edit` | `path`, `edits[].oldText`, `edits[].newText` | none |
 | `write` | `path`, `content` | none |
+
+## Live rule-loading checklist
+
+Every step below is **pending**. Use an isolated Pi profile and a throwaway Git
+repository. Do not copy credentials or change your normal profile. For each step,
+record the LGTM and Pi versions, the `@the-forge-flow/pi-rules` version, and which
+rule files the session shows as loaded. A model's claim that it read a rule is not
+evidence, and a login failure proves nothing about support.
+
+Run `lgtm init` once in the repository, and use a fresh session for each file.
+
+| Open | Expect from `.claude/rules/` | Expect from `.claude/rules/patterns/` |
+| --- | --- | --- |
+| `src/lib.rs` | `rust.md` | `rust.md` |
+| `src/app.ts` | `typescript.md` | `typescript.md` |
+| `src/app.py` | `python.md` | `python.md` |
+| `src/state/store.rs` | `rust.md`, `state-and-concurrency.md` | `rust.md` |
+| `README.md` (control) | None of the files above | None of the files above |
+
+Rules that apply to every file, such as `security.md`, can load for the control
+too.
+
+- [ ] **Rule and pattern origins (pending):** read each file in the table and
+  record the path that each rule was loaded from. Keep what the
+  `@the-forge-flow/pi-rules` package loads apart from the text that the LGTM
+  extension adds to a `read` result; one does not prove the other.
+- [ ] **Neutral control (pending):** read the root `README.md` and expect no
+  language, pattern, or state rule from the table.
+- [ ] **No package warnings (pending):** in every session, expect zero
+  deprecated-`globs` warnings and zero parse errors from
+  `@the-forge-flow/pi-rules`. The rule files keep `globs` for Antigravity and
+  `paths` for Pi.
+
+The [Antigravity checklist](antigravity.md#live-verification-checklist) and the
+[Claude Code checklist](claude.md#live-rule-loading-checklist) cover the same
+installed files.
 
 ## Deferred claims
 

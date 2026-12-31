@@ -8,6 +8,25 @@ paths:
   - "**/*{state,State,status,Status,transition,Transition,workflow,Workflow,saga,Saga,fsm,FSM,reconcil,Reconcil}*.{rs,py,pyi,ts,tsx,js,jsx,mjs,cjs,go,java,kt,kts,cs,c,cc,cpp,cxx,h,hpp}"
   - "**/*{worker,Worker,job,Job,queue,Queue,consumer,Consumer,subscriber,Subscriber,webhook,Webhook,event,Event,outbox,Outbox,inbox,Inbox}*.{rs,py,pyi,ts,tsx,js,jsx,mjs,cjs,go,java,kt,kts,cs,c,cc,cpp,cxx,h,hpp}"
   - "**/*{_lock,-lock,Lock,_mutex,Mutex,_lease,-lease,Lease,fencing,Fencing,leader_elect,leader-elect,LeaderElect,retry,Retry,retries,Retries,poll,Poll,scheduler,Scheduler,idempot,Idempot}*.{rs,py,pyi,ts,tsx,js,jsx,mjs,cjs,go,java,kt,kts,cs,c,cc,cpp,cxx,h,hpp}"
+trigger: glob
+globs: >-
+  **/state/**/*.*, **/states/**/*.*, **/workers/**/*.*, **/worker/**/*.*, **/jobs/**/*.*,
+  **/tasks/**/*.*, **/queues/**/*.*, **/queue/**/*.*, **/consumers/**/*.*, **/consumer/**/*.*,
+  **/events/**/*.*, **/webhooks/**/*.*, **/webhook/**/*.*, **/sagas/**/*.*, **/workflows/**/*.*,
+  **/workflow/**/*.*, **/schedulers/**/*.*, **/scheduler/**/*.*, **/outbox/**/*.*, **/inbox/**/*.*,
+  **/lock/**/*.*, **/locks/**/*.*, **/lease/**/*.*, **/leases/**/*.*, **/lock.*, **/locks.*,
+  **/lease.*, **/leases.*, **/mutex.*, **/lock_*.*, **/lock-*.*, **/locks_*.*, **/locks-*.*,
+  **/lease_*.*, **/lease-*.*, **/leases_*.*, **/leases-*.*, **/mutex_*.*, **/mutex-*.*,
+  **/*state*.*, **/*State*.*, **/*status*.*, **/*Status*.*, **/*transition*.*, **/*Transition*.*,
+  **/*workflow*.*, **/*Workflow*.*, **/*saga*.*, **/*Saga*.*, **/*fsm*.*, **/*FSM*.*,
+  **/*reconcil*.*, **/*Reconcil*.*, **/*worker*.*, **/*Worker*.*, **/*job*.*, **/*Job*.*,
+  **/*queue*.*, **/*Queue*.*, **/*consumer*.*, **/*Consumer*.*, **/*subscriber*.*,
+  **/*Subscriber*.*, **/*webhook*.*, **/*Webhook*.*, **/*event*.*, **/*Event*.*, **/*outbox*.*,
+  **/*Outbox*.*, **/*inbox*.*, **/*Inbox*.*, **/*_lock*.*, **/*-lock*.*, **/*Lock*.*, **/*_mutex*.*,
+  **/*Mutex*.*, **/*_lease*.*, **/*-lease*.*, **/*Lease*.*, **/*fencing*.*, **/*Fencing*.*,
+  **/*leader_elect*.*, **/*leader-elect*.*, **/*LeaderElect*.*, **/*retry*.*, **/*Retry*.*,
+  **/*retries*.*, **/*Retries*.*, **/*poll*.*, **/*Poll*.*, **/*scheduler*.*, **/*Scheduler*.*,
+  **/*idempot*.*, **/*Idempot*.*
 headings: ["State And Concurrency"]
 rules:
   [

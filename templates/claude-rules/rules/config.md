@@ -9,6 +9,23 @@ paths:
   - "**/{dev,development,test,tests,testing,prod,base,local,ci,doc,docs,lint,build,optional,extra,extras}{-,_}requirements.txt"
   - "**/README.md"
   - "**/docs/**"
+trigger: glob
+globs: >-
+  **/*.yaml, **/*.yml, **/*.json, **/*.toml, **/*.ini, **/*.env, **/.env.example, **/*.env.example,
+  **/Cargo.toml, **/Cargo.lock, **/package.json, **/pnpm-lock.yaml, **/yarn.lock, **/go.mod,
+  **/go.sum, **/pyproject.toml, **/requirements.txt, **/Gemfile, **/Podfile, **/requirements-*.txt,
+  **/requirements_*.txt, **/requirements.*.txt, **/dev-requirements.txt, **/dev_requirements.txt,
+  **/development-requirements.txt, **/development_requirements.txt, **/test-requirements.txt,
+  **/test_requirements.txt, **/tests-requirements.txt, **/tests_requirements.txt,
+  **/testing-requirements.txt, **/testing_requirements.txt, **/prod-requirements.txt,
+  **/prod_requirements.txt, **/base-requirements.txt, **/base_requirements.txt,
+  **/local-requirements.txt, **/local_requirements.txt, **/ci-requirements.txt,
+  **/ci_requirements.txt, **/doc-requirements.txt, **/doc_requirements.txt,
+  **/docs-requirements.txt, **/docs_requirements.txt, **/lint-requirements.txt,
+  **/lint_requirements.txt, **/build-requirements.txt, **/build_requirements.txt,
+  **/optional-requirements.txt, **/optional_requirements.txt, **/extra-requirements.txt,
+  **/extra_requirements.txt, **/extras-requirements.txt, **/extras_requirements.txt, **/README.md,
+  **/docs/**
 headings: ["YAML, JSON, And Config", "Dependency Standards", "Documentation Standards"]
 rules:
   [

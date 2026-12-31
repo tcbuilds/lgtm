@@ -4,6 +4,9 @@ paths:
   - "**/*.sql"
   - "**/migrations/**"
   - "**/*{_,-}migrations/**"
+trigger: glob
+globs: >-
+  **/*.sql, **/migrations/**, **/*_migrations/**, **/*-migrations/**
 headings: ["SQL"]
 rules:
   [

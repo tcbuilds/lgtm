@@ -25,6 +25,7 @@ use crate::detect::{Detection, detect};
 use crate::discovery::{DiscoveryError, Workspace};
 use crate::fsutil::open_regular_file;
 
+mod antigravity;
 pub mod checkpoint;
 mod codex;
 mod config;
@@ -57,20 +58,46 @@ use gitignore::{render_gitignore, render_settings};
 pub use global::{GlobalInitSummary, run as run_global};
 pub use rules::{
     ENTRY_DOCUMENT_MARKER, Installed, agents_document_lines, install as install_rules,
-    install_agents_md as install_agents, install_pi_guidance, planned as planned_rules,
-    planned_agents_md,
+    install_agents_md as install_agents, install_guidance, install_pi_guidance,
+    planned as planned_rules, planned_agents_md,
 };
 pub use runner::{
     migrate_config, preview, preview_with_agent, run, run_with_agent, run_with_options,
 };
 pub use settings::{build_config, merge_settings};
 
-/// Agent-specific hook configuration emitted by `lgtm init`.
+/// The harnesses one `lgtm init` configures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InitAgent {
+    /// Claude Code, Pi, and Antigravity together: a project init without `--agent`.
+    ProjectDefault,
     Claude,
     Codex,
     Pi,
+    /// Antigravity guidance only; LGTM has no Antigravity hooks.
+    Antigravity,
+}
+
+impl InitAgent {
+    /// Whether Pi settings, its extension, and the compact `AGENTS.md` entry
+    /// belong to this selection.
+    #[must_use]
+    pub fn includes_pi(self) -> bool {
+        matches!(self, Self::ProjectDefault | Self::Pi)
+    }
+
+    /// Whether `.claude/settings.json` hooks belong to this selection.
+    #[must_use]
+    pub fn includes_claude_hooks(self) -> bool {
+        matches!(self, Self::ProjectDefault | Self::Claude)
+    }
+
+    /// Whether the Antigravity manifest `.agents/rules.json` belongs to this
+    /// selection.
+    #[must_use]
+    pub fn includes_bridge(self) -> bool {
+        matches!(self, Self::ProjectDefault | Self::Antigravity)
+    }
 }
 #[cfg(test)]
 use settings::{commands_match, entry_runs_command};
@@ -88,6 +115,18 @@ const EVIDENCE_GITIGNORE_LINE: &str = "**/.lgtm/evidence/";
 /// non-retryable [`InitError::FileTooLarge`] rather than silently truncated, so a
 /// planted oversized file surfaces to the operator instead of corrupting a merge.
 const MAX_READ_BYTES: u64 = 256 * 1024;
+
+/// Refuse an output that the next run, or a rollback of this one, could not read
+/// back. Callers check every output before they create or stage anything.
+fn check_output_size(path: &Path, bytes: &[u8]) -> Result<(), InitError> {
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(InitError::FileTooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_READ_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// The Claude Code lifecycle events wired by init, paired with the hook
 /// subcommand each invokes.
@@ -171,8 +210,8 @@ pub enum InitError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
-    /// An existing file init must read (config, settings, or `.gitignore`)
-    /// exceeds [`MAX_READ_BYTES`]. Init refuses to buffer an unbounded
+    /// An existing file init must read (config, settings, or `.gitignore`), or
+    /// the content init would write to it, exceeds [`MAX_READ_BYTES`]. Init refuses to buffer an unbounded
     /// repo-controlled file, so an implausibly large file is rejected rather than
     /// read whole. Non-retryable: the file must be shrunk before init can proceed.
     #[error("file exceeds maximum size: path={path} max_bytes={max_bytes} retryable=false")]
@@ -190,8 +229,8 @@ pub enum InitError {
         /// The underlying I/O error.
         source: std::io::Error,
     },
-    /// An existing `.claude/settings.json` is not valid JSON; init refuses to
-    /// overwrite it so hand-authored settings are never lost.
+    /// An existing agent settings file or Antigravity rules manifest is not valid
+    /// JSON; init refuses to overwrite it so hand-authored content is never lost.
     #[error("existing settings are malformed: path={path} reason={reason} retryable=false")]
     MalformedSettings {
         /// The settings file that could not be parsed.
@@ -199,8 +238,8 @@ pub enum InitError {
         /// The parse error describing why it is invalid.
         reason: String,
     },
-    /// An existing `.claude/settings.json` is valid JSON but not a JSON object,
-    /// so hook entries cannot be merged into it.
+    /// An existing agent settings file or Antigravity rules manifest is valid
+    /// JSON but not a JSON object, so LGTM entries cannot be merged into it.
     #[error("existing settings are not a JSON object: path={path} retryable=false")]
     SettingsNotObject {
         /// The settings file whose root is not an object.
@@ -224,7 +263,8 @@ pub enum InitError {
         /// The event key whose value is not an array.
         event: String,
     },
-    /// An existing agent settings field cannot be safely merged.
+    /// An existing agent settings or Antigravity rules manifest field cannot be
+    /// safely merged.
     #[error(
         "existing settings field has the wrong type: path={path} field={field} retryable=false"
     )]
@@ -293,6 +333,16 @@ pub enum InitError {
         /// Each file that still holds newer content, with the reason.
         paths: String,
     },
+    /// Every file was installed, but recording the installation then failed.
+    #[error(
+        "files were installed but registering them for updates failed: {cause}; installed files were kept: {files}; fix the registration path, then rerun the same `lgtm init` command; until then `lgtm refresh` may not maintain these files"
+    )]
+    RegistrationIncomplete {
+        /// Why the installation record could not be written.
+        cause: String,
+        /// Each file this run changed, or a note that it changed none.
+        files: String,
+    },
     /// A destination path that must be written is a symlink; init refuses to
     /// follow it so a write can never land outside the repo.
     #[error("refusing to write through a symlink: path={path} retryable=false")]
@@ -310,6 +360,21 @@ pub enum InitError {
         /// Why the path cannot be written.
         reason: String,
     },
+}
+
+impl InitError {
+    /// Report a registration failure that came after `files` were installed.
+    #[must_use]
+    pub fn after_install(cause: impl std::fmt::Display, files: &[String]) -> Self {
+        Self::RegistrationIncomplete {
+            cause: cause.to_string(),
+            files: if files.is_empty() {
+                "none needed a change".to_string()
+            } else {
+                files.join(", ")
+            },
+        }
+    }
 }
 
 /// Outcome of a completed init, summarizing what was detected and written so the

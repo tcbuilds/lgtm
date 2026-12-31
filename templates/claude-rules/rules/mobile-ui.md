@@ -7,6 +7,20 @@ paths:
   - "**/*.android.{js,jsx,ts,tsx}"
   - "**/{mobile,react-native}/**/*.{js,jsx,ts,tsx,dart}"
   - "**/*.native.{js,jsx,ts,tsx}"
+trigger: glob
+globs: >-
+  **/ios/**/*.swift, **/ios/**/*.m, **/ios/**/*.mm, **/ios/**/*.h, **/ios/**/*.storyboard,
+  **/ios/**/*.xib, **/ios/**/*.js, **/ios/**/*.jsx, **/ios/**/*.ts, **/ios/**/*.tsx,
+  **/ios/**/*.dart, **/iosApp/**/*.swift, **/iosApp/**/*.m, **/iosApp/**/*.mm, **/iosApp/**/*.h,
+  **/iosApp/**/*.storyboard, **/iosApp/**/*.xib, **/iosApp/**/*.js, **/iosApp/**/*.jsx,
+  **/iosApp/**/*.ts, **/iosApp/**/*.tsx, **/iosApp/**/*.dart, **/*.ios.js, **/*.ios.jsx,
+  **/*.ios.ts, **/*.ios.tsx, **/android/**/*.kt, **/android/**/*.java, **/android/**/*.xml,
+  **/android/**/*.js, **/android/**/*.jsx, **/android/**/*.ts, **/android/**/*.tsx,
+  **/android/**/*.dart, **/*.android.js, **/*.android.jsx, **/*.android.ts, **/*.android.tsx,
+  **/mobile/**/*.js, **/mobile/**/*.jsx, **/mobile/**/*.ts, **/mobile/**/*.tsx, **/mobile/**/*.dart,
+  **/react-native/**/*.js, **/react-native/**/*.jsx, **/react-native/**/*.ts,
+  **/react-native/**/*.tsx, **/react-native/**/*.dart, **/*.native.js, **/*.native.jsx,
+  **/*.native.ts, **/*.native.tsx
 ---
 
 # Mobile UI

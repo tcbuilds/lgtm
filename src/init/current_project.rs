@@ -9,8 +9,8 @@ use super::fs::{preflight_file_targets, preflight_targets};
 use super::managed_refresh::AbsentPiSettings;
 use super::pi::ExtensionScope;
 use super::pi_installations::{
-    Identity, Installation, Tally, check_record, declared_binary, identify, managed_record,
-    persist, plan_extension, read_installation, record_path, refresh_managed, refresh_one,
+    Identity, Installation, Planned, Tally, declared_binary, identify, managed_record,
+    plan_extension, refresh_managed, refresh_one,
 };
 use super::{InitAgent, read_if_exists};
 use crate::pi_state::resolve_initialized_root;
@@ -19,53 +19,34 @@ const CONFIG: &str = ".lgtm/config.json";
 const EXTENSION: &str = ".pi/extensions/lgtm.ts";
 const REPORTED: [&str; 3] = [".pi/settings.json", ".pi/pi-lsp.json", EXTENSION];
 
-/// What happened to the current project.
-pub(super) struct Current {
-    /// The lines shown to the user, or why refreshing the project failed.
-    pub(super) report: Result<String, String>,
-    /// The confirmed extension, so that its registration is not processed
-    /// again, whether or not its refresh succeeded.
-    pub(super) target: Option<PathBuf>,
-}
-
-/// A project whose Pi extension is proven to be an owned one that runs this
-/// executable. The root is canonical, so it is a real directory.
-struct Confirmed {
-    root: PathBuf,
-    /// The path the extension declares, which resolves to this executable.
-    binary: PathBuf,
-}
-
+/// Refresh the confirmed project, and return the lines shown to the user or why
+/// refreshing it failed.
 pub(super) fn refresh(
-    cwd: Option<&Path>,
-    home_root: &Path,
+    planned: &mut Planned,
     home: &Path,
-    binary: &Path,
     tally: &mut Tally,
-) -> Current {
-    let project = match confirm(cwd, home_root, binary) {
-        Ok(project) => project,
-        Err(reason) => {
-            return Current {
-                report: Ok(reason),
-                target: None,
-            };
-        }
+) -> Result<String, String> {
+    let root = match &planned.installation.managed {
+        Some(managed) => managed.root.clone(),
+        None => return Err("the current project has no managed record".to_string()),
     };
-    let report = apply(&project, home, tally).map_err(|error| {
+    apply(&root, planned, home, tally).map_err(|error| {
         format!(
             "refresh current project {} ({error}); binary is installed, repair and run lgtm refresh",
-            project.root.display()
+            root.display()
         )
-    });
-    Current {
-        report,
-        target: Some(project.root.join(EXTENSION)),
-    }
+    })
 }
 
-// The error is the one-line reason that nothing is adopted.
-fn confirm(cwd: Option<&Path>, home_root: &Path, binary: &Path) -> Result<Confirmed, String> {
+/// Find the project whose Pi extension is proven to be an owned one that runs
+/// this executable, without writing. The result knows no guidance yet, and its
+/// root is canonical, so it is a real directory. The error is the one-line reason
+/// that nothing is adopted.
+pub(super) fn confirm(
+    cwd: Option<&Path>,
+    home_root: &Path,
+    binary: &Path,
+) -> Result<Installation, String> {
     let cwd = cwd.ok_or("Current project: none, the current directory is unusable.")?;
     let root = resolve_initialized_root(cwd);
     if let Some(config) = linked_config(cwd, root.as_deref()) {
@@ -80,9 +61,15 @@ fn confirm(cwd: Option<&Path>, home_root: &Path, binary: &Path) -> Result<Confir
     }
     let declared = owned_extension(&root, binary)
         .map_err(|reason| format!("Current project {} not adopted: {reason}.", root.display()))?;
-    Ok(Confirmed {
-        root,
+    let mut managed = managed_record(&root, InitAgent::Pi, false, false);
+    managed.guidance.clear();
+    Ok(Installation {
+        version: 1,
+        target: root.join(EXTENSION),
+        // The path the extension declares, which resolves to this executable.
         binary: declared,
+        global: false,
+        managed: Some(managed),
     })
 }
 
@@ -144,12 +131,17 @@ fn owned_extension(root: &Path, binary: &Path) -> Result<PathBuf, String> {
 }
 
 // Refresh, and describe the three reported files whether or not it succeeded.
-fn apply(project: &Confirmed, home: &Path, tally: &mut Tally) -> Result<String, String> {
-    let files = REPORTED.map(|relative| project.root.join(relative));
+fn apply(
+    root: &Path,
+    planned: &mut Planned,
+    home: &Path,
+    tally: &mut Tally,
+) -> Result<String, String> {
+    let files = REPORTED.map(|relative| root.join(relative));
     // A file that cannot be read makes the refresh fail and say why.
     let read = |path: &PathBuf| read_if_exists(path).ok().flatten();
     let before = files.each_ref().map(read);
-    let outcome = write(project, home);
+    let outcome = write(planned, home);
     let mut states = String::new();
     for ((relative, path), before) in REPORTED.iter().zip(&files).zip(before) {
         let state = match (before, read(path)) {
@@ -163,47 +155,26 @@ fn apply(project: &Confirmed, home: &Path, tally: &mut Tally) -> Result<String, 
     match outcome {
         Ok(writes) => {
             tally.record(writes);
-            Ok(format!(
-                "Current project {}:{states}",
-                project.root.display()
-            ))
+            Ok(format!("Current project {}:{states}", root.display()))
         }
         Err(error) => Err(format!("{error}{states}\n")),
     }
 }
 
-// Whatever can be checked in advance is, so that a foreign extension backup or a
-// full registry leaves the project untouched.
-fn write(project: &Confirmed, home: &Path) -> Result<usize, String> {
-    let mut installation = installation(project, home)?;
-    plan_extension(&installation)?;
-    check_record(home, &installation).map_err(|error| error.to_string())?;
-    let managed = refresh_managed(&mut installation, home, AbsentPiSettings::Create)?
+// Whatever can be checked in advance is, so that a foreign extension backup
+// leaves the project untouched.
+fn write(planned: &mut Planned, home: &Path) -> Result<usize, String> {
+    let Planned {
+        installation,
+        admission,
+    } = planned;
+    plan_extension(installation)?;
+    let managed = refresh_managed(installation, home, AbsentPiSettings::Create)?
         .ok_or("the project root disappeared")?;
-    let extension = refresh_one(&installation)?;
-    persist(home, installation).map_err(|error| error.to_string())?;
+    admission.check_deadline()?;
+    let extension = refresh_one(installation)?;
+    admission
+        .persist(home, installation)
+        .map_err(|error| error.to_string())?;
     Ok(managed + extension)
-}
-
-// The existing record is kept. A new one knows no guidance, so that only
-// guidance files that exist are refreshed.
-fn installation(project: &Confirmed, home: &Path) -> Result<Installation, String> {
-    let mut managed = managed_record(&project.root, InitAgent::Pi, false, false);
-    managed.guidance.clear();
-    let mut installation = Installation {
-        version: 1,
-        target: project.root.join(EXTENSION),
-        binary: project.binary.clone(),
-        global: false,
-        managed: Some(managed),
-    };
-    let record = record_path(home, &installation);
-    if fs::symlink_metadata(&record).is_ok()
-        && let Some(existing) = read_installation(&record)?.managed
-        && let Some(managed) = installation.managed.as_mut()
-    {
-        managed.guidance = existing.guidance;
-        managed.codex_digest = existing.codex_digest;
-    }
-    Ok(installation)
 }

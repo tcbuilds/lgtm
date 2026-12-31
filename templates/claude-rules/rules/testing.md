@@ -8,6 +8,13 @@ paths:
   - "**/tests/**"
   - "**/*{_,-}tests/**"
   - "**/__tests__/**"
+trigger: glob
+globs: >-
+  **/*.py, **/*.rs, **/*.ts, **/*.tsx, **/*.js, **/*.jsx, **/*.mjs, **/*.cjs, **/*.go, **/*.java,
+  **/*.kt, **/*.kts, **/*.cs, **/*.c, **/*.cc, **/*.cpp, **/*.cxx, **/*.h, **/*.hh, **/*.hpp,
+  **/*.hxx, **/test_*.py, **/*_test.py, **/*_test.go, **/*_test.rs, **/*.test.ts, **/*.test.tsx,
+  **/*.test.js, **/*.test.jsx, **/*.spec.ts, **/*.spec.tsx, **/*.spec.js, **/*.spec.jsx,
+  **/tests/**, **/*_tests/**, **/*-tests/**, **/__tests__/**
 headings: ["Testing Standards"]
 rules:
   [

@@ -3,6 +3,27 @@
 This guide describes the observer-only source change. It is not a claim that
 an installed release or running Claude session has already changed.
 
+## Set up
+
+```bash
+lgtm init                 # Claude Code, Pi, and Antigravity together
+lgtm init --agent claude  # Claude Code only
+```
+
+Both write the hooks in `.claude/settings.json` and the 34 rule files under
+`.claude/rules/`, plus the shared `.lgtm/` files and ignore rule. The first also
+sets up [Pi](pi.md) and [Antigravity](antigravity.md) in the same batch, with a
+compact block in `AGENTS.md`. Up to v0.17.0, plain `lgtm init` set up Claude Code
+only.
+
+`lgtm init --agent claude --rules-only` writes the rule files and nothing else in
+the project. Add `--dry-run` to preview a full setup; it cannot be combined with
+`--rules-only`.
+
+All three agents share `.claude/rules/`. Claude Code uses the `paths` field in
+each file; the `trigger` and `globs` fields are for Antigravity. Editing an
+installed rule changes the guidance that agents read, not LGTM's checks.
+
 ## Automatic behavior
 
 - Session and prompt hooks provide relevant engineering guidance.
@@ -55,6 +76,38 @@ Source changes alone do not replace an installed binary or loaded hooks.
 Update and refresh only through an owner-approved rollout, then restart the
 agent as needed. Keep custom settings and existing backups. Rollback requires
 the matching prior binary and hook files; it restores the older behavior.
+
+## Live rule-loading checklist
+
+Every step below is **pending**. Use an isolated Claude Code profile and a
+throwaway Git repository. Do not copy credentials or change your normal profile.
+For each step, record the LGTM and Claude Code versions and which rule files the
+session shows as loaded. A model's claim that it read a rule is not evidence, and
+a login failure proves nothing about support.
+
+Run `lgtm init` once in the repository, and use a fresh session for each file.
+
+| Open | Expect from `.claude/rules/` | Expect from `.claude/rules/patterns/` |
+| --- | --- | --- |
+| `src/lib.rs` | `rust.md` | `rust.md` |
+| `src/app.ts` | `typescript.md` | `typescript.md` |
+| `src/app.py` | `python.md` | `python.md` |
+| `src/state/store.rs` | `rust.md`, `state-and-concurrency.md` | `rust.md` |
+| `README.md` (control) | None of the files above | None of the files above |
+
+Rules that apply to every file, such as `security.md`, can load for the control
+too.
+
+- [ ] **Rule and pattern origins (pending):** open each file in the table and
+  record the path that each rule was loaded from. Both columns must come from the
+  project's own directories, not from `$HOME/.claude/rules/`.
+- [ ] **Neutral control (pending):** open the root `README.md` and expect no
+  language, pattern, or state rule from the table.
+- [ ] **Rule text (pending):** expect the body of each rule only, without raw
+  frontmatter. The `trigger` and `globs` fields must have no visible effect.
+
+The [Antigravity checklist](antigravity.md#live-verification-checklist) and the
+[Pi checklist](pi.md#live-rule-loading-checklist) cover the same installed files.
 
 See [the architecture decision](../adr/0017-observer-hooks-and-explicit-checks.md)
 for scope and trade-offs.

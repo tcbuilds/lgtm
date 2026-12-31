@@ -113,6 +113,21 @@ pub(super) fn preflight_targets(root: &Path, paths: &[&Path]) -> Result<(), Init
     Ok(())
 }
 
+/// Validate a directory that init creates if it is absent. It and its ancestors
+/// below `root` must be absent or real directories; its contents are not checked.
+pub(super) fn preflight_dir_target(root: &Path, dir: &Path) -> Result<(), InitError> {
+    preflight_targets(root, &[dir])?;
+    if let Ok(metadata) = std::fs::symlink_metadata(dir)
+        && !metadata.is_dir()
+    {
+        return Err(InitError::UnwritableTarget {
+            path: dir.to_path_buf(),
+            reason: "directory destination exists and is not a directory".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Validate file destinations before any directory is created or file is staged.
 ///
 /// Existing destinations must be regular files. This catches a directory, FIFO,
