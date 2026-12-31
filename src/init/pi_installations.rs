@@ -57,6 +57,29 @@ pub(crate) fn register(
     persist(home, installation)
 }
 
+/// Make every registration check for a global init before it changes a file. The
+/// extension, and even the home directory, may not exist yet.
+pub(super) fn check_global_registration(home: &Path, binary: &str) -> Result<(), InitError> {
+    let root = match std::fs::canonicalize(home) {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => home.to_path_buf(),
+        Err(source) => {
+            return Err(InitError::Read {
+                path: home.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let installation = Installation {
+        version: 1,
+        target: root.join(".pi/agent/extensions/lgtm.ts"),
+        binary: PathBuf::from(binary),
+        global: true,
+        managed: Some(managed_record(&root, super::InitAgent::Pi, true, false)),
+    };
+    recorded_scope(home, &installation).map(|_| ())
+}
+
 /// Register a global init, the only caller that starts tracking the personal
 /// Antigravity manifest.
 pub(super) fn register_global(home: &Path, target: &Path, binary: &str) -> Result<(), InitError> {
@@ -68,29 +91,103 @@ pub(super) fn register_global(home: &Path, target: &Path, binary: &str) -> Resul
     persist(home, installation)
 }
 
-/// The guidance recorded for this same installation, if it is registered.
-fn recorded_guidance(home: &Path, installation: &Installation) -> Result<Vec<PathBuf>, InitError> {
+/// The managed scope recorded for this same installation, if it is registered.
+pub(super) fn recorded_scope(
+    home: &Path,
+    installation: &Installation,
+) -> Result<Option<ManagedInstallation>, InitError> {
     check_record(home, installation)?;
     let path = record_path(home, installation);
     if read_if_exists(&path)?.is_none() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let recorded = read_installation(&path).map_err(|reason| InitError::UnwritableTarget {
+    let reject = |reason: String| InitError::UnwritableTarget {
         path: path.clone(),
         reason,
-    })?;
+    };
+    let recorded = read_installation(&path).map_err(reject)?;
     if !is_same_installation(&recorded, installation) {
-        return Err(InitError::UnwritableTarget {
-            path,
-            reason:
-                "the registration describes a different installation; move it aside, then retry"
-                    .to_string(),
-        });
+        return Err(reject(
+            "the registration describes a different installation; move it aside, then retry"
+                .to_string(),
+        ));
     }
-    Ok(recorded
-        .managed
+    if let Some(managed) = &recorded.managed {
+        recorded_selection(&recorded, managed).map_err(reject)?;
+    }
+    Ok(recorded.managed)
+}
+
+fn recorded_guidance(home: &Path, installation: &Installation) -> Result<Vec<PathBuf>, InitError> {
+    Ok(recorded_scope(home, installation)?
         .map(|managed| managed.guidance)
         .unwrap_or_default())
+}
+
+/// What a validated record lets a refresh maintain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordedSelection {
+    /// Whose hooks, settings, and extension belong to the record.
+    adapter: super::InitAgent,
+    guidance: super::InitAgent,
+}
+
+/// Recover the selection behind a record. Its target must be the fixed one for
+/// its adapter, and its guidance list only answers whether the project's own
+/// manifest is enrolled; no path in it becomes a destination.
+fn recorded_selection(
+    installation: &Installation,
+    managed: &ManagedInstallation,
+) -> Result<RecordedSelection, String> {
+    use super::InitAgent::{Antigravity, Claude, Codex, Pi};
+    let adapter = match managed.agent.as_str() {
+        "claude" => Claude,
+        "codex" => Codex,
+        "pi" => Pi,
+        "antigravity" => Antigravity,
+        _ => return Err("registered adapter is unsupported".to_string()),
+    };
+    if !managed.root.is_absolute() || !installation.target.starts_with(&managed.root) {
+        return Err("registered installation root is invalid".to_string());
+    }
+    let expected = if installation.global {
+        if adapter != Pi || managed.rules_only {
+            return Err("registered global installation is not a Pi extension".to_string());
+        }
+        ".pi/agent/extensions/lgtm.ts"
+    } else {
+        let scope = if managed.rules_only {
+            RegistrationScope::RulesOnly
+        } else {
+            RegistrationScope::Full
+        };
+        record_identity(adapter, scope).target
+    };
+    if installation.target != managed.root.join(expected) {
+        if adapter == Pi && !managed.rules_only {
+            return Err("registered path is not a Pi extension location".to_string());
+        }
+        return Err(format!(
+            "registered target does not match its adapter ({}, expected {expected})",
+            managed.agent
+        ));
+    }
+    let guidance = if is_combined(managed, installation.global, &managed.guidance) {
+        super::InitAgent::ProjectDefault
+    } else {
+        adapter
+    };
+    Ok(RecordedSelection { adapter, guidance })
+}
+
+/// Whether a project record stands for a default init: a Pi record, or the
+/// Claude record left beside a foreign Pi extension, that enrolls the manifest.
+fn is_combined(managed: &ManagedInstallation, global: bool, guidance: &[PathBuf]) -> bool {
+    let is_default_adapter =
+        managed.agent == "pi" || (managed.agent == "claude" && !managed.rules_only);
+    !global
+        && is_default_adapter
+        && guidance.contains(&BridgeScope::WorkspaceWithEntry.target(&managed.root))
 }
 
 /// The binary and rules-only flag may change between two inits of one target.
@@ -112,23 +209,14 @@ fn retain_recorded_guidance(installation: &mut Installation, previous: &[PathBuf
     let Some(managed) = installation.managed.as_mut() else {
         return;
     };
-    let (bridge, retained) = if installation.global {
+    if installation.global {
         let bridge = BridgeScope::Global.target(&managed.root);
-        (bridge.clone(), vec![bridge])
-    } else {
-        (
-            BridgeScope::WorkspaceWithEntry.target(&managed.root),
-            super::rules::target_paths(&managed.root, super::InitAgent::ProjectDefault),
-        )
-    };
-    let can_be_combined = matches!(managed.agent.as_str(), "pi" | "claude");
-    if !can_be_combined || !previous.contains(&bridge) {
-        return;
-    }
-    for path in retained {
-        if !managed.guidance.contains(&path) {
-            managed.guidance.push(path);
+        if previous.contains(&bridge) && !managed.guidance.contains(&bridge) {
+            managed.guidance.push(bridge);
         }
+    } else if is_combined(managed, false, previous) {
+        managed.guidance =
+            super::rules::target_paths(&managed.root, super::InitAgent::ProjectDefault);
     }
 }
 
@@ -514,19 +602,14 @@ pub(super) fn refresh_managed(
     home: &Path,
     absent_pi_settings: AbsentPiSettings,
 ) -> Result<Option<usize>, String> {
+    let selection = match &installation.managed {
+        Some(managed) => recorded_selection(installation, managed)?,
+        None => return Ok(Some(0)),
+    };
     let Some(managed) = installation.managed.as_mut() else {
         return Ok(Some(0));
     };
-    let agent = match managed.agent.as_str() {
-        "claude" => super::InitAgent::Claude,
-        "codex" => super::InitAgent::Codex,
-        "pi" => super::InitAgent::Pi,
-        "antigravity" => super::InitAgent::Antigravity,
-        _ => return Err("registered adapter is unsupported".to_string()),
-    };
-    if !managed.root.is_absolute() || !installation.target.starts_with(&managed.root) {
-        return Err("registered installation root is invalid".to_string());
-    }
+    let agent = selection.adapter;
     let metadata = match std::fs::symlink_metadata(&managed.root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -544,6 +627,7 @@ pub(super) fn refresh_managed(
     let count = super::managed_refresh::refresh(&super::managed_refresh::Request {
         root: &managed.root,
         agent,
+        guidance: selection.guidance,
         is_global: installation.global,
         rules_only: managed.rules_only,
         known_guidance: &managed.guidance,
@@ -853,6 +937,239 @@ mod tests {
                 prepare().map(|_| ()),
                 Err(InitError::UnwritableTarget { .. })
             ));
+            assert_eq!(fs::read_to_string(&path).expect("record"), contents);
+        }
+    }
+
+    const BRIDGE: &str = ".agents/rules.json";
+    const STALE_HOOKS: &str = r#"{"hooks":{"PreToolUse":[{"matcher":"Stale","hooks":[{"type":"command","command":"lgtm hook pre-tool-use"}]}]}}"#;
+
+    /// A project whose managed files are all out of date.
+    fn stale_project(name: &str) -> Project {
+        let project = Project::new(name);
+        for (file, contents) in [
+            (".lgtm/config.json", "{}"),
+            (".claude/settings.json", STALE_HOOKS),
+            (".claude/rules/rust.md", "stale"),
+            (".pi/extensions/lgtm.ts", "// owner extension"),
+            (BRIDGE, r#"{"owner":1}"#),
+            (
+                "AGENTS.md",
+                "# Owner\n<!-- lgtm-pi-guidance:start -->\nstale\n<!-- lgtm-pi-guidance:end -->\n",
+            ),
+        ] {
+            project.write(file, contents);
+        }
+        project
+    }
+
+    impl Project {
+        fn write(&self, file: &str, contents: &str) {
+            let path = self.0.join(file);
+            fs::create_dir_all(path.parent().expect("parent")).expect("directory");
+            fs::write(path, contents).expect("file");
+        }
+
+        fn read(&self, file: &str) -> Option<String> {
+            fs::read_to_string(self.0.join(file)).ok()
+        }
+
+        fn refresh(&self, installation: &mut Installation) -> Result<Option<usize>, String> {
+            refresh_managed(installation, &self.0, AbsentPiSettings::Keep)
+        }
+    }
+
+    #[test]
+    fn refresh_maintains_exactly_the_recorded_selection() {
+        use crate::init::InitAgent::{Antigravity, Claude, Pi, ProjectDefault};
+        use RegistrationScope::{ForeignPiExtension, Full, RulesOnly};
+        // Which of the hooks, the entry document, and the manifest change.
+        for (agent, scope, hooks, entry, bridge) in [
+            (ProjectDefault, Full, true, true, true),
+            (ProjectDefault, RulesOnly, false, true, true),
+            (ProjectDefault, ForeignPiExtension, true, true, true),
+            (Antigravity, Full, false, false, true),
+            (Antigravity, RulesOnly, false, false, true),
+            (Claude, Full, true, false, false),
+            (Claude, RulesOnly, false, false, false),
+            (Pi, Full, false, true, false),
+            (Pi, RulesOnly, false, true, false),
+        ] {
+            let case = format!("{agent:?}-{scope:?}");
+            let project = stale_project(&case);
+            let files = [".claude/settings.json", "AGENTS.md", BRIDGE];
+            let before = files.map(|file| project.read(file));
+            let mut installation = project
+                .prepare(agent, scope)
+                .expect("prepared")
+                .installation;
+            let guidance = installation.managed.clone().expect("managed").guidance;
+
+            project.refresh(&mut installation).expect("refresh");
+
+            let after = files.map(|file| project.read(file));
+            let changed: Vec<bool> = before.iter().zip(&after).map(|(a, b)| a != b).collect();
+            assert_eq!(changed, [hooks, entry, bridge], "{case}");
+            assert_ne!(
+                project.read(".claude/rules/rust.md").as_deref(),
+                Some("stale")
+            );
+            let extension = project.read(".pi/extensions/lgtm.ts");
+            assert_eq!(extension.as_deref(), Some("// owner extension"), "{case}");
+            assert!(!project.0.join(".pi/settings.json").exists(), "{case}");
+            let kept = installation.managed.as_ref().expect("managed");
+            assert_eq!(kept.guidance, guidance, "{case}: scope must survive");
+            assert_eq!(project.refresh(&mut installation), Ok(Some(0)), "{case}");
+        }
+    }
+
+    #[test]
+    fn deleted_manifest_and_entry_block_stay_deleted() {
+        let agent = crate::init::InitAgent::ProjectDefault;
+        let project = stale_project("opt-out");
+        let mut installation = project
+            .prepare(agent, RegistrationScope::Full)
+            .expect("prepared")
+            .installation;
+        project.write("AGENTS.md", "# Owner only\n");
+        project.refresh(&mut installation).expect("refresh");
+        assert_eq!(project.read("AGENTS.md").as_deref(), Some("# Owner only\n"));
+        let manifest = project.read(BRIDGE).expect("manifest");
+        assert!(
+            !manifest.contains("standards.md"),
+            "the only entry copy must load"
+        );
+
+        fs::remove_file(project.0.join(BRIDGE)).expect("delete manifest");
+        for _ in 0..2 {
+            assert_eq!(project.refresh(&mut installation), Ok(Some(0)));
+        }
+        assert!(!project.0.join(BRIDGE).exists());
+    }
+
+    #[test]
+    fn an_unusable_manifest_or_entry_marker_stops_the_whole_project_batch() {
+        let oversized = " ".repeat(crate::init::MAX_READ_BYTES as usize + 1);
+        let orphan = "<!-- lgtm-pi-guidance:start -->\n";
+        for (name, file, contents) in [
+            ("malformed", BRIDGE, "{"),
+            ("oversized", BRIDGE, oversized.as_str()),
+            ("orphan", "AGENTS.md", orphan),
+        ] {
+            for agent in [
+                crate::init::InitAgent::ProjectDefault,
+                crate::init::InitAgent::Antigravity,
+            ] {
+                let project = stale_project(&format!("{name}-{agent:?}"));
+                project.write(file, contents);
+                let mut installation = project
+                    .prepare(agent, RegistrationScope::Full)
+                    .expect("prepared")
+                    .installation;
+                project.refresh(&mut installation).expect_err(name);
+                assert_eq!(
+                    project.read(".claude/rules/rust.md").as_deref(),
+                    Some("stale")
+                );
+                let hooks = project.read(".claude/settings.json");
+                assert_eq!(hooks.as_deref(), Some(STALE_HOOKS));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_manifest_stops_the_batch_and_a_refreshed_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let agent = crate::init::InitAgent::ProjectDefault;
+        let project = stale_project("linked");
+        let bridge = project.0.join(BRIDGE);
+        let mut installation = project
+            .prepare(agent, RegistrationScope::Full)
+            .expect("prepared")
+            .installation;
+        fs::rename(&bridge, project.0.join("owner.json")).expect("move manifest");
+        std::os::unix::fs::symlink(project.0.join("owner.json"), &bridge).expect("link");
+        project
+            .refresh(&mut installation)
+            .expect_err("linked manifest");
+        assert_eq!(
+            project.read(".claude/rules/rust.md").as_deref(),
+            Some("stale")
+        );
+        assert_eq!(
+            project.read("owner.json").as_deref(),
+            Some(r#"{"owner":1}"#)
+        );
+
+        fs::remove_file(&bridge).expect("unlink");
+        project.write(BRIDGE, "{}");
+        fs::set_permissions(&bridge, fs::Permissions::from_mode(0o644)).expect("mode");
+        project.refresh(&mut installation).expect("refresh");
+        let mode = fs::metadata(&bridge)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[test]
+    fn a_record_whose_target_or_adapter_does_not_match_is_not_refreshed() {
+        let project = stale_project("mismatch");
+        let agent = crate::init::InitAgent::ProjectDefault;
+        let valid = project
+            .prepare(agent, RegistrationScope::Full)
+            .expect("prepared")
+            .installation;
+        let edits: [fn(&mut Installation); 4] = [
+            |record| record.target.set_file_name("other.ts"),
+            |record| record.global = true,
+            |record| record.managed.as_mut().expect("managed").rules_only = true,
+            |record| record.managed.as_mut().expect("managed").agent = "codex".to_string(),
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            let mut installation = valid.clone();
+            edit(&mut installation);
+            project
+                .refresh(&mut installation)
+                .expect_err("mismatched record");
+            let rule = project.read(".claude/rules/rust.md");
+            assert_eq!(rule.as_deref(), Some("stale"), "edit {index}");
+        }
+    }
+
+    #[test]
+    fn global_init_rejects_a_corrupt_or_mismatched_record_before_any_write() {
+        let home = Project::new("global-precheck");
+        let run = || crate::init::run_global(&home.0, false);
+        run().expect("first global init");
+        run().expect("a valid record is accepted");
+        let registry = registry(&home.0);
+        let entry = fs::read_dir(registry).expect("registry").next();
+        let path = entry.expect("record").expect("entry").path();
+        let mut other = read_installation(&path).expect("record");
+        other.managed.as_mut().expect("managed").root = home.0.join("elsewhere");
+        for contents in [
+            "{".to_string(),
+            serde_json::to_string(&other).expect("JSON"),
+        ] {
+            fs::write(&path, &contents).expect("record");
+            home.write(".claude/rules/rust.md", "stale");
+            home.write(".gemini/config/rules.json", "{}");
+            assert!(matches!(run(), Err(InitError::UnwritableTarget { .. })));
+            assert_eq!(home.read(".claude/rules/rust.md").as_deref(), Some("stale"));
+            assert_eq!(
+                home.read(".gemini/config/rules.json").as_deref(),
+                Some("{}")
+            );
+            let backups = fs::read_dir(home.0.join(".claude/rules"))
+                .expect("rules")
+                .filter(|entry| {
+                    let name = entry.as_ref().expect("entry").file_name();
+                    name.to_string_lossy().ends_with(".bak")
+                })
+                .count();
+            assert_eq!(backups, 0);
             assert_eq!(fs::read_to_string(&path).expect("record"), contents);
         }
     }

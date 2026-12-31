@@ -123,8 +123,10 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         });
     }
 
+    let binary = pi::hook_binary()?;
+    super::pi_installations::check_global_registration(home, &binary)?;
     stage_and_commit(changes)?;
-    super::pi_installations::register_global(home, &pi_extension, &pi::hook_binary()?)?;
+    super::pi_installations::register_global(home, &pi_extension, &binary)?;
     notes.push(
         "LGTM-managed global files registered for automatic refresh by lgtm update".to_string(),
     );

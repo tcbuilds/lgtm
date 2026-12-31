@@ -309,16 +309,7 @@ pub(super) fn plan(
         plan_codex_document(&target, document.as_bytes(), &mut planned, &mut outcome)?;
         return Ok((planned, outcome));
     }
-    for (relative, contents) in TEMPLATES {
-        let target = root.join(PREFIX).join(relative);
-        plan_one(
-            &target,
-            (*relative).to_string(),
-            contents.as_bytes(),
-            &mut planned,
-            &mut outcome,
-        )?;
-    }
+    plan_catalog(root, &mut planned, &mut outcome)?;
     if agent.includes_pi() {
         plan_pi_guidance(&root.join(AGENTS_FILE), &mut planned, &mut outcome)?;
     }
@@ -327,6 +318,69 @@ pub(super) fn plan(
         plan_bridge(root, scope, &mut planned, &mut outcome)?;
     }
     Ok((planned, outcome))
+}
+
+fn plan_catalog(
+    root: &Path,
+    planned: &mut Vec<PlannedRuleWrite>,
+    outcome: &mut Installed,
+) -> Result<(), InitError> {
+    for (relative, contents) in TEMPLATES {
+        let target = root.join(PREFIX).join(relative);
+        plan_one(
+            &target,
+            (*relative).to_string(),
+            contents.as_bytes(),
+            planned,
+            outcome,
+        )?;
+    }
+    Ok(())
+}
+
+/// Plan the guidance a refresh may change. Unlike [`plan`], an entry block or a
+/// manifest that is gone stays gone: removing either is an explicit opt-out.
+pub(super) fn plan_refresh(
+    root: &Path,
+    agent: InitAgent,
+    known: &[PathBuf],
+) -> Result<Vec<PlannedRuleWrite>, InitError> {
+    if agent == InitAgent::Codex {
+        return Ok(plan(root, agent)?.0);
+    }
+    let mut planned = Vec::new();
+    let mut outcome = Installed::default();
+    plan_catalog(root, &mut planned, &mut outcome)?;
+    let entry = root.join(AGENTS_FILE);
+    let has_block = agent.includes_pi()
+        && match read_if_exists(&entry)? {
+            Some(existing) => find_pi_guidance(&entry, &existing)?.is_some(),
+            None => false,
+        };
+    if has_block {
+        plan_pi_guidance(&entry, &mut planned, &mut outcome)?;
+    }
+    if agent.includes_bridge() && is_tracked_bridge_present(root, known)? {
+        // Without a block, `AGENTS.md` no longer supplies the entry rule.
+        let scope = if has_block {
+            BridgeScope::WorkspaceWithEntry
+        } else {
+            bridge_scope(root, InitAgent::Antigravity)?
+        };
+        plan_bridge(root, scope, &mut planned, &mut outcome)?;
+    }
+    Ok(planned)
+}
+
+/// A linked manifest is an error, not an absent one.
+fn is_tracked_bridge_present(root: &Path, known: &[PathBuf]) -> Result<bool, InitError> {
+    let target = BridgeScope::WorkspaceOnly.target(root);
+    if !known.contains(&target) {
+        return Ok(false);
+    }
+    preflight_targets(root, &[&target])?;
+    preflight_file_targets(&[&target])?;
+    Ok(read_if_exists(&target)?.is_some())
 }
 
 /// Choose whether the bridge may leave the entry rule to `AGENTS.md`. The

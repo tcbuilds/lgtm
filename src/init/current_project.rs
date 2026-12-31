@@ -10,7 +10,7 @@ use super::managed_refresh::AbsentPiSettings;
 use super::pi::ExtensionScope;
 use super::pi_installations::{
     Identity, Installation, Tally, check_record, declared_binary, identify, managed_record,
-    persist, plan_extension, read_installation, record_path, refresh_managed, refresh_one,
+    persist, plan_extension, recorded_scope, refresh_managed, refresh_one,
 };
 use super::{InitAgent, read_if_exists};
 use crate::pi_state::resolve_initialized_root;
@@ -185,8 +185,9 @@ fn write(project: &Confirmed, home: &Path) -> Result<usize, String> {
     Ok(managed + extension)
 }
 
-// The existing record is kept. A new one knows no guidance, so that only
-// guidance files that exist are refreshed.
+// The guidance recorded for this same installation is kept, and with it the
+// scope of a default init. A new record knows no guidance, so that only guidance
+// files that exist are refreshed and an owner's manifest is not adopted.
 fn installation(project: &Confirmed, home: &Path) -> Result<Installation, String> {
     let mut managed = managed_record(&project.root, InitAgent::Pi, false, false);
     managed.guidance.clear();
@@ -197,9 +198,8 @@ fn installation(project: &Confirmed, home: &Path) -> Result<Installation, String
         global: false,
         managed: Some(managed),
     };
-    let record = record_path(home, &installation);
-    if fs::symlink_metadata(&record).is_ok()
-        && let Some(existing) = read_installation(&record)?.managed
+    let recorded = recorded_scope(home, &installation).map_err(|error| error.to_string())?;
+    if let Some(existing) = recorded
         && let Some(managed) = installation.managed.as_mut()
     {
         managed.guidance = existing.guidance;

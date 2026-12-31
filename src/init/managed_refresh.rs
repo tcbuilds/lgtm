@@ -35,7 +35,10 @@ pub(super) enum AbsentPiSettings {
 /// One registered or adopted installation to refresh.
 pub(super) struct Request<'a> {
     pub(super) root: &'a Path,
+    /// Whose hooks, settings, and extension LGTM manages here.
     pub(super) agent: InitAgent,
+    /// Which guidance is installed; wider than `agent` for a default init.
+    pub(super) guidance: InitAgent,
     pub(super) is_global: bool,
     pub(super) rules_only: bool,
     pub(super) known_guidance: &'a [PathBuf],
@@ -48,6 +51,7 @@ pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
     let &Request {
         root,
         agent,
+        guidance,
         is_global,
         rules_only,
         known_guidance,
@@ -56,8 +60,12 @@ pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
         absent_pi_settings,
     } = request;
     let mut writes = Vec::new();
-    let guidance_agent = if is_global { InitAgent::Claude } else { agent };
-    plan_guidance(root, guidance_agent, known_guidance, &mut writes)?;
+    let guidance = if is_global {
+        InitAgent::Claude
+    } else {
+        guidance
+    };
+    plan_guidance(root, guidance, known_guidance, &mut writes)?;
     if agent == InitAgent::Codex && !is_global {
         plan_codex_guidance(root, codex_digest, &mut writes)?;
     }
@@ -66,7 +74,7 @@ pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
         plan_global_bridge(root, home, known_guidance, &mut writes)?;
     }
     if !rules_only {
-        if is_global || agent == InitAgent::Claude {
+        if guidance.includes_claude_hooks() {
             plan_hooks(
                 &root.join(".claude/settings.json"),
                 InitAgent::Claude,
@@ -154,8 +162,7 @@ fn plan_guidance(
     known: &[PathBuf],
     writes: &mut Vec<(PathBuf, Vec<u8>)>,
 ) -> Result<(), InitError> {
-    let (planned, _) = rules::plan(root, agent)?;
-    for write in planned {
+    for write in rules::plan_refresh(root, agent, known)? {
         let existing = read_if_exists(&write.path)?;
         if write.path.starts_with(root.join(".claude/rules"))
             && !root.join(".claude/rules").is_dir()
@@ -163,16 +170,6 @@ fn plan_guidance(
             continue;
         }
         if existing.is_none() && (known.is_empty() || known.contains(&write.path)) {
-            continue;
-        }
-        // Removing the owned marker is an explicit opt-out, not an invitation
-        // for the updater to insert it again.
-        if agent == InitAgent::Pi
-            && write.path == root.join("AGENTS.md")
-            && existing
-                .as_deref()
-                .is_none_or(|text| !text.contains("<!-- lgtm-pi-guidance:start -->"))
-        {
             continue;
         }
         if let Some(backup) = write.backup {
@@ -295,8 +292,8 @@ fn write_batch_with(
         if let Some(parent) = path.parent() {
             create_dir_all(parent)?;
         }
-        // These two are ordinary project files, not owner-only state.
-        let mode = if [".pi/settings.json", ".pi/pi-lsp.json"]
+        // These are ordinary project files, not owner-only state.
+        let mode = if [".pi/settings.json", ".pi/pi-lsp.json", ".agents/rules.json"]
             .iter()
             .any(|relative| path == root.join(relative))
         {
@@ -379,6 +376,7 @@ mod tests {
         refresh(&Request {
             root: &scratch.0,
             agent: InitAgent::Pi,
+            guidance: InitAgent::Pi,
             is_global: true,
             rules_only: false,
             known_guidance: known,
