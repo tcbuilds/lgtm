@@ -2,6 +2,9 @@
 description: LGTM Java and Kotlin engineering rules.
 paths:
   - "**/*.{java,kt,kts}"
+trigger: glob
+globs: >-
+  **/*.java, **/*.kt, **/*.kts
 headings: ["Java", "Kotlin"]
 rules:
   [

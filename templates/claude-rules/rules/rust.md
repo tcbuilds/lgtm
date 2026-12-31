@@ -2,6 +2,9 @@
 description: LGTM Rust engineering rules.
 paths:
   - "**/*.rs"
+trigger: glob
+globs: >-
+  **/*.rs
 headings: ["Rust"]
 rules:
   [

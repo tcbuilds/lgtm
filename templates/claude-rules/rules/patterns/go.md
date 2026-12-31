@@ -2,6 +2,9 @@
 description: LGTM Go design patterns.
 paths:
   - "**/*.go"
+trigger: glob
+globs: >-
+  **/*.go
 ---
 
 # Go Patterns

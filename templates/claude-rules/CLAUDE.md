@@ -1,5 +1,6 @@
 ---
 description: LGTM engineering standards and agent behavior.
+trigger: always_on
 rules:
   [
     {

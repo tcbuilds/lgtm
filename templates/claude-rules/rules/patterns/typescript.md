@@ -2,6 +2,9 @@
 description: LGTM TypeScript design patterns.
 paths:
   - "**/*.{ts,tsx,js,jsx,mjs,cjs}"
+trigger: glob
+globs: >-
+  **/*.ts, **/*.tsx, **/*.js, **/*.jsx, **/*.mjs, **/*.cjs
 ---
 
 # TypeScript Patterns

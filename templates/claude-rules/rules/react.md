@@ -2,6 +2,9 @@
 description: LGTM React engineering rules.
 paths:
   - "**/*.{tsx,jsx}"
+trigger: glob
+globs: >-
+  **/*.tsx, **/*.jsx
 headings: ["React"]
 rules:
   [

@@ -2,6 +2,9 @@
 description: LGTM Go engineering rules.
 paths:
   - "**/*.go"
+trigger: glob
+globs: >-
+  **/*.go
 headings: ["Go"]
 rules:
   [

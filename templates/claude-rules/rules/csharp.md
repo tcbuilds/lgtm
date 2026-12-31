@@ -2,6 +2,9 @@
 description: LGTM C# engineering rules.
 paths:
   - "**/*.cs"
+trigger: glob
+globs: >-
+  **/*.cs
 headings: ["C#"]
 rules:
   [

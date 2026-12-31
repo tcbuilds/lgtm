@@ -3,6 +3,14 @@ description: Apple HIG guidance for iOS app UI.
 paths:
   - "**/{ios,iosApp}/**/*.{swift,m,mm,h,storyboard,xib,js,jsx,ts,tsx,dart}"
   - "**/*.ios.{js,jsx,ts,tsx}"
+trigger: glob
+globs: >-
+  **/ios/**/*.swift, **/ios/**/*.m, **/ios/**/*.mm, **/ios/**/*.h, **/ios/**/*.storyboard,
+  **/ios/**/*.xib, **/ios/**/*.js, **/ios/**/*.jsx, **/ios/**/*.ts, **/ios/**/*.tsx,
+  **/ios/**/*.dart, **/iosApp/**/*.swift, **/iosApp/**/*.m, **/iosApp/**/*.mm, **/iosApp/**/*.h,
+  **/iosApp/**/*.storyboard, **/iosApp/**/*.xib, **/iosApp/**/*.js, **/iosApp/**/*.jsx,
+  **/iosApp/**/*.ts, **/iosApp/**/*.tsx, **/iosApp/**/*.dart, **/*.ios.js, **/*.ios.jsx,
+  **/*.ios.ts, **/*.ios.tsx
 ---
 
 # iOS UI

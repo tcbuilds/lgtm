@@ -3,6 +3,9 @@ description: LGTM Python engineering rules.
 paths:
   - "**/*.py"
   - "**/*.pyi"
+trigger: glob
+globs: >-
+  **/*.py, **/*.pyi
 headings: ["Python"]
 rules:
   [

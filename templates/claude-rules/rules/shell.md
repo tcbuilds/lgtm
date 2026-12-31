@@ -2,6 +2,9 @@
 description: LGTM shell engineering rules.
 paths:
   - "**/*.{sh,bash,zsh}"
+trigger: glob
+globs: >-
+  **/*.sh, **/*.bash, **/*.zsh
 headings: ["Shell"]
 rules:
   [

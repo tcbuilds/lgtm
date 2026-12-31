@@ -2,6 +2,9 @@
 description: LGTM React design patterns.
 paths:
   - "**/*.{tsx,jsx}"
+trigger: glob
+globs: >-
+  **/*.tsx, **/*.jsx
 ---
 
 # React Patterns

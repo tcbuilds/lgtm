@@ -3,6 +3,9 @@ description: LGTM Python design patterns.
 paths:
   - "**/*.py"
   - "**/*.pyi"
+trigger: glob
+globs: >-
+  **/*.py, **/*.pyi
 ---
 
 # Python Patterns

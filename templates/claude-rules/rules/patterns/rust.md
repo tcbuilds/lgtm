@@ -2,6 +2,9 @@
 description: LGTM Rust design patterns.
 paths:
   - "**/*.rs"
+trigger: glob
+globs: >-
+  **/*.rs
 ---
 
 # Rust Patterns
