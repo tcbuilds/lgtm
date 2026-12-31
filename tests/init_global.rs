@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 
 mod common;
-use common::TempRepo;
+use common::{TempRepo, bounded_output};
 
 const MANIFEST: &str = ".gemini/config/rules.json";
 const PI_EXTENSION: &str = ".pi/agent/extensions/lgtm.ts";
@@ -15,15 +15,15 @@ const PI_EXTENSION: &str = ".pi/agent/extensions/lgtm.ts";
 const READ_CAP: usize = 262_144;
 
 fn run_with_home(cwd: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .args(args)
-        .current_dir(cwd)
-        .env("HOME", home)
-        .env_remove("LGTM_HOOK_BINARY")
-        .env_remove("PI_CODING_AGENT_DIR")
-        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
-        .output()
-        .expect("global init should execute")
+    bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home)
+            .env_remove("LGTM_HOOK_BINARY")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS"),
+    )
 }
 
 fn run_global_from(cwd: &TempRepo, home: &TempRepo, args: &[&str]) -> Output {
@@ -1062,5 +1062,68 @@ fn a_repeated_manifest_key_is_refused_without_touching_home_or_the_caller() {
         home.write(MANIFEST, &contents);
         let reason = format!("reason=duplicate key `{key}`");
         assert_refused(&home, &cwd, MANIFEST, &reason);
+    }
+}
+
+#[test]
+fn a_global_extension_collision_leaves_the_personal_pi_settings_alone() {
+    const SETTINGS: &str = ".pi/agent/settings.json";
+    let outdated = r#"{ "packages": ["npm:rtfd-pi"], "theme": "dark" }"#;
+    for existing in [None, Some(outdated)] {
+        let home = TempRepo::new();
+        home.write(PI_EXTENSION, "export default function owner() {}\n");
+        if let Some(contents) = existing {
+            home.write(SETTINGS, contents);
+        }
+        for args in [&["init", "-g", "--dry-run"][..], &["init", "-g"]] {
+            let stdout = succeed(home.path(), home.path(), args);
+            assert!(!stdout.contains(SETTINGS), "{args:?}: {stdout}");
+            assert!(
+                !stdout.contains("Pi global extension handles"),
+                "{args:?}: {stdout}"
+            );
+            let kept = std::fs::read_to_string(home.path().join(SETTINGS)).ok();
+            assert_eq!(kept.as_deref(), existing, "{args:?}");
+        }
+        assert!(home.read(".pi/agent/AGENTS.md").contains("lgtm-global"));
+    }
+
+    let malformed = TempRepo::new();
+    malformed.write(PI_EXTENSION, "export default function owner() {}\n");
+    malformed.write(SETTINGS, r#"{"packages":{}}"#);
+    let cwd = caller_repository();
+    assert_refused(&malformed, &cwd, SETTINGS, "packages must be an array");
+}
+
+#[test]
+fn global_init_keeps_owner_numbers_in_the_settings_it_merges() {
+    const TOKENS: &str = r#""tokens":[18446744073709551617,18446744073709551616,-9223372036854775809,0.12345678901234567890100,-0,1.2300E+040,"-0"]"#;
+    let home = TempRepo::new();
+    let files = [".claude/settings.json", ".pi/agent/settings.json"];
+    for file in files {
+        home.write(file, &format!("{{{TOKENS}}}"));
+    }
+
+    succeed(home.path(), home.path(), &["init", "-g"]);
+
+    for (file, added) in files.into_iter().zip([r#""hooks":{"#, r#""packages":["#]) {
+        let merged = without_whitespace(&home.read(file));
+        assert!(merged.contains(TOKENS), "{file}: {merged}");
+        assert!(merged.contains(added), "{file}: {merged}");
+    }
+    let before = snapshot(home.path());
+    succeed(home.path(), home.path(), &["init", "-g"]);
+    assert_untouched(home.path(), &before, "second init");
+
+    let cwd = caller_repository();
+    for file in files {
+        let settled = home.read(file);
+        let open = settled.trim_end().strip_suffix('}').expect("JSON object");
+        home.write(
+            file,
+            &format!(r#"{open},"custom":[{{"a":1,"\u0061":1}}]}}"#),
+        );
+        assert_refused(&home, &cwd, file, "duplicate key `a`");
+        home.write(file, &settled);
     }
 }

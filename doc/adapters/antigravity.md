@@ -63,6 +63,18 @@ the same standards, so loading both would repeat them. LGTM decides as follows:
 
 An `AGENTS.md` with only your own text does not count as an LGTM block.
 
+`lgtm init --agent pi`, full or `--rules-only`, installs the LGTM block but never
+changes `.agents/rules.json`. If an entry there would still load `standards.md`
+from `.claude/rules`, the command stops before it writes anything. Run one of
+these instead; each also excludes the second copy:
+
+- `lgtm init` for all project surfaces;
+- `lgtm init --rules-only` for guidance only.
+
+Or add `standards.md` to `exclude` in every entry for that directory first. If
+LGTM cannot read the manifest safely, Pi init continues with a note and leaves
+the file alone.
+
 LGTM never removes an exclusion. If you delete the block from `AGENTS.md`, also
 remove `standards.md` from `exclude`, or Antigravity gets no always-on standards.
 Refresh does not add the exclusion back while the block is gone.
@@ -166,12 +178,25 @@ replaces that rule again, so keep lasting changes in a file with your own name.
 
 To remove the Antigravity setup:
 
-1. If LGTM created the whole manifest, delete it. Otherwise remove only the two
-   `.claude/rules` entries, or only the exclusion that LGTM added. For a
-   registered installation, also move its record out of
-   `$HOME/.local/state/lgtm/pi-installations/`, or refresh adds them again. That
-   record can also cover the project's Claude Code and Pi files, which then stop
-   refreshing.
+1. If LGTM created the whole manifest, delete it. Refresh and update will not
+   recreate it. If you keep a mixed manifest, back it up first. Check **every**
+   `.json` file in `$HOME/.local/state/lgtm/pi-installations/`. Read the JSON,
+   not the hashed filename. Match `global: false`, `managed.root` equal to this
+   project's resolved absolute directory, and `managed.guidance` containing the
+   full absolute path to this project's `.agents/rules.json`. An earlier
+   Antigravity record and later Pi, guidance-only or Claude collision records
+   can all match. Check all matches, not just records whose `target` is the
+   manifest.
+
+   Move **all matching records** to a private backup directory outside the
+   registry before removing only the entries or exclusion LGTM added. A
+   remaining match can restore them. Keep owner entries and filters. Moving a
+   record also stops that record's refresh of the shared catalog and, where
+   listed or managed, `AGENTS.md`, Claude hooks, Pi extension, packages and LSP
+   settings. Other records or current-project Pi adoption can still maintain
+   their own files. If you need both documents, keep the exclusion to avoid
+   duplicate standards. Restoring a record or running default or Antigravity
+   init can enroll the manifest again.
 2. Keep `.claude/rules/` while Claude Code or Pi uses it.
 3. In `AGENTS.md`, remove only the block between
    `<!-- lgtm-pi-guidance:start -->` and `<!-- lgtm-pi-guidance:end -->`, and
@@ -192,6 +217,20 @@ Use a fresh session for each step.
 - [ ] **Both directories (pending):** run `lgtm init`, then open `src/lib.rs`.
   Expect `rust.md` and `patterns/rust.md`. Remove the `patterns` entry in a copy
   of the repository; `patterns/rust.md` should no longer load.
+- [ ] **TypeScript (pending):** Open `src/app.ts` in a fresh session. Expect
+  `.claude/rules/typescript.md` and `.claude/rules/patterns/typescript.md`.
+  Record both origins and check for body text without raw YAML.
+- [ ] **Python (pending):** Open `src/app.py` in a fresh session. Expect
+  `.claude/rules/python.md` and `.claude/rules/patterns/python.md`. Record both
+  origins and check for body text without raw YAML.
+- [ ] **Language controls (pending):** In a fresh session for each comparison,
+  open the root `README.md`. Expect none of the Rust, TypeScript or Python rules
+  or patterns. For each matching source file, check that the other two language
+  pairs are absent. In a disposable copy remove only the patterns entry and
+  repeat each match in a new session. Expect the top rule but not its pattern.
+  Record actual origins and any warnings.
+
+  Use the unchanged original for later checks.
 - [ ] **One copy of the standards (pending):** expect the standards once, from
   `AGENTS.md`. Remove the exclusion in a copy and compare. Then run
   `lgtm init --agent antigravity` in a new repository and expect them once, from

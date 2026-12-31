@@ -3,7 +3,7 @@
 use std::process::Command;
 
 mod common;
-use common::TempRepo;
+use common::{TempRepo, bounded_output};
 
 const EXTENSION: &str = ".pi/agent/extensions/lgtm-checkpoint.ts";
 
@@ -27,12 +27,12 @@ fn every_init_variant_installs_one_global_checkpoint() {
         let home = TempRepo::new();
         let repo = TempRepo::new();
         for _ in 0..2 {
-            let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-                .args(*args)
-                .current_dir(repo.path())
-                .env("HOME", home.path())
-                .output()
-                .expect("init executes");
+            let output = bounded_output(
+                Command::new(env!("CARGO_BIN_EXE_lgtm"))
+                    .args(*args)
+                    .current_dir(repo.path())
+                    .env("HOME", home.path()),
+            );
             assert!(output.status.success(), "{args:?}: {output:?}");
             assert_eq!(
                 home.read(EXTENSION),
@@ -56,12 +56,12 @@ fn dry_run_and_failed_init_do_not_install_a_checkpoint() {
         if !args.contains(&"--dry-run") {
             repo.write(".lgtm/config.json", "invalid json");
         }
-        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-            .args(&args)
-            .current_dir(repo.path())
-            .env("HOME", home.path())
-            .output()
-            .expect("init executes");
+        let output = bounded_output(
+            Command::new(env!("CARGO_BIN_EXE_lgtm"))
+                .args(&args)
+                .current_dir(repo.path())
+                .env("HOME", home.path()),
+        );
         assert_eq!(output.status.success(), args.contains(&"--dry-run"));
         assert!(!home.exists(".pi"));
     }
@@ -83,12 +83,12 @@ fn a_malformed_antigravity_manifest_does_not_install_a_checkpoint() {
         let home = TempRepo::new();
         let repo = TempRepo::new();
         repo.write(".agents/rules.json", MALFORMED);
-        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-            .args(*args)
-            .current_dir(repo.path())
-            .env("HOME", home.path())
-            .output()
-            .expect("init executes");
+        let output = bounded_output(
+            Command::new(env!("CARGO_BIN_EXE_lgtm"))
+                .args(*args)
+                .current_dir(repo.path())
+                .env("HOME", home.path()),
+        );
         assert!(!output.status.success(), "{args:?}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(".agents/rules.json"), "{args:?}: {stderr}");

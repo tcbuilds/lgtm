@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod common;
-use common::TempRepo;
+use common::{TempRepo, bounded_output};
 
 /// Rule documents one install writes below `.claude/rules`.
 const RULE_COUNT: usize = 34;
@@ -266,12 +266,12 @@ fn init_args(agent: Option<&'static str>, flags: &[&'static str]) -> Vec<&'stati
 
 /// Run init with a HOME outside the project, so each can be checked alone.
 fn run_isolated(repo: &TempRepo, home: &TempRepo, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .args(args)
-        .env("HOME", home.path())
-        .current_dir(repo.path())
-        .output()
-        .expect("lgtm init should execute")
+    bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(args)
+            .env("HOME", home.path())
+            .current_dir(repo.path()),
+    )
 }
 
 fn succeed(repo: &TempRepo, home: &TempRepo, args: &[&str]) -> String {
@@ -680,12 +680,12 @@ fn a_project_path_that_a_record_cannot_hold_is_refused_before_any_write() {
     std::fs::create_dir(&root).expect("non-UTF-8 directory");
     let before = (snapshot(parent.path()), snapshot(home.path()));
     for flag in ["--accept-guesses", "--rules-only", "--dry-run"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-            .args(init_args(Some("antigravity"), &[flag]))
-            .env("HOME", home.path())
-            .current_dir(&root)
-            .output()
-            .expect("lgtm init should execute");
+        let output = bounded_output(
+            Command::new(env!("CARGO_BIN_EXE_lgtm"))
+                .args(init_args(Some("antigravity"), &[flag]))
+                .env("HOME", home.path())
+                .current_dir(&root),
+        );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{flag}: {stderr}");
         assert!(stderr.contains("UTF-8"), "{flag}: {stderr}");
@@ -959,13 +959,13 @@ fn a_project_reached_through_an_aliased_parent_has_one_resolved_record() {
     let resolved = std::fs::canonicalize(tree.path().join("real/project")).expect("project");
     for spelled in ["alias/project", "alias/project", "real/project"] {
         let directory = tree.path().join(spelled);
-        let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-            .args(init_args(None, &["--accept-guesses"]))
-            .env("HOME", home.path())
-            .env("PWD", &directory)
-            .current_dir(&directory)
-            .output()
-            .expect("lgtm init should execute");
+        let output = bounded_output(
+            Command::new(env!("CARGO_BIN_EXE_lgtm"))
+                .args(init_args(None, &["--accept-guesses"]))
+                .env("HOME", home.path())
+                .env("PWD", &directory)
+                .current_dir(&directory),
+        );
         assert!(output.status.success(), "{spelled}: {output:?}");
         assert_eq!(
             tree.read_json("real/project/.agents/rules.json"),
@@ -983,5 +983,96 @@ fn a_project_reached_through_an_aliased_parent_has_one_resolved_record() {
             record["target"],
             json!(resolved.join(".pi/extensions/lgtm.ts"))
         );
+    }
+}
+
+/// Flags of a full selection and of a guidance-only one.
+const MODES: [&[&str]; 2] = [&[], &["--rules-only"]];
+
+fn guidance_blocks(repo: &TempRepo) -> usize {
+    repo.read("AGENTS.md")
+        .matches("<!-- lgtm-pi-guidance:start -->")
+        .count()
+}
+
+#[test]
+fn pi_after_antigravity_is_refused_until_a_combined_init_removes_the_second_route() {
+    const REASON: &str = "entries[0] can load standards.md alongside the managed AGENTS.md block; --agent pi cannot change this manifest. Run lgtm init for all project surfaces or lgtm init --rules-only for guidance only.";
+    for first in MODES {
+        for second in MODES {
+            let context = format!("{first:?} then {second:?}");
+            let (repo, home) = (TempRepo::new(), TempRepo::new());
+            succeed(&repo, &home, &init_args(Some("antigravity"), first));
+            assert_eq!(
+                repo.read_json(".agents/rules.json"),
+                manifest(top_with_entry_rule())
+            );
+
+            let pi = init_args(Some("pi"), second);
+            assert_refused(&repo, &home, &pi, REASON);
+            succeed(&repo, &home, &init_args(None, second));
+
+            let repaired = repo.read(".agents/rules.json");
+            assert_eq!(
+                repo.read_json(".agents/rules.json"),
+                manifest(top_without_entry_rule()),
+                "{context}"
+            );
+            assert_eq!(guidance_blocks(&repo), 1, "{context}");
+            let is_guidance_only = first == second && !second.is_empty();
+            if is_guidance_only {
+                for hooks in [".claude/settings.json", ".pi", ".lgtm"] {
+                    assert!(!repo.exists(hooks), "{context}: {hooks}");
+                }
+            }
+            succeed(&repo, &home, &pi);
+            assert_eq!(repo.read(".agents/rules.json"), repaired, "{context}");
+        }
+    }
+}
+
+#[test]
+fn antigravity_after_pi_leaves_the_standards_to_the_managed_entry() {
+    for first in MODES {
+        for second in MODES {
+            let context = format!("{first:?} then {second:?}");
+            let (repo, home) = (TempRepo::new(), TempRepo::new());
+            succeed(&repo, &home, &init_args(Some("pi"), first));
+            let entry = repo.read("AGENTS.md");
+
+            succeed(&repo, &home, &init_args(Some("antigravity"), second));
+
+            assert_eq!(repo.read("AGENTS.md"), entry, "{context}");
+            assert_eq!(
+                repo.read_json(".agents/rules.json"),
+                manifest(top_without_entry_rule()),
+                "{context}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn guidance_only_pi_reports_a_linked_manifest_without_following_it() {
+    let args = init_args(Some("pi"), &["--rules-only"]);
+    for link in [".agents/rules.json", ".agents"] {
+        let (repo, home, owner) = (TempRepo::new(), TempRepo::new(), TempRepo::new());
+        owner.write("rules.json", r#"{"entries":[{"path":".claude/rules"}]}"#);
+        let (target, path) = match link {
+            ".agents" => (owner.path().to_path_buf(), repo.path().join(link)),
+            _ => (owner.path().join("rules.json"), repo.path().join(link)),
+        };
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("link parent");
+        std::os::unix::fs::symlink(&target, &path).expect("link");
+        let before = snapshot(owner.path());
+
+        let stdout = succeed(&repo, &home, &args);
+
+        let note = "Could not check .agents/rules.json for duplicate standards; --agent pi left it unchanged.";
+        assert_eq!(stdout.matches(note).count(), 1, "{link}: {stdout}");
+        assert_eq!(std::fs::read_link(&path).expect("link stays"), target);
+        assert!(before == snapshot(owner.path()), "{link}");
+        assert_eq!(guidance_blocks(&repo), 1, "{link}");
     }
 }

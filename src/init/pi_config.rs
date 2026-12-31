@@ -1,5 +1,6 @@
 //! Merge-safe project configuration installed with the Pi adapter.
 
+use super::config::{SettingsOwner, index_json, plan_open_settings};
 use super::*;
 
 const PI_LSP_TEMPLATE: &str = include_str!("../../templates/pi/pi-lsp.json");
@@ -8,7 +9,62 @@ const PI_SETTINGS_TEMPLATE: &str = include_str!("../../templates/pi/settings.jso
 type ValidatedPiObject = Option<Map<String, Value>>;
 
 pub(super) fn validate_settings(path: &Path) -> Result<ValidatedPiObject, InitError> {
-    let object = read_object(path)?;
+    check_settings(path, read_object(path)?)
+}
+
+/// Plan the project settings, keeping the exact text of owner numbers.
+pub(super) fn plan_settings(
+    path: &Path,
+    root: &Path,
+    home: Option<&Path>,
+) -> Result<Option<Vec<u8>>, InitError> {
+    plan_open_settings(path, SettingsOwner::Pi, |existing, _| {
+        Ok(render_settings(check_settings(path, existing)?, root, home))
+    })
+}
+
+/// Plan the personal settings, keeping the exact text of owner numbers.
+pub(super) fn plan_codemode_settings(path: &Path) -> Result<Option<Vec<u8>>, InitError> {
+    plan_open_settings(path, SettingsOwner::Pi, |existing, _| {
+        Ok(render_codemode_settings(check_settings(path, existing)?))
+    })
+}
+
+/// Plan the language servers, keeping the exact text of owner numbers. A shipped
+/// server is only added once its command is installed, because pi-lsp fails a
+/// whole diagnostics call when a configured command is missing.
+pub(super) fn plan_lsp(path: &Path) -> Result<Option<Vec<u8>>, InitError> {
+    plan_open_settings(path, SettingsOwner::Pi, |existing, numbers| {
+        if let Some(object) = &existing {
+            let timeout = object
+                .get("timeout")
+                .map(|timeout| original_scalar(timeout, numbers));
+            check_lsp(path, object, timeout.as_ref())?;
+        }
+        let required =
+            index_json(PI_LSP_TEMPLATE, numbers).expect("embedded Pi LSP template is valid JSON");
+        let required = required
+            .as_object()
+            .expect("embedded Pi LSP template is an object");
+        Ok(render_lsp_from(existing, installed_on_path, required))
+    })
+}
+
+/// The value the owner wrote for an indexed scalar. A number that cannot be
+/// represented becomes null, which no numeric check accepts.
+fn original_scalar(indexed: &Value, numbers: &[&[u8]]) -> Value {
+    if !indexed.is_number() {
+        return indexed.clone();
+    }
+    indexed
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| numbers.get(index))
+        .and_then(|token| serde_json::from_slice(token).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn check_settings(path: &Path, object: ValidatedPiObject) -> Result<ValidatedPiObject, InitError> {
     if let Some(packages) = object.as_ref().and_then(|value| value.get("packages")) {
         let Some(packages) = packages.as_array() else {
             return malformed(path, "packages must be an array");
@@ -36,23 +92,32 @@ pub(super) fn validate_settings(path: &Path) -> Result<ValidatedPiObject, InitEr
 pub(super) fn validate_lsp(path: &Path) -> Result<ValidatedPiObject, InitError> {
     let object = read_object(path)?;
     if let Some(object) = object.as_ref() {
-        validate_timeout(path, object.get("timeout"))?;
-        if let Some(servers) = object.get("servers") {
-            let Some(servers) = servers.as_object() else {
-                return malformed(path, "servers must be an object");
-            };
-            validate_servers(path, servers)?;
-        } else {
-            if object.contains_key("timeout") {
-                return malformed(
-                    path,
-                    "timeout requires the wrapper shape with a servers object",
-                );
-            }
-            validate_servers(path, object)?;
-        }
+        check_lsp(path, object, object.get("timeout"))?;
     }
     Ok(object)
+}
+
+/// Check either accepted shape. `timeout` is the owner's own value, never an
+/// index.
+fn check_lsp(
+    path: &Path,
+    object: &Map<String, Value>,
+    timeout: Option<&Value>,
+) -> Result<(), InitError> {
+    validate_timeout(path, timeout)?;
+    let Some(servers) = object.get("servers") else {
+        if timeout.is_some() {
+            return malformed(
+                path,
+                "timeout requires the wrapper shape with a servers object",
+            );
+        }
+        return validate_servers(path, object);
+    };
+    let Some(servers) = servers.as_object() else {
+        return malformed(path, "servers must be an object");
+    };
+    validate_servers(path, servers)
 }
 
 pub(super) fn render_settings(
@@ -276,16 +341,21 @@ fn disables_codemode(settings: &Map<String, Value>) -> bool {
         })
 }
 
-// pi-lsp fails a whole diagnostics call when a configured command is missing,
-// so a shipped server is only added once its command is installed.
-pub(super) fn render_lsp(existing: ValidatedPiObject) -> Option<Vec<u8>> {
-    render_lsp_with(existing, installed_on_path)
-}
-
-// Takes the PATH answer as a value so that tests do not depend on the host.
+// Merges the template with its ordinary numbers, for tests of the map alone.
+#[cfg(test)]
 pub(super) fn render_lsp_with(
     existing: ValidatedPiObject,
     installed: impl Fn(&str) -> bool,
+) -> Option<Vec<u8>> {
+    render_lsp_from(existing, installed, &template_object(PI_LSP_TEMPLATE))
+}
+
+// Takes the PATH answer as a value so that tests do not depend on the host. The
+// numbers of `required` must mean the same as those of `existing`.
+fn render_lsp_from(
+    existing: ValidatedPiObject,
+    installed: impl Fn(&str) -> bool,
+    required: &Map<String, Value>,
 ) -> Option<Vec<u8>> {
     let original = existing.unwrap_or_default();
     let mut merged = if original.is_empty() || original.contains_key("servers") {
@@ -295,13 +365,12 @@ pub(super) fn render_lsp_with(
         wrapper.insert("servers".to_string(), Value::Object(original.clone()));
         wrapper
     };
-    let required = template_object(PI_LSP_TEMPLATE);
     let servers = merged
         .entry("servers")
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .expect("validated Pi LSP servers are an object");
-    add_servers(servers, &required, installed);
+    add_servers(servers, required, installed);
     // An empty project file would hide pi-lsp's defaults and the owner's global
     // servers, so nothing is written until there is a server to route.
     if servers.is_empty() {

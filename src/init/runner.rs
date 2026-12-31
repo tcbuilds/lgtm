@@ -1,3 +1,4 @@
+use super::config::{SettingsOwner, plan_open_settings};
 use super::fs::{BatchWrite, Commit, Mode, commit_batch, preflight_dir_target};
 use super::pi_installations::{PreparedRegistration, RegistrationScope, prepare_registration};
 use super::*;
@@ -286,11 +287,11 @@ fn plan_harness(
         }
         InitAgent::Claude => {
             let settings = plan_claude_settings(root)?;
-            note_harness(root, agent, false, notes);
+            note_harness(root, agent, &[], notes);
             vec![settings]
         }
         InitAgent::Antigravity => {
-            note_harness(root, agent, false, notes);
+            note_harness(root, agent, &[], notes);
             Vec::new()
         }
         InitAgent::Codex => {
@@ -299,7 +300,7 @@ fn plan_harness(
             let rules_path = root.join(CODEX_RULES);
             let source = root.join(".lgtm").join("execpolicy.json");
             let (retired, retired_notes) = codex::render_execpolicy(&source, "", &rules_path)?;
-            note_harness(root, agent, false, notes);
+            note_harness(root, agent, &[], notes);
             notes.push(codex::trust_note(&path));
             notes.extend(retired_notes);
             vec![
@@ -316,7 +317,9 @@ fn plan_harness(
 
 fn plan_claude_settings(root: &Path) -> Result<PlannedWrite, InitError> {
     let path = claude_settings_path(root);
-    let settings = render_settings(validate_claude_settings(&path)?);
+    let settings = plan_open_settings(&path, SettingsOwner::Claude, |existing, _| {
+        Ok(render_settings(validate_claude_settings(&path, existing)?))
+    })?;
     Ok(PlannedWrite::new(root, path, settings, Mode::Project))
 }
 
@@ -327,28 +330,35 @@ fn plan_pi(
 ) -> Result<HarnessPlan, InitError> {
     let settings_path = root.join(PI_SETTINGS);
     let lsp_path = root.join(PI_LSP);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let settings = pi_config::render_settings(
-        pi_config::validate_settings(&settings_path)?,
-        root,
-        home.as_deref(),
-    );
-    let lsp = pi_config::render_lsp(pi_config::validate_lsp(&lsp_path)?);
     let extension = pi::plan(
         &root.join(PI_EXTENSION),
         &root.join(PI_EXTENSION_BACKUP),
         &pi::hook_binary()?,
         pi::ExtensionScope::Project,
     )?;
-    // The server file is only worth tracking when init writes it or it is there.
-    let tracks_lsp = lsp.is_some() || lsp_path.is_file();
-    note_harness(root, agent, tracks_lsp, notes);
     if extension.preserved_collision {
+        // The owner's extension reads these files, so they are only checked.
+        pi_config::validate_settings(&settings_path)?;
+        pi_config::validate_lsp(&lsp_path)?;
+        note_harness(root, agent, &[], notes);
         notes.push(
             "preserved existing .pi/extensions/lgtm.ts; Pi enforcement is not installed at project scope"
                 .to_string(),
         );
+        return Ok(HarnessPlan {
+            writes: Vec::new(),
+            preserved_collision: true,
+        });
     }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let settings = pi_config::plan_settings(&settings_path, root, home.as_deref())?;
+    let lsp = pi_config::plan_lsp(&lsp_path)?;
+    let mut tracked = vec![PI_EXTENSION, PI_SETTINGS];
+    // The server file is only worth tracking when init writes it or it is there.
+    if lsp.is_some() || lsp_path.is_file() {
+        tracked.push(PI_LSP);
+    }
+    note_harness(root, agent, &tracked, notes);
     Ok(HarnessPlan {
         writes: vec![
             PlannedWrite::new(root, settings_path, settings, Mode::Project),
@@ -366,7 +376,7 @@ fn plan_pi(
                 Mode::Project,
             ),
         ],
-        preserved_collision: extension.preserved_collision,
+        preserved_collision: false,
     })
 }
 
@@ -401,8 +411,9 @@ fn override_precedence_note(root: &Path, agent: InitAgent) -> Option<String> {
     }
 }
 
-/// The project files a selection asks the owner to commit.
-fn track_note(agent: InitAgent, tracks_lsp: bool) -> String {
+/// The project files a selection asks the owner to commit. `pi_files` are the
+/// ones that belong to an extension LGTM installs.
+fn track_note(agent: InitAgent, pi_files: &[&'static str]) -> String {
     let mut files = vec![".lgtm/config.json", ".lgtm/execpolicy.json"];
     if agent.includes_claude_hooks() {
         files.push(".claude/settings.json");
@@ -410,12 +421,7 @@ fn track_note(agent: InitAgent, tracks_lsp: bool) -> String {
     if agent == InitAgent::Codex {
         files.push(".codex/hooks.json");
     }
-    if agent.includes_pi() {
-        files.extend([PI_EXTENSION, PI_SETTINGS]);
-    }
-    if tracks_lsp {
-        files.push(PI_LSP);
-    }
+    files.extend(pi_files);
     if agent == InitAgent::ProjectDefault {
         files.push("AGENTS.md");
     }
@@ -429,8 +435,8 @@ fn track_note(agent: InitAgent, tracks_lsp: bool) -> String {
     )
 }
 
-fn note_harness(root: &Path, agent: InitAgent, tracks_lsp: bool, notes: &mut Vec<String>) {
-    notes.push(track_note(agent, tracks_lsp));
+fn note_harness(root: &Path, agent: InitAgent, pi_files: &[&'static str], notes: &mut Vec<String>) {
+    notes.push(track_note(agent, pi_files));
     notes.extend(override_precedence_note(root, agent));
     if agent.includes_bridge() {
         notes.push(

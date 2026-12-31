@@ -3,12 +3,13 @@
 //! Owner content is kept as parsed JSON. Callers check the destination, read it
 //! under the size cap, decide whether a missing file may be created, and write.
 
-use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
-use serde::de::{Deserialize, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::Error;
 use serde_json::{Map, Value, json};
 
+use super::config::{index_json, replace_numbers};
+use super::fs::{preflight_file_targets, preflight_targets, read_if_exists};
 use super::{InitError, MAX_READ_BYTES};
 
 const TOP_DIRECTORY: &str = ".claude/rules";
@@ -150,6 +151,66 @@ fn entry_rule_conflicts(
     conflicts
 }
 
+/// Check a project manifest that a Pi-only init installs beside but must not
+/// change. An entry that would load the entry rule next to the managed
+/// `AGENTS.md` block is an error; the result holds the owner's warnings. A
+/// manifest that cannot be inspected safely is reported, not judged.
+pub(super) fn check_unselected_manifest(root: &Path) -> Result<Vec<String>, InitError> {
+    let target = BridgeScope::WorkspaceWithEntry.target(root);
+    // The file is not selected, so whatever is wrong with it cannot stop init.
+    let Ok(inspected) = inspect_workspace_entries(root, &target) else {
+        return Ok(vec![
+            "Could not check .agents/rules.json for duplicate standards; --agent pi left it unchanged."
+                .to_string(),
+        ]);
+    };
+    let Some((resolved, entries)) = inspected else {
+        return Ok(Vec::new());
+    };
+    let roots = [resolved.as_path(), root];
+    let names = |entry: &Value, relative: &str| {
+        names_path(entry, &roots, BridgeScope::WorkspaceWithEntry, relative)
+    };
+    let mut warnings = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let is_top = names(entry, TOP_DIRECTORY);
+        if is_top && !omits_entry_rule(entry) {
+            return Err(InitError::UnwritableTarget {
+                path: target,
+                reason: format!(
+                    "entries[{index}] can load standards.md alongside the managed AGENTS.md block; --agent pi cannot change this manifest. Run lgtm init for all project surfaces or lgtm init --rules-only for guidance only."
+                ),
+            });
+        }
+        let is_also_included = is_top && entry.get("include_only").is_some_and(lists_entry_rule);
+        if is_also_included || names(entry, ENTRY_RULE_PATH) {
+            warnings.push(format!(
+                "warning: .agents/rules.json entries[{index}] explicitly names standards.md; --agent pi left the manifest unchanged. Check for duplicate standards in Antigravity."
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
+/// The resolved root and the entries of a valid project manifest, if there is
+/// one. Links and special files are refused without being opened.
+fn inspect_workspace_entries(
+    root: &Path,
+    target: &Path,
+) -> Result<Option<(PathBuf, Vec<Value>)>, InitError> {
+    preflight_targets(root, &[target])?;
+    preflight_file_targets(&[target])?;
+    let Some(contents) = read_if_exists(target)? else {
+        return Ok(None);
+    };
+    let mut fields = validate_manifest(target, &contents)?.fields;
+    let entries = match fields.remove("entries") {
+        Some(Value::Array(entries)) => entries,
+        _ => Vec::new(),
+    };
+    Ok(Some((resolve_root(root)?, entries)))
+}
+
 /// A validated manifest. Each number in `fields` is an index into `numbers`,
 /// which holds the owner's exact text for it.
 #[derive(Default)]
@@ -160,17 +221,12 @@ struct OwnerManifest<'a> {
 
 /// Parse a manifest and check every field the merge reads or keeps by shape.
 fn validate_manifest<'a>(target: &Path, contents: &'a str) -> Result<OwnerManifest<'a>, InitError> {
-    let malformed = |error: serde_json::Error| InitError::MalformedSettings {
-        path: target.to_path_buf(),
-        reason: error.to_string(),
-    };
-    // Check the whole document first, so that errors locate the owner's text.
-    serde_json::from_str::<IgnoredAny>(contents).map_err(malformed)?;
-    let (indexed, numbers) = index_numbers(contents.as_bytes()).map_err(malformed)?;
-    // A `Value` keeps only the last of several equal keys. This runs on the
-    // indexed text because a visitor may be unable to hold an owner's number.
-    serde_json::from_slice::<UniqueObjectKeys>(&indexed).map_err(malformed)?;
-    let value = serde_json::from_slice(&indexed).map_err(malformed)?;
+    let mut numbers = Vec::new();
+    let value =
+        index_json(contents, &mut numbers).map_err(|error| InitError::MalformedSettings {
+            path: target.to_path_buf(),
+            reason: error.to_string(),
+        })?;
     let Value::Object(fields) = value else {
         return Err(InitError::SettingsNotObject {
             path: target.to_path_buf(),
@@ -187,58 +243,6 @@ fn validate_manifest<'a>(target: &Path, contents: &'a str) -> Result<OwnerManife
     Ok(OwnerManifest { fields, numbers })
 }
 
-/// Any JSON value in which no object repeats a key, compared after unescaping.
-struct UniqueObjectKeys;
-
-impl<'de> Deserialize<'de> for UniqueObjectKeys {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(Self)
-    }
-}
-
-impl<'de> Visitor<'de> for UniqueObjectKeys {
-    type Value = Self;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a JSON value")
-    }
-
-    fn visit_unit<E>(self) -> Result<Self, E> {
-        Ok(self)
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
-        Ok(self)
-    }
-
-    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
-        Ok(self)
-    }
-
-    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
-        Ok(self)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<Self, A::Error> {
-        while items.next_element::<Self>()?.is_some() {}
-        Ok(self)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> Result<Self, A::Error> {
-        let mut seen = HashSet::new();
-        while let Some(key) = members.next_key::<String>()? {
-            if seen.contains(&key) {
-                // Escaped, so that a key cannot send control codes to a terminal.
-                let key = key.escape_debug();
-                return Err(A::Error::custom(format!("duplicate key `{key}`")));
-            }
-            seen.insert(key);
-            members.next_value::<Self>()?;
-        }
-        Ok(self)
-    }
-}
-
 /// The first filter of an object that is present but not a list of strings.
 fn invalid_filter(object: &Map<String, Value>) -> Option<&'static str> {
     ["exclude", "include_only"].into_iter().find(|filter| {
@@ -250,48 +254,8 @@ fn invalid_filter(object: &Map<String, Value>) -> Option<&'static str> {
     })
 }
 
-/// Copy a valid JSON document, passing each number token to `replace`, which
-/// writes its substitute. Strings, and so keys, are never looked into.
-fn replace_numbers<'a>(
-    document: &'a [u8],
-    mut replace: impl FnMut(&'a [u8], &mut Vec<u8>) -> Result<(), serde_json::Error>,
-) -> Result<Vec<u8>, serde_json::Error> {
-    let mut output = Vec::with_capacity(document.len());
-    let mut position = 0;
-    while let Some(&byte) = document.get(position) {
-        if !matches!(byte, b'"' | b'-' | b'0'..=b'9') {
-            output.push(byte);
-            position += 1;
-            continue;
-        }
-        let rest = &document[position..];
-        let mut scalars = serde_json::Deserializer::from_slice(rest).into_iter::<IgnoredAny>();
-        scalars.next().transpose()?;
-        // The scalar starts at `rest`, so at least one byte is consumed.
-        let token = &rest[..scalars.byte_offset().max(1)];
-        if byte == b'"' {
-            output.extend_from_slice(token);
-        } else {
-            replace(token, &mut output)?;
-        }
-        position += token.len();
-    }
-    Ok(output)
-}
-
-/// Replace every number by its index among the returned original tokens. The
-/// merge never reads or adds a number, and parsing one could round it.
-fn index_numbers(document: &[u8]) -> Result<(Vec<u8>, Vec<&[u8]>), serde_json::Error> {
-    let mut numbers = Vec::new();
-    let indexed = replace_numbers(document, |token, output| {
-        serde_json::to_writer(output, &numbers.len())?;
-        numbers.push(token);
-        Ok(())
-    })?;
-    Ok((indexed, numbers))
-}
-
-/// Put back the original tokens, each exactly once.
+/// Put back the original tokens, each exactly once: the merge never reads, adds,
+/// or removes a number.
 fn restore_numbers(document: &[u8], numbers: &[&[u8]]) -> Result<Vec<u8>, serde_json::Error> {
     let lost = || serde_json::Error::custom("cannot keep every number exactly");
     let mut unused: Vec<Option<&[u8]>> = numbers.iter().copied().map(Some).collect();
@@ -473,13 +437,18 @@ fn lists_entry_rule(filter: &Value) -> bool {
     })
 }
 
-/// Keep the entry rule out of one top-directory entry, unless its filters
-/// already do.
-fn exclude_entry_rule(entry: &mut Value) {
+/// Whether the filters of one top-directory entry keep the entry rule out.
+fn omits_entry_rule(entry: &Value) -> bool {
     let is_omitted = entry
         .get("include_only")
         .is_some_and(|filter| !lists_entry_rule(filter));
-    if is_omitted || entry.get("exclude").is_some_and(lists_entry_rule) {
+    is_omitted || entry.get("exclude").is_some_and(lists_entry_rule)
+}
+
+/// Keep the entry rule out of one top-directory entry, unless its filters
+/// already do.
+fn exclude_entry_rule(entry: &mut Value) {
+    if omits_entry_rule(entry) {
         return;
     }
     if let Some(names) = entry

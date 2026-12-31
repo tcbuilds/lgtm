@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::antigravity::{BridgeScope, plan_manifest};
+use super::antigravity::{BridgeScope, check_unselected_manifest, plan_manifest};
 use super::fs::{Mode, preflight_file_targets, preflight_targets, read_if_exists};
 use super::runner::{PlannedWrite, labels, select_changes, stage_and_commit};
 use super::template_digests::LEGACY_TEMPLATE_DIGESTS;
@@ -317,6 +317,9 @@ pub(super) fn plan(
     plan_catalog(root, &mut planned, &mut outcome)?;
     if agent.includes_pi() {
         plan_pi_guidance(&root.join(AGENTS_FILE), &mut planned, &mut outcome)?;
+    }
+    if agent == InitAgent::Pi {
+        outcome.warnings.extend(check_unselected_manifest(root)?);
     }
     if agent.includes_bridge() {
         let scope = bridge_scope(root, agent)?;

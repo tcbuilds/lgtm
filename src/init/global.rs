@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::antigravity::{BridgeScope, plan_manifest_at, resolve_root};
+use super::config::SettingsOwner;
 use super::fs::Mode;
 use super::pi_installations::prepare_global_registration;
 use super::runner::{PlannedWrite, labels, select_changes, stage_and_register};
@@ -60,15 +61,27 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     preflight_targets(home, &target_refs)?;
     preflight_file_targets(&target_refs)?;
 
-    let claude_render = render_claude_hooks(
-        config::validate_claude_settings(&claude_settings)?,
-        &codex::hook_binary(),
-    );
+    let claude_render =
+        config::plan_open_settings(&claude_settings, SettingsOwner::Claude, |existing, _| {
+            let existing = config::validate_claude_settings(&claude_settings, existing)?;
+            Ok(render_claude_hooks(existing, &codex::hook_binary()))
+        })?;
     let codex_render = codex::render_hooks(config::validate_settings(&codex_hooks)?);
     let agents_render = render_agents(&codex_agents)?;
     let pi_agents_render = render_agents(&pi_agents)?;
-    let pi_settings_render =
-        pi_config::render_codemode_settings(pi_config::validate_settings(&pi_settings)?);
+    let pi_plan = pi::plan(
+        &pi_extension,
+        &pi_backup,
+        &binary,
+        pi::ExtensionScope::Global,
+    )?;
+    let pi_settings_render = if pi_plan.preserved_collision {
+        // The owner's extension reads this file, so it is only checked.
+        pi_config::validate_settings(&pi_settings)?;
+        None
+    } else {
+        pi_config::plan_codemode_settings(&pi_settings)?
+    };
     let antigravity_plan = plan_manifest_at(
         spelled_home,
         home,
@@ -76,12 +89,6 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
         read_if_exists(&antigravity_manifest)?.as_deref(),
     )?;
     let (guidance, rules) = rules::plan(home, InitAgent::Claude)?;
-    let pi_plan = pi::plan(
-        &pi_extension,
-        &pi_backup,
-        &binary,
-        pi::ExtensionScope::Global,
-    )?;
 
     let mut planned: Vec<PlannedWrite> = [
         (claude_settings, claude_render, Mode::Project),
@@ -100,12 +107,16 @@ pub fn run(home: &Path, dry_run: bool) -> Result<GlobalInitSummary, InitError> {
     let changes = select_changes(home, planned)?;
     let mut notes = vec![
         "global install targets $HOME; no repository .lgtm config was written".to_string(),
-        "Pi global extension handles initialized repositories, including nested cwd launches"
-            .to_string(),
         "Codex global hooks require review in `/hooks` after changes".to_string(),
         "Antigravity gets path-scoped rules only from .gemini/config/rules.json, not an always-on entry"
             .to_string(),
     ];
+    if !pi_plan.preserved_collision {
+        notes.push(
+            "Pi global extension handles initialized repositories, including nested cwd launches"
+                .to_string(),
+        );
+    }
     if home.join(".codex/AGENTS.override.md").is_file() {
         notes.push(
             "Codex AGENTS.override.md is active; it hides .codex/AGENTS.md until removed"

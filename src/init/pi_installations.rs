@@ -703,7 +703,7 @@ pub(super) fn refresh_managed(
         Some(managed) => recorded_selection(installation, managed)?,
         None => return Ok(Some(0)),
     };
-    let Some(managed) = installation.managed.as_mut() else {
+    let Some(managed) = &installation.managed else {
         return Ok(Some(0));
     };
     let agent = selection.adapter;
@@ -718,6 +718,17 @@ pub(super) fn refresh_managed(
     if lacks_project_config(managed, installation.global) {
         return Ok(Some(0));
     }
+    // The extension reads these settings, so whoever owns it owns them too.
+    let configures_pi = agent == super::InitAgent::Pi
+        && !managed.rules_only
+        && owned_extension_scope(installation)
+            .map_err(|error| {
+                format!(
+                    "inspect Pi extension {} ({error})",
+                    installation.target.display()
+                )
+            })?
+            .is_some();
     let count = super::managed_refresh::refresh(&super::managed_refresh::Request {
         root: &managed.root,
         agent,
@@ -727,7 +738,7 @@ pub(super) fn refresh_managed(
         known_guidance: &managed.guidance,
         codex_digest: managed.codex_digest.as_deref(),
         home,
-        absent_pi_settings,
+        pi_settings: configures_pi.then_some(absent_pi_settings),
     })
     .map_err(|error| {
         format!(
@@ -742,6 +753,9 @@ pub(super) fn refresh_managed(
     if !managed.guidance.contains(&bridge) {
         guidance.retain(|path| path != &bridge);
     }
+    let Some(managed) = installation.managed.as_mut() else {
+        return Ok(Some(count));
+    };
     let previous = std::mem::replace(&mut managed.guidance, guidance);
     if agent == super::InitAgent::Codex && !installation.global {
         managed.codex_digest = Some(format!(
@@ -806,11 +820,9 @@ pub(super) fn identify(
     })
 }
 
-/// Every check the extension step makes, without writing. `None` leaves the
-/// extension alone.
-pub(super) fn plan_extension(
-    installation: &Installation,
-) -> Result<Option<pi::ExtensionPlan>, String> {
+/// The scope of an installed extension that LGTM wrote for this executable, or
+/// `None` when it is missing, edited, or runs another one. Reads only.
+fn owned_extension_scope(installation: &Installation) -> Result<Option<ExtensionScope>, String> {
     let target = &installation.target;
     let root = extension_root(installation)?;
     preflight_targets(root, &[target]).map_err(|error| error.to_string())?;
@@ -823,9 +835,19 @@ pub(super) fn plan_extension(
     } else {
         ExtensionScope::Project
     };
-    if identify(&existing, &installation.binary, scope)? != Identity::Owned {
+    let identity = identify(&existing, &installation.binary, scope)?;
+    Ok((identity == Identity::Owned).then_some(scope))
+}
+
+/// Every check the extension step makes, without writing. `None` leaves the
+/// extension alone.
+pub(super) fn plan_extension(
+    installation: &Installation,
+) -> Result<Option<pi::ExtensionPlan>, String> {
+    let Some(scope) = owned_extension_scope(installation)? else {
         return Ok(None);
-    }
+    };
+    let target = &installation.target;
     let binary = installation
         .binary
         .to_str()

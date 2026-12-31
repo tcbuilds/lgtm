@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::antigravity::{BridgeScope, PlannedManifest, plan_manifest};
+use super::config::SettingsOwner;
 use super::fs::{
     BatchWrite, Commit, Mode, commit_batch, commit_write, create_dir_all, preflight_file_targets,
     preflight_targets,
@@ -46,7 +47,9 @@ pub(super) struct Request<'a> {
     pub(super) known_guidance: &'a [PathBuf],
     pub(super) codex_digest: Option<&'a str>,
     pub(super) home: &'a Path,
-    pub(super) absent_pi_settings: AbsentPiSettings,
+    /// `None` leaves the Pi settings alone: LGTM does not own the extension
+    /// they configure.
+    pub(super) pi_settings: Option<AbsentPiSettings>,
 }
 
 pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
@@ -59,7 +62,7 @@ pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
         known_guidance,
         codex_digest,
         home,
-        absent_pi_settings,
+        pi_settings,
     } = request;
     let mut writes = Vec::new();
     let guidance = if is_global {
@@ -77,34 +80,20 @@ pub(super) fn refresh(request: &Request<'_>) -> Result<usize, InitError> {
     }
     if !rules_only {
         if guidance.includes_claude_hooks() {
-            plan_hooks(
-                &root.join(".claude/settings.json"),
-                InitAgent::Claude,
-                &mut writes,
-            )?;
+            plan_claude_hooks(&root.join(".claude/settings.json"), &mut writes)?;
         }
         if is_global || agent == InitAgent::Codex {
-            plan_hooks(
-                &root.join(".codex/hooks.json"),
-                InitAgent::Codex,
-                &mut writes,
-            )?;
+            plan_codex_hooks(&root.join(".codex/hooks.json"), &mut writes)?;
         }
         if !is_global && agent == InitAgent::Codex {
             plan_execpolicy(root, &mut writes)?;
         }
-        if is_global && root.join(".pi/agent/extensions/lgtm.ts").is_file() {
-            let path = root.join(".pi/agent/settings.json");
-            let first_migration = !known_guidance.contains(&root.join(".pi/agent/AGENTS.md"));
-            if (path.exists() || first_migration)
-                && let Some(bytes) =
-                    pi_config::render_codemode_settings(pi_config::validate_settings(&path)?)
-            {
-                writes.push((path, bytes));
+        match pi_settings {
+            Some(_) if is_global => {
+                plan_global_pi_settings(root, known_guidance, &mut writes)?;
             }
-        }
-        if !is_global && agent == InitAgent::Pi && root.join(".pi/extensions/lgtm.ts").is_file() {
-            plan_pi_settings(root, home, absent_pi_settings, &mut writes)?;
+            Some(absent) => plan_pi_settings(root, home, absent, &mut writes)?,
+            None => {}
         }
     }
     write_batch(root, writes)
@@ -226,27 +215,28 @@ fn plan_codex_guidance(
     Ok(())
 }
 
-fn plan_hooks(
-    path: &Path,
-    agent: InitAgent,
-    writes: &mut Vec<(PathBuf, Vec<u8>)>,
-) -> Result<(), InitError> {
-    if read_if_exists(path)?.is_none() {
-        return Ok(());
+fn plan_claude_hooks(path: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), InitError> {
+    let rendered = config::plan_open_settings(path, SettingsOwner::Claude, |existing, _| {
+        let Some(original) = config::validate_claude_settings(path, existing)? else {
+            return Ok(None);
+        };
+        let updated = settings::refresh_existing_hooks(&original);
+        if updated == original {
+            return Ok(None);
+        }
+        render_json(path, updated).map(Some)
+    })?;
+    if let Some(bytes) = rendered {
+        writes.push((path.to_path_buf(), bytes));
     }
-    let validated = if agent == InitAgent::Claude {
-        config::validate_claude_settings(path)?
-    } else {
-        config::validate_settings(path)?
-    };
-    let Some(original) = validated else {
+    Ok(())
+}
+
+fn plan_codex_hooks(path: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<(), InitError> {
+    let Some(original) = config::validate_settings(path)? else {
         return Ok(());
     };
-    let updated = if agent == InitAgent::Claude {
-        settings::refresh_existing_hooks(&original)
-    } else {
-        codex::refresh_existing_hooks(&original)
-    };
+    let updated = codex::refresh_existing_hooks(&original);
     if updated != original {
         writes.push((path.to_path_buf(), render_json(path, updated)?));
     }
@@ -270,6 +260,21 @@ fn plan_execpolicy(root: &Path, writes: &mut Vec<(PathBuf, Vec<u8>)>) -> Result<
     Ok(())
 }
 
+fn plan_global_pi_settings(
+    root: &Path,
+    known: &[PathBuf],
+    writes: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), InitError> {
+    let path = root.join(".pi/agent/settings.json");
+    let first_migration = !known.contains(&root.join(".pi/agent/AGENTS.md"));
+    if (path.exists() || first_migration)
+        && let Some(bytes) = pi_config::plan_codemode_settings(&path)?
+    {
+        writes.push((path, bytes));
+    }
+    Ok(())
+}
+
 fn plan_pi_settings(
     root: &Path,
     home: &Path,
@@ -285,13 +290,12 @@ fn plan_pi_settings(
         preflight_file_targets(&[&settings, &lsp])?;
     }
     if (create || read_if_exists(&settings)?.is_some())
-        && let Some(bytes) =
-            pi_config::render_settings(pi_config::validate_settings(&settings)?, root, Some(home))
+        && let Some(bytes) = pi_config::plan_settings(&settings, root, Some(home))?
     {
         writes.push((settings, bytes));
     }
     if (create || read_if_exists(&lsp)?.is_some())
-        && let Some(bytes) = pi_config::render_lsp(pi_config::validate_lsp(&lsp)?)
+        && let Some(bytes) = pi_config::plan_lsp(&lsp)?
     {
         writes.push((lsp, bytes));
     }
@@ -412,7 +416,7 @@ mod tests {
             known_guidance: known,
             codex_digest: None,
             home: &scratch.0,
-            absent_pi_settings: AbsentPiSettings::Keep,
+            pi_settings: None,
         })
     }
 

@@ -11,12 +11,94 @@
 //! silenced: a helper unused by one binary is still used by another.
 #![allow(dead_code)]
 
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+const CHILD_DEADLINE: Duration = Duration::from_secs(60);
+/// How long a killed child may take to disappear.
+const CLEANUP_DEADLINE: Duration = Duration::from_secs(5);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// The most output kept from each stream.
+const MAX_CAPTURE_BYTES: u64 = 1024 * 1024;
+
+/// Run a noninteractive command that starts no descendants, and return its
+/// output whatever its status. A child that stalls or floods a stream is killed
+/// and reaped, and the test fails.
+///
+/// The streams go to regular files, which cannot fill up as a pipe can. They are
+/// outside the project and HOME that a test compares.
+#[track_caller]
+pub fn bounded_output(command: &mut Command) -> Output {
+    let captures = TempRepo::new();
+    let [stdout, stderr] = ["stdout", "stderr"].map(|name| captures.path().join(name));
+    let create = |path: &Path| File::create(path).expect("capture file should be creatable");
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(create(&stdout))
+        .stderr(create(&stderr))
+        .spawn()
+        .unwrap_or_else(|error| panic!("{program} did not start: {error}"));
+    let deadline = Instant::now() + CHILD_DEADLINE;
+    let status = loop {
+        let failure = match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Err(error) => format!("status is unavailable ({error})"),
+            Ok(None) if [&stdout, &stderr].into_iter().any(|path| is_flooded(path)) => {
+                format!("a stream exceeded {MAX_CAPTURE_BYTES} bytes")
+            }
+            Ok(None) if Instant::now() >= deadline => format!("exceeded {CHILD_DEADLINE:?}"),
+            Ok(None) => {
+                std::thread::sleep(POLL_INTERVAL);
+                continue;
+            }
+        };
+        panic!("{program}: {failure}; {}", stop(&mut child));
+    };
+    Output {
+        status,
+        stdout: read_capture(&program, &stdout),
+        stderr: read_capture(&program, &stderr),
+    }
+}
+
+fn is_flooded(capture: &Path) -> bool {
+    std::fs::metadata(capture).is_ok_and(|metadata| metadata.len() > MAX_CAPTURE_BYTES)
+}
+
+/// Kill and reap a child, which may exit first, and describe the result.
+fn stop(child: &mut Child) -> String {
+    let killed = child.kill();
+    let deadline = Instant::now() + CLEANUP_DEADLINE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return format!("reaped with {status}"),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_INTERVAL),
+            unreaped => return format!("not reaped: kill={killed:?} wait={unreaped:?}"),
+        }
+    }
+}
+
+#[track_caller]
+fn read_capture(program: &str, capture: &Path) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    File::open(capture)
+        .expect("capture file should open")
+        .take(MAX_CAPTURE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .expect("capture file should be readable");
+    assert!(
+        bytes.len() as u64 <= MAX_CAPTURE_BYTES,
+        "{program}: a stream exceeded {MAX_CAPTURE_BYTES} bytes"
+    );
+    bytes
+}
 
 /// Run `lgtm update` pinned to the running version. It takes the no-download
 /// branch, which still re-executes this binary's `refresh` from `cwd`.
@@ -63,12 +145,11 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 pub fn copy_executable(source: &Path, destination: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
-    let status = std::process::Command::new("cp")
-        .arg(source)
-        .arg(destination)
-        .status()
-        .expect("cp should run");
-    assert!(status.success(), "executable fixture copy failed: {status}");
+    let copied = bounded_output(Command::new("cp").arg(source).arg(destination));
+    assert!(
+        copied.status.success(),
+        "executable fixture copy failed: {copied:?}"
+    );
     std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755))
         .expect("fixture should become executable");
 }

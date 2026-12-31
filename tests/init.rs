@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod common;
-use common::TempRepo;
+use common::{TempRepo, bounded_output};
 
 fn rust_rule_backup_path(contents: &str) -> String {
     format!(
@@ -27,22 +27,22 @@ fn rust_rule_backup_path(contents: &str) -> String {
 
 /// Run `lgtm init` with the temp directory as its working directory.
 fn run_init(repo: &TempRepo) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .args(["init", "--accept-guesses"])
-        .current_dir(repo.path())
-        .env("HOME", repo.path())
-        .output()
-        .expect("lgtm binary should execute")
+    bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(["init", "--accept-guesses"])
+            .current_dir(repo.path())
+            .env("HOME", repo.path()),
+    )
 }
 
 /// Run `lgtm init` for Claude alone, for cases about that selection.
 fn run_init_claude(repo: &TempRepo) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .args(["init", "--agent", "claude", "--accept-guesses"])
-        .current_dir(repo.path())
-        .env("HOME", repo.path())
-        .output()
-        .expect("Claude init should execute")
+    bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(["init", "--agent", "claude", "--accept-guesses"])
+            .current_dir(repo.path())
+            .env("HOME", repo.path()),
+    )
 }
 
 fn run_init_dry_run(repo: &TempRepo) -> std::process::Output {
@@ -2747,8 +2747,8 @@ fn reported_files(stdout: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// A clean Git repository with its own HOME, and a PATH that holds only
-/// stand-ins for shipped language servers.
+/// A project with its own HOME, and a PATH that holds only stand-ins for shipped
+/// language servers.
 struct Project {
     repo: TempRepo,
     home: TempRepo,
@@ -2756,14 +2756,49 @@ struct Project {
 }
 
 impl Project {
-    fn new() -> Self {
-        let repo = TempRepo::new();
-        repo.write(".git/HEAD", "ref: refs/heads/main\n");
+    fn empty() -> Self {
         Self {
-            repo,
+            repo: TempRepo::new(),
             home: TempRepo::new(),
             bin: TempRepo::new(),
         }
+    }
+
+    /// A project with the marker that init recognizes. Git itself would not
+    /// accept it as a repository.
+    fn new() -> Self {
+        let project = Self::empty();
+        project.repo.write(".git/HEAD", "ref: refs/heads/main\n");
+        project
+    }
+
+    /// An empty repository made by Git, which reports it as clean.
+    #[cfg(unix)]
+    fn in_clean_git_repository() -> Self {
+        let project = Self::empty();
+        project.git(&["init", "--quiet", "--template=", "--initial-branch=main"]);
+        assert!(project.repo.path().join(".git").is_dir());
+        let status = project.git(&["status", "--porcelain=v1", "--untracked-files=all"]);
+        assert_eq!(status, "", "the repository must be clean");
+        project
+    }
+
+    /// Run the host's Git without its configuration, and return its stdout.
+    #[cfg(unix)]
+    #[track_caller]
+    fn git(&self, args: &[&str]) -> String {
+        let output = bounded_output(
+            Command::new("git")
+                .args(args)
+                .current_dir(self.repo.path())
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").expect("host PATH"))
+                .env("HOME", self.home.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_TERMINAL_PROMPT", "0"),
+        );
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("Git output is UTF-8")
     }
 
     #[cfg(unix)]
@@ -2774,16 +2809,16 @@ impl Project {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_lgtm"))
-            .args(args)
-            .current_dir(self.repo.path())
-            .env("HOME", self.home.path())
-            .env("PATH", self.bin.path())
-            .env_remove("LGTM_HOOK_BINARY")
-            .env_remove("PI_CODING_AGENT_DIR")
-            .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
-            .output()
-            .expect("init should execute")
+        bounded_output(
+            Command::new(env!("CARGO_BIN_EXE_lgtm"))
+                .args(args)
+                .current_dir(self.repo.path())
+                .env("HOME", self.home.path())
+                .env("PATH", self.bin.path())
+                .env_remove("LGTM_HOOK_BINARY")
+                .env_remove("PI_CODING_AGENT_DIR")
+                .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS"),
+        )
     }
 
     /// Run a command that must succeed, and return its stdout.
@@ -2915,7 +2950,8 @@ const DEFAULT_FILES: &[&str] = &[
 #[cfg(unix)]
 #[test]
 fn bare_init_installs_claude_pi_and_antigravity_from_one_catalog() {
-    let project = Project::with_language_server();
+    let project = Project::in_clean_git_repository();
+    project.bin.write_executable("rust-analyzer", "#!/bin/sh\n");
 
     project.succeed(DEFAULT);
 
@@ -3468,10 +3504,7 @@ fn a_linked_or_special_bridge_is_refused_without_following_it() {
 
     let fifo = Project::new();
     fs::create_dir(fifo.repo.path().join(".agents")).expect("parent");
-    let made = Command::new("mkfifo")
-        .arg(fifo.repo.path().join(BRIDGE))
-        .status()
-        .expect("mkfifo should run");
+    let made = bounded_output(Command::new("mkfifo").arg(fifo.repo.path().join(BRIDGE))).status;
     assert!(made.success(), "mkfifo failed: {made}");
     fifo.assert_refused(DEFAULT, BRIDGE, not_regular);
 
@@ -3597,12 +3630,12 @@ fn an_unreadable_compatibility_policy_stops_only_the_new_full_selections() {
                 args.extend(["--agent", agent]);
             }
 
-            let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-                .args(&args)
-                .current_dir(repo.path())
-                .env("HOME", home.path())
-                .output()
-                .expect("init runs");
+            let output = bounded_output(
+                Command::new(env!("CARGO_BIN_EXE_lgtm"))
+                    .args(&args)
+                    .current_dir(repo.path())
+                    .env("HOME", home.path()),
+            );
 
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.success(), !is_rejected, "{args:?}: {stderr}");
@@ -3834,4 +3867,409 @@ fn an_evidence_path_that_is_not_a_real_directory_is_refused() {
             linked.assert_refused(selection, culprit, "symlink");
         }
     }
+}
+
+const CLAUDE_SETTINGS: &str = ".claude/settings.json";
+const PI_SETTINGS: &str = ".pi/settings.json";
+const PI_LSP: &str = ".pi/pi-lsp.json";
+/// One route in the flat shape, which a merge moves below `servers`.
+const FLAT_LSP: &str = r#"{ "mine": {"command":["mine"],"extensions":[".mine"]} }"#;
+
+#[cfg(unix)]
+#[test]
+fn a_foreign_pi_extension_keeps_init_away_from_its_settings() {
+    let outdated = r#"{ "packages": ["npm:rtfd-pi"], "theme": "dark" }"#;
+    for selection in [DEFAULT, PI] {
+        for existing in [None, Some([outdated, FLAT_LSP])] {
+            let context = format!("{selection:?}, existing: {}", existing.is_some());
+            let project = Project::with_language_server();
+            project.repo.write(PROJECT_EXTENSION, "export {};\n");
+            let files = [PI_SETTINGS, PI_LSP];
+            for (file, contents) in files.iter().zip(existing.iter().flatten()) {
+                project.repo.write(file, contents);
+            }
+
+            let preview = project.succeed(&[selection, &["--dry-run"]].concat());
+            assert_preview_matches_install(&project, selection, &context);
+            let install = project.succeed(selection);
+
+            for (index, file) in files.iter().enumerate() {
+                let kept = fs::read_to_string(project.repo.path().join(file)).ok();
+                let owner = existing.map(|contents| contents[index]);
+                assert_eq!(kept.as_deref(), owner, "{context}");
+                for report in [&preview, &install] {
+                    assert!(!report.contains(file), "{context}: {report}");
+                }
+            }
+            assert_eq!(project.repo.read(PROJECT_EXTENSION), "export {};\n");
+            assert!(project.repo.read("AGENTS.md").contains(GUIDANCE_START));
+        }
+
+        let invalid = Project::new();
+        invalid.repo.write(PROJECT_EXTENSION, "export {};\n");
+        invalid.repo.write(PI_LSP, r#"{"servers":[]}"#);
+        invalid.assert_refused(selection, PI_LSP, "servers must be an object");
+    }
+}
+
+#[test]
+fn pi_init_refuses_every_open_route_to_the_standards_in_an_owner_manifest() {
+    let open = |index: usize| {
+        format!(
+            "entries[{index}] can load standards.md alongside the managed AGENTS.md block; --agent pi cannot change this manifest. Run lgtm init for all project surfaces or lgtm init --rules-only for guidance only."
+        )
+    };
+    let project = Project::new();
+    let root = fs::canonicalize(project.repo.path()).expect("project root");
+    let excluded = json!({"path": ".claude/rules", "exclude": ["standards.md"]});
+    let cases = [
+        (0, json!([{"path": ".claude/rules"}])),
+        (0, json!([{"path": "./.claude//rules/"}])),
+        (0, json!([{"path": root.join(".claude/rules")}])),
+        (
+            0,
+            json!([{"path": ".claude/rules", "exclude": ["rust.md"]}]),
+        ),
+        (
+            0,
+            json!([{"path": ".claude/rules", "include_only": ["standards.md"]}]),
+        ),
+        (
+            0,
+            json!([{"path": ".claude/rules", "include_only": ["rust", "standards"]}]),
+        ),
+        (
+            2,
+            json!([excluded, {"path": "docs"}, {"path": "./.claude/rules"}]),
+        ),
+        (
+            1,
+            json!([{"path": ".claude/rules/standards.md"}, {"path": ".claude/rules"}]),
+        ),
+    ];
+    for (index, entries) in cases {
+        let manifest = json!({"entries": entries, "exclude": ["standards.md"]});
+        project.repo.write(BRIDGE, &manifest.to_string());
+        project.assert_refused(PI, BRIDGE, &open(index));
+    }
+    assert!(!project.home.exists(".local"), "nothing is registered");
+}
+
+/// Pi init must succeed twice beside `manifest`, report `warning` only, and
+/// neither change nor enroll the manifest.
+#[track_caller]
+fn assert_pi_accepts(project: &Project, manifest: &[u8], warning: Option<&str>) {
+    let context = String::from_utf8_lossy(&manifest[..manifest.len().min(200)]).into_owned();
+    let path = project.repo.path().join(BRIDGE);
+    for args in [&[PI, &["--dry-run"]].concat()[..], PI, PI] {
+        let stdout = project.succeed(args);
+        let reported = stdout
+            .lines()
+            .filter(|line| line.contains("duplicate standards"));
+        let reported: Vec<_> = reported.collect();
+        assert_eq!(reported.len(), usize::from(warning.is_some()), "{context}");
+        if let Some(warning) = warning {
+            assert!(reported[0].contains(warning), "{context}: {stdout}");
+        }
+        assert!(fs::read(&path).expect("manifest") == manifest, "{context}");
+    }
+    let record = project.assert_only_record(PROJECT_EXTENSION, "pi");
+    assert!(!project.is_guidance(&record, BRIDGE), "{context}");
+}
+
+#[test]
+fn pi_init_accepts_a_manifest_without_an_open_route_to_the_standards() {
+    let named = "warning: .agents/rules.json entries[0] explicitly names standards.md; --agent pi left the manifest unchanged. Check for duplicate standards in Antigravity.";
+    let top = |filters: Value| {
+        let mut entry = filters;
+        entry["path"] = json!(".claude/rules");
+        json!({"entries": [entry]})
+    };
+    let cases = [
+        (json!({}), None),
+        (json!({"entries": []}), None),
+        (json!({"inherits": [{"path": ".claude/rules"}]}), None),
+        (
+            json!({"entries": [{"path": ".claude/rules/patterns"}]}),
+            None,
+        ),
+        (
+            json!({"entries": [{"path": ".claude/rules/../rules"}]}),
+            None,
+        ),
+        (top(json!({"exclude": ["standards"]})), None),
+        (top(json!({"exclude": ["standards.md"]})), None),
+        (top(json!({"include_only": ["rust.md"]})), None),
+        (top(json!({"include_only": []})), None),
+        (
+            top(json!({"include_only": ["standards"], "exclude": ["standards.md"]})),
+            Some(named),
+        ),
+        (
+            json!({"entries": [{"path": "./.claude/rules/standards.md"}]}),
+            Some(named),
+        ),
+    ];
+    for (manifest, warning) in cases {
+        let project = Project::new();
+        let manifest = manifest.to_string();
+        project.repo.write(BRIDGE, &manifest);
+        assert_pi_accepts(&project, manifest.as_bytes(), warning);
+    }
+}
+
+#[test]
+fn pi_init_reports_a_manifest_it_cannot_check_and_leaves_it_alone() {
+    let unchecked =
+        "Could not check .agents/rules.json for duplicate standards; --agent pi left it unchanged.";
+    let open = r#"{"entries":[{"path":".claude/rules"}]"#;
+    let oversized = format!(r#"{open},"pad":"{}"}}"#, "x".repeat(READ_CAP));
+    let cases: [&[u8]; 7] = [
+        b"",
+        b"{ malformed",
+        br#"{"entries":[{"path":".claude/rules"}],"entries":[]}"#,
+        br#"{"entries":{}}"#,
+        b"[]",
+        b"{\"entries\":[],\"text\":\"\xff\"}",
+        oversized.as_bytes(),
+    ];
+    for contents in cases {
+        let project = Project::new();
+        project.repo.write(BRIDGE, "");
+        fs::write(project.repo.path().join(BRIDGE), contents).expect("manifest");
+        assert_pi_accepts(&project, contents, Some(unchecked));
+    }
+
+    let directory = Project::new();
+    directory
+        .repo
+        .write(".agents/rules.json/owner.txt", "keep\n");
+    let stdout = directory.succeed(PI);
+    assert_eq!(stdout.matches(unchecked).count(), 1, "{stdout}");
+    assert_eq!(
+        directory.repo.read(".agents/rules.json/owner.txt"),
+        "keep\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pi_init_reports_special_and_unreadable_manifests_but_full_init_refuses_links() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let unchecked = "Could not check .agents/rules.json for duplicate standards";
+    let fifo = Project::new();
+    fs::create_dir(fifo.repo.path().join(".agents")).expect("parent");
+    let made = bounded_output(Command::new("mkfifo").arg(fifo.repo.path().join(BRIDGE))).status;
+    assert!(made.success(), "mkfifo failed: {made}");
+    assert_eq!(fifo.succeed(PI).matches(unchecked).count(), 1);
+
+    let unreadable = Project::new();
+    unreadable
+        .repo
+        .write(BRIDGE, r#"{"entries":[{"path":".claude/rules"}]}"#);
+    let path = unreadable.repo.path().join(BRIDGE);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("chmod");
+    // Root reads the file whatever its mode.
+    if fs::read(&path).is_err() {
+        assert_eq!(unreadable.succeed(PI).matches(unchecked).count(), 1);
+    }
+
+    let linked = Project::new();
+    linked.home.write("rules.json", r#"{"entries":[]}"#);
+    fs::create_dir(linked.repo.path().join(".agents")).expect("parent");
+    std::os::unix::fs::symlink(
+        linked.home.path().join("rules.json"),
+        linked.repo.path().join(BRIDGE),
+    )
+    .expect("link");
+    linked.assert_refused(PI, BRIDGE, "symlink");
+}
+
+/// Numbers that no native type holds as written, and strings like them.
+const TOKENS: &str = r#""tokens":[18446744073709551617,18446744073709551616,-9223372036854775809,0.12345678901234567890100,-0,1.2300E+040,"-0","1.2300E+040"]"#;
+
+#[cfg(unix)]
+#[test]
+fn default_init_keeps_owner_numbers_in_every_settings_file_it_merges() {
+    let project = Project::new();
+    for server in ["marksman", "biome", "ruff"] {
+        project.bin.write_executable(server, "#!/bin/sh\n");
+    }
+    let hook = r#"{"command":"owner-hook","timeout":7.50,"type":"command"}"#;
+    project.repo.write(
+        CLAUDE_SETTINGS,
+        &format!(
+            r#"{{{TOKENS},"hooks":{{"PreToolUse":[{{"matcher":"Owner","hooks":[{hook}]}}]}}}}"#
+        ),
+    );
+    let package = r#"{"extensions":[],"order":18446744073709551617,"source":"npm:owner"}"#;
+    project.repo.write(
+        PI_SETTINGS,
+        &format!(r#"{{{TOKENS},"packages":[{{"source":"npm:rtfd-pi","order":5.0}},{package}]}}"#),
+    );
+    // More numbers than the values LGTM ships, so that neither can pass for the
+    // other's index.
+    let many: Vec<String> = (100..140).map(|number| format!("{number}.0")).collect();
+    let many = format!(r#""many":[{}]"#, many.join(","));
+    project.repo.write(
+        PI_LSP,
+        &format!(r#"{{"mine":{{"command":["mine"],"extensions":[".mine"],{many},{TOKENS}}}}}"#),
+    );
+    let before = project.snapshots();
+    project.succeed(&["init", "--dry-run"]);
+    project.assert_untouched(&before, "preview");
+
+    project.succeed(DEFAULT);
+
+    let expected: [(&str, &[&str]); 3] = [
+        (CLAUDE_SETTINGS, &[TOKENS, hook, "lgtmhookstop"]),
+        (PI_SETTINGS, &[TOKENS, package, "npm:pi-subagents"]),
+        (
+            PI_LSP,
+            &[
+                TOKENS,
+                &many,
+                r#"{"servers":{"biome":{"#,
+                r#""maxAllowedComplexity":15}"#,
+                r#""max-complexity":15}"#,
+                r#""pushDiagnosticsGraceMs":3000}"#,
+                r#""timeout":30000}"#,
+            ],
+        ),
+    ];
+    for (file, texts) in expected {
+        let merged = without_whitespace(&project.repo.read(file));
+        for text in texts {
+            assert!(merged.contains(text), "{file}, {text}: {merged}");
+        }
+    }
+    assert!(!project.repo.read(PI_SETTINGS).contains("rtfd-pi"));
+    let before = project.snapshots();
+    project.succeed(DEFAULT);
+    project.assert_untouched(&before, "second init");
+}
+
+#[test]
+fn the_server_timeout_is_judged_by_the_number_its_owner_wrote() {
+    let server = r#""servers":{"mine":{"command":["mine"],"extensions":[".mine"],"grace":5}}"#;
+    let kept = Project::new();
+    // The first number has index zero, which is not a valid timeout itself. A
+    // Markdown route or a missing server leaves nothing else to merge.
+    let owner = format!(r#"{{"timeout":1.25,{server}}}"#);
+    kept.repo.write(PI_LSP, &owner);
+    kept.succeed(DEFAULT);
+    assert_eq!(kept.repo.read(PI_LSP), owner);
+
+    for timeout in ["0", "-0", "0.0", "-1", "1e-999", "1e999", r#""5""#, "null"] {
+        let project = Project::new();
+        let contents = format!(r#"{{{server},"timeout":{timeout}}}"#);
+        project.repo.write(PI_LSP, &contents);
+        project.assert_refused(DEFAULT, PI_LSP, "timeout must be a positive number");
+    }
+    let flat = Project::new();
+    flat.repo.write(
+        PI_LSP,
+        r#"{"mine":{"command":["mine"],"extensions":[]},"timeout":5}"#,
+    );
+    flat.assert_refused(DEFAULT, PI_LSP, "timeout requires the wrapper shape");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_merged_server_file_keeps_the_owner_timeout_as_written() {
+    let project = Project::with_language_server();
+    project
+        .repo
+        .write(PI_LSP, r#"{"timeout":1.250,"servers":{}}"#);
+    project.succeed(DEFAULT);
+    let merged = without_whitespace(&project.repo.read(PI_LSP));
+    assert!(merged.contains(r#""timeout":1.250}"#), "{merged}");
+    assert!(merged.contains("rust-analyzer"), "{merged}");
+}
+
+#[test]
+fn policy_numbers_are_checked_as_written_and_a_policy_file_stays_verbatim() {
+    const CONFIG: &str = ".lgtm/config.json";
+    const POLICY: &str = ".lgtm/execpolicy.json";
+    let legacy = |seconds: &str| {
+        format!(
+            r#"{{"version":"1","profile":"default","required_commands":{{}},"command_timeout_seconds":{seconds}}}"#
+        )
+    };
+    for seconds in ["1", "3600"] {
+        let project = Project::new();
+        project.repo.write(CONFIG, &legacy(seconds));
+        project.succeed(DEFAULT);
+        assert_eq!(project.repo.read_json(CONFIG)["version"], "2", "{seconds}");
+    }
+    for seconds in ["0", "3601", "1.5", "18446744073709551617"] {
+        let project = Project::new();
+        project.repo.write(CONFIG, &legacy(seconds));
+        project.assert_refused(DEFAULT, CONFIG, "command_timeout_seconds");
+    }
+
+    let project = Project::new();
+    let policy = format!(r#"{{ "prohibited_commands": [],   {TOKENS} }}"#);
+    project.repo.write(POLICY, &policy);
+    let config = r#"{ "version":"2",  "profile":"default", "workspaces":[], "disabled_rules":[], "severity_overrides":{} }"#;
+    project.repo.write(CONFIG, config);
+    project.succeed(DEFAULT);
+    assert_eq!(project.repo.read(POLICY), policy);
+    assert_eq!(project.repo.read(CONFIG), config);
+
+    let obsolete = config.replacen('{', r#"{"languages":["rust"],"#, 1);
+    project.repo.write(CONFIG, &obsolete);
+    project.succeed(DEFAULT);
+    let repaired = project.repo.read_json(CONFIG);
+    let expected: Value = serde_json::from_str(config).expect("config JSON");
+    assert_eq!(repaired, expected);
+
+    let unknown = config.replacen('{', r#"{"unknown":1,"#, 1);
+    project.repo.write(CONFIG, &unknown);
+    project.assert_refused(DEFAULT, CONFIG, "unknown");
+}
+
+#[test]
+fn a_repeated_settings_key_is_refused_even_when_nothing_else_would_change() {
+    let project = Project::new();
+    project.succeed(DEFAULT);
+    let route = r#"{"servers":{"mine":{"command":["mine"],"extensions":[]}},"timeout":1}"#;
+    project.repo.write(PI_LSP, route);
+    for file in [CLAUDE_SETTINGS, PI_SETTINGS, PI_LSP, ".lgtm/config.json"] {
+        let settled = project.repo.read(file);
+        let open = settled.trim_end().strip_suffix('}').expect("JSON object");
+        for repeated in [
+            r#""custom":{"flag":true,"\u0066lag":false}"#,
+            r#""custom":[[{"flag":1},{"flag":1,"flag":1}]]"#,
+        ] {
+            project.repo.write(file, &format!("{open},{repeated}}}"));
+            project.assert_refused(DEFAULT, file, "duplicate key `flag`");
+        }
+        project.repo.write(file, &settled);
+    }
+    project.succeed(DEFAULT);
+}
+
+#[test]
+fn a_long_settings_number_counts_in_full_towards_the_size_cap() {
+    let template = Project::new();
+    template.succeed(CLAUDE);
+    let shipped = template.repo.read_json(CLAUDE_SETTINGS).to_string();
+    // The compact form with one more member, and a final line break.
+    let largest = READ_CAP - shipped.len() - r#""long":,"#.len() - 1;
+    let owner = |digits: usize| format!(r#"{{"long":{}}}"#, "7".repeat(digits));
+    let project = Project::new();
+
+    project.repo.write(CLAUDE_SETTINGS, &owner(largest + 1));
+    project.assert_refused(CLAUDE, CLAUDE_SETTINGS, "file exceeds maximum size");
+
+    project.repo.write(CLAUDE_SETTINGS, &owner(largest));
+    project.succeed(CLAUDE);
+    let written = project.repo.read(CLAUDE_SETTINGS);
+    assert_eq!(written.len(), READ_CAP);
+    let number = format!(r#""long":{},"#, "7".repeat(largest));
+    assert!(written.contains(&number), "the number changed");
+    project.succeed(CLAUDE);
+    assert!(project.repo.read(CLAUDE_SETTINGS) == written, "second init");
 }

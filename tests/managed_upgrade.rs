@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod common;
-use common::{TempRepo, update_current};
+use common::{TempRepo, bounded_output, update_current};
 
 fn init(repo: &TempRepo, home: &Path, agent: &str, rules_only: bool) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lgtm"));
@@ -30,14 +30,14 @@ fn init(repo: &TempRepo, home: &Path, agent: &str, rules_only: bool) {
 }
 
 fn refresh(home: &Path) {
-    let output = Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .arg("refresh")
-        .current_dir(home)
-        .env("HOME", home)
-        .env_remove("PI_CODING_AGENT_DIR")
-        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
-        .output()
-        .expect("refresh runs");
+    let output = bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .arg("refresh")
+            .current_dir(home)
+            .env("HOME", home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS"),
+    );
     assert!(output.status.success(), "{output:?}");
 }
 
@@ -710,15 +710,19 @@ const ANTIGRAVITY: &[&str] = &["init", "--agent", "antigravity"];
 const ANTIGRAVITY_RULES_ONLY: &[&str] = &["init", "--agent", "antigravity", "--rules-only"];
 
 fn run(args: &[&str], home: &TempRepo, cwd: &TempRepo) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .args(args)
-        .current_dir(cwd.path())
-        .env("HOME", home.path())
-        .env_remove("LGTM_HOOK_BINARY")
-        .env_remove("PI_CODING_AGENT_DIR")
-        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
-        .output()
-        .expect("lgtm runs")
+    run_from(args, home, cwd.path())
+}
+
+fn run_from(args: &[&str], home: &TempRepo, cwd: &Path) -> Output {
+    bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home.path())
+            .env_remove("LGTM_HOOK_BINARY")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS"),
+    )
 }
 
 #[track_caller]
@@ -1515,4 +1519,217 @@ fn a_repeated_key_stops_a_refresh_that_needs_no_manifest_change() {
     let home = global_init();
     repeat_key(&home, GLOBAL_BRIDGE);
     assert_refresh_aborts(&home, &home, "duplicate key `custom`", "personal");
+}
+
+const PI_SETTINGS: &str = ".pi/settings.json";
+const PI_LSP: &str = ".pi/pi-lsp.json";
+const OWNER_EXTENSION: &str = "export default function owner() {}\n";
+/// A flat file that a refresh would wrap, whatever servers the host has.
+const FLAT_LSP: &str = r#"{"mine":{"command":["mine"],"extensions":[".mine"]}}"#;
+/// What a combined installation still refreshes beside an unowned extension.
+const WITHOUT_PI: &[&str] = &[RULE, BRIDGE, "AGENTS.md", ".claude/settings.json"];
+
+/// Refresh with `apply`, which may change only the files outside Pi's own.
+#[track_caller]
+fn assert_pi_files_are_left_alone(repo: &TempRepo, apply: impl FnOnce(), context: &str) {
+    let before = snapshot(repo);
+    apply();
+    let refreshed = changed(&before, &snapshot(repo));
+    let mut expected = strings(WITHOUT_PI);
+    expected.insert(rule_backup(RULE, OLD_RULE.as_bytes()));
+    assert_eq!(refreshed, expected, "{context}");
+    assert_planted_files_refreshed(repo, &refreshed, context);
+}
+
+#[test]
+fn an_earlier_pi_record_does_not_configure_pi_beside_a_replaced_extension() {
+    const NESTED: &str = "src/deep";
+    for origin in ["outside", "root", "nested", "update"] {
+        let [home, repo] = [TempRepo::new(), TempRepo::new()];
+        succeed(DEFAULT, &home, &repo);
+        repo.write(EXTENSION, OWNER_EXTENSION);
+        succeed(DEFAULT, &home, &repo);
+        let records: Vec<Value> = record_paths(&home)
+            .iter()
+            .map(|path| read_record(path))
+            .collect();
+        let agents: BTreeSet<_> = records
+            .iter()
+            .map(|record| record["managed"]["agent"].as_str().expect("agent"))
+            .collect();
+        assert_eq!(agents, BTreeSet::from(["claude", "pi"]), "{origin}");
+        assert!(records.iter().all(|record| is_enrolled(record, BRIDGE)));
+        plant_outdated_files(&repo);
+        repo.write(PI_LSP, FLAT_LSP);
+        fs::create_dir_all(repo.path().join(NESTED)).expect("nested directory");
+
+        let cwd = match origin {
+            "root" => repo.path().to_path_buf(),
+            "nested" => repo.path().join(NESTED),
+            _ => home.path().to_path_buf(),
+        };
+        let apply = || {
+            if origin == "update" {
+                return update_current(home.path(), &cwd);
+            }
+            let output = run_from(&["refresh"], &home, &cwd);
+            assert!(output.status.success(), "{origin}: {output:?}");
+        };
+        assert_pi_files_are_left_alone(&repo, apply, origin);
+
+        assert_eq!(repo.read(EXTENSION), OWNER_EXTENSION, "{origin}");
+        assert_refresh_is_settled(&repo, &home, origin);
+    }
+}
+
+#[test]
+fn a_pi_record_alone_configures_pi_only_beside_its_own_extension() {
+    let edit = |shipped: &str| Some(format!("{shipped}\n// owner edit\n"));
+    let repoint = |shipped: &str| {
+        let binary = env!("CARGO_BIN_EXE_lgtm");
+        assert!(shipped.contains(binary));
+        Some(shipped.replace(binary, "/other/lgtm"))
+    };
+    type Change<'a> = &'a dyn Fn(&str) -> Option<String>;
+    let changes: [(&str, Change); 4] = [
+        ("replaced", &|_| Some(OWNER_EXTENSION.to_string())),
+        ("edited", &edit),
+        ("repointed", &repoint),
+        ("missing", &|_| None),
+    ];
+    for (case, change) in changes {
+        for is_malformed in [false, true] {
+            let context = format!("{case}, malformed Pi files: {is_malformed}");
+            let [home, repo] = [TempRepo::new(), TempRepo::new()];
+            succeed(DEFAULT, &home, &repo);
+            let extension = change(&repo.read(EXTENSION));
+            plant_outdated_files(&repo);
+            match &extension {
+                Some(contents) => repo.write(EXTENSION, contents),
+                None => fs::remove_file(repo.path().join(EXTENSION)).expect("remove"),
+            }
+            repo.write(PI_LSP, FLAT_LSP);
+            if is_malformed {
+                repo.write(PI_SETTINGS, "{ malformed");
+                repo.write(PI_LSP, "{ malformed");
+            }
+            assert_eq!(record_paths(&home).len(), 1, "{context}");
+
+            assert_pi_files_are_left_alone(&repo, || refresh(home.path()), &context);
+
+            assert_refresh_is_settled(&repo, &home, &context);
+        }
+    }
+}
+
+#[test]
+fn global_refresh_beside_a_replaced_extension_keeps_the_personal_pi_settings() {
+    const SETTINGS: &str = ".pi/agent/settings.json";
+    let outdated = r#"{"packages":["npm:rtfd-pi"],"theme":"dark"}"#;
+    for (extension, is_configured) in [(Some(OWNER_EXTENSION), false), (None, true)] {
+        let home = global_init();
+        if let Some(contents) = extension {
+            home.write(".pi/agent/extensions/lgtm.ts", contents);
+        }
+        let (bridge, repaired) = global_bridges(&home);
+        home.write(GLOBAL_BRIDGE, &bridge.to_string());
+        home.write(RULE, OLD_RULE);
+        home.write(SETTINGS, outdated);
+        let before = snapshot(&home);
+
+        refresh(home.path());
+
+        let backup = rule_backup(RULE, OLD_RULE.as_bytes());
+        let mut expected = strings(&[GLOBAL_BRIDGE, RULE, &backup]);
+        if is_configured {
+            expected.insert(SETTINGS.to_string());
+        }
+        assert_eq!(changed(&before, &snapshot(&home)), expected);
+        assert_eq!(home.read_json(GLOBAL_BRIDGE), repaired);
+        assert_refresh_is_settled(&home, &home, "global");
+    }
+}
+
+/// Numbers that no native type holds as written, and strings like them.
+const TOKENS: &str = r#""tokens":[18446744073709551617,18446744073709551616,-9223372036854775809,0.12345678901234567890100,-0,1.2300E+040,"-0"]"#;
+
+fn compact(repo: &TempRepo, relative: &str) -> String {
+    repo.read(relative).split_whitespace().collect()
+}
+
+#[track_caller]
+fn assert_holds(repo: &TempRepo, relative: &str, expected: &[&str]) {
+    let contents = compact(repo, relative);
+    for text in expected {
+        assert!(contents.contains(text), "{relative}, {text}: {contents}");
+    }
+}
+
+/// Settings from before the failure event, whose one hook has an owner option.
+fn hooks_before_the_failure_event() -> String {
+    format!(
+        r#"{{{TOKENS},"hooks":{{"PostToolUse":[{{"matcher":"Edit|Write","hooks":[{{"type":"command","command":"lgtm hook post-tool-use","timeout":7.50}}]}}]}}}}"#
+    )
+}
+
+#[test]
+fn refresh_keeps_owner_numbers_in_the_settings_it_updates() {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(DEFAULT, &home, &repo);
+    repo.write(".claude/settings.json", &hooks_before_the_failure_event());
+    repo.write(
+        PI_SETTINGS,
+        &format!(
+            r#"{{{TOKENS},"packages":[{{"source":"npm:rtfd-pi","weight":3.0}},{{"source":"npm:pi-subagents@0.50.0","weight":-0}}]}}"#
+        ),
+    );
+    repo.write(
+        PI_LSP,
+        &format!(r#"{{"mine":{{"command":["mine"],"extensions":[".mine"],{TOKENS}}}}}"#),
+    );
+
+    refresh(home.path());
+
+    assert_holds(&repo, ".claude/settings.json", &[TOKENS]);
+    // The new failure event copies the owner's hook, option included.
+    let hooks = compact(&repo, ".claude/settings.json");
+    assert_eq!(hooks.matches(r#""timeout":7.50"#).count(), 2, "{hooks}");
+    assert!(hooks.contains("PostToolUseFailure"), "{hooks}");
+    let package = r#"{"source":"npm:pi-subagents","weight":-0}"#;
+    assert_holds(&repo, PI_SETTINGS, &[TOKENS, package]);
+    assert_holds(&repo, PI_LSP, &[TOKENS, r#""timeout":30000"#]);
+    assert_refresh_is_settled(&repo, &home, "project numbers");
+
+    let home = global_init();
+    home.write(".claude/settings.json", &hooks_before_the_failure_event());
+    let settings = ".pi/agent/settings.json";
+    home.write(
+        settings,
+        &format!(r#"{{{TOKENS},"packages":["npm:rtfd-pi"]}}"#),
+    );
+    refresh(home.path());
+    assert_holds(
+        &home,
+        ".claude/settings.json",
+        &[TOKENS, "PostToolUseFailure"],
+    );
+    assert_holds(&home, settings, &[TOKENS, "context7-pi"]);
+    assert_refresh_is_settled(&home, &home, "global numbers");
+}
+
+#[test]
+fn a_repeated_settings_key_stops_a_refresh_before_any_write() {
+    for file in [".claude/settings.json", PI_SETTINGS, PI_LSP] {
+        let [home, repo] = [TempRepo::new(), TempRepo::new()];
+        succeed(DEFAULT, &home, &repo);
+        repo.write(PI_LSP, r#"{"servers":{},"timeout":1}"#);
+        let complete = repo.read(file);
+        let open = complete.trim_end().strip_suffix('}').expect("JSON object");
+        repo.write(
+            file,
+            &format!(r#"{open},"custom":[{{"a":1,"\u0061":1}}]}}"#),
+        );
+        repo.write(RULE, OLD_RULE);
+        assert_refresh_aborts(&repo, &home, "duplicate key `a`", file);
+    }
 }

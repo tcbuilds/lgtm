@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 
 mod common;
-use common::{TempRepo, update_current};
+use common::{TempRepo, bounded_output, update_current};
 
 const REGISTRY: &str = ".local/state/lgtm/pi-installations";
 const EXTENSION: &str = ".pi/extensions/lgtm.ts";
@@ -44,16 +44,16 @@ fn lgtm(args: &[&str], home: &Path, cwd: &Path) -> Output {
 }
 
 fn lgtm_on(path: std::ffi::OsString, args: &[&str], home: &Path, cwd: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_lgtm"))
-        .env("PATH", path)
-        .args(args)
-        .current_dir(cwd)
-        .env("HOME", home)
-        .env_remove("PI_CODING_AGENT_DIR")
-        .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
-        .env_remove("LGTM_HOOK_BINARY")
-        .output()
-        .expect("lgtm runs")
+    bounded_output(
+        Command::new(env!("CARGO_BIN_EXE_lgtm"))
+            .env("PATH", path)
+            .args(args)
+            .current_dir(cwd)
+            .env("HOME", home)
+            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove("PI_SUBAGENT_EXTRA_AGENT_DIRS")
+            .env_remove("LGTM_HOOK_BINARY"),
+    )
 }
 
 fn succeed(args: &[&str], home: &Path, cwd: &Path) -> String {
