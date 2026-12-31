@@ -87,7 +87,7 @@ Integrate T001–T004. Verify exact bodies and counts from the full diff. Run `t
 
 ### Wave 2A — One write plan for preview and apply
 
-- [ ] **T005 [US1, US3, US4]** · **Claude Opus 5.6 Low** · Depends: phase 1 gate · **FR-001, FR-004, FR-005, FR-009, FR-011, FR-012 → AC-01, AC-02, AC-03, AC-06, AC-07, AC-08**
+- [x] **T005 [US1, US3, US4]** · **Claude Opus 5.6 Low** · Depends: phase 1 gate · **FR-001, FR-004, FR-005, FR-009, FR-011, FR-012 → AC-01, AC-02, AC-03, AC-06, AC-07, AC-08**
   - **Writable only:** `src/init/runner.rs`, `src/init/rules.rs`, `src/init/global.rs`.
   - Unify actual project planning with preview before adding targets. Replace individual publication loops in full, guidance-only and global installs with the existing rollback-capable batch via shared planned writes. Preserve file modes, private backups, preflight-before-creation, guess handling, collision, migration and maintenance boundaries. Report only changes including guidance and backups. No behavior changes to unselected agents. Do not add a new filesystem abstraction.
   - **Check:** `timeout 900 cargo test --test init --test init_rule_install --test init_pi --test init_global --test checkpoint --test jev_auto_install` and `timeout 600 cargo test --lib init::managed_refresh`. Confirm rollback cases actually ran.
