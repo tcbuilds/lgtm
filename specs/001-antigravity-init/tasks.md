@@ -101,7 +101,7 @@ Integrate T001–T004. Verify exact bodies and counts from the full diff. Run `t
 
 ### Wave 2C — Global evidence and project selection
 
-- [ ] **T007 [P] [US4]** · **Claude Opus 5.6 Low** · Depends: T006 · **FR-003, FR-004, FR-008, FR-011, FR-012 → AC-02, AC-07, AC-08**
+- [x] **T007 [P] [US4]** · **Claude Opus 5.6 Low** · Depends: T006 · **FR-003, FR-004, FR-008, FR-011, FR-012 → AC-02, AC-07, AC-08**
   - **Writable only:** `tests/init_global.rs`.
   - Add isolated HOME plus separate cwd tests for the two exact absolute destinations, no tilde, entry exclusion, existing owner fields and filters, global collision, idempotency, aliases, preview-to-write parity, failure snapshots including HOME and no repository changes. Exercise malformed, oversize, wrong type, symlinked target and ancestor. Keep global flag and no-HOME checks.
   - **Check:** `timeout 600 cargo test --test init_global --test checkpoint`.
