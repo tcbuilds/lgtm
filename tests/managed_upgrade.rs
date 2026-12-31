@@ -1744,3 +1744,119 @@ fn a_server_file_too_deep_to_wrap_stops_a_refresh_before_any_write() {
     repo.write(PI_LSP, &flat);
     assert_refresh_aborts(&repo, &home, PI_LSP, "too deep");
 }
+
+#[test]
+fn a_project_refresh_honors_personal_packages_beside_a_number_of_any_size() {
+    const PACKAGE: &str = "npm:@the-forge-flow/pi-rules";
+    const PERSONAL: &str = ".pi/agent/settings.json";
+    for choice in [
+        format!(r#""{PACKAGE}@0.1.0""#),
+        format!(r#"{{"source":"{PACKAGE}","skills":[]}}"#),
+    ] {
+        let [home, repo] = [TempRepo::new(), TempRepo::new()];
+        succeed(DEFAULT, &home, &repo);
+        let owner = format!(r#"{{"custom":1e400,"packages":[{choice}]}}"#);
+        home.write(PERSONAL, &owner);
+        repo.write(PI_SETTINGS, "{}");
+
+        refresh(home.path());
+
+        let settings = repo.read_json(PI_SETTINGS);
+        let packages = settings["packages"].as_array().expect("packages");
+        assert!(!packages.contains(&json!(PACKAGE)), "{choice}");
+        assert!(packages.contains(&json!("npm:pi-intercom")), "{choice}");
+        assert_eq!(home.read(PERSONAL), owner);
+        assert_refresh_is_settled(&repo, &home, &choice);
+    }
+}
+
+/// A project with separate Pi and Antigravity records. Its entry block was edited
+/// before the Antigravity init, so the manifest still loads the standards. The
+/// records take the given file names; refresh reads any name.
+fn separate_records(pi: &str, antigravity: &str) -> (TempRepo, TempRepo, String) {
+    let [home, repo] = [TempRepo::new(), TempRepo::new()];
+    succeed(PI, &home, &repo);
+    let shipped = repo.read("AGENTS.md");
+    let edited = shipped.replace(GUIDANCE_END, &format!("Edited by hand.\n{GUIDANCE_END}"));
+    assert_ne!(edited, shipped);
+    repo.write("AGENTS.md", &edited);
+    succeed(ANTIGRAVITY, &home, &repo);
+    assert_eq!(repo.read("AGENTS.md"), edited);
+    assert_eq!(repo.read_json(BRIDGE), separate_bridge(&json!({})));
+
+    let records = record_paths(&home);
+    assert_eq!(records.len(), 2);
+    for record in records {
+        let name = match read_record(&record)["managed"]["agent"].as_str() {
+            Some("pi") => pi,
+            Some("antigravity") => antigravity,
+            other => panic!("unexpected record {other:?}"),
+        };
+        fs::rename(&record, record.with_file_name(name)).expect("rename record");
+    }
+    (home, repo, shipped)
+}
+
+/// The shipped manifest, whose rule directory has the given filters.
+fn separate_bridge(filters: &Value) -> Value {
+    let mut top = filters.clone();
+    top["path"] = json!(".claude/rules");
+    json!({"entries": [top, {"path": ".claude/rules/patterns"}]})
+}
+
+/// Names in both orders. Several pairs, because a directory need not list its
+/// files by name.
+const RECORD_NAMES: [(&str, &str); 6] = [
+    ("a.json", "b.json"),
+    ("b.json", "a.json"),
+    ("0.json", "f.json"),
+    ("f.json", "0.json"),
+    ("pi.json", "antigravity.json"),
+    ("antigravity.json", "pi.json"),
+];
+
+#[test]
+fn separate_records_of_one_project_leave_one_source_of_the_standards_in_any_order() {
+    for (pi, antigravity) in RECORD_NAMES {
+        let context = format!("pi in {pi}, antigravity in {antigravity}");
+        let (home, repo, shipped) = separate_records(pi, antigravity);
+
+        refresh(home.path());
+
+        assert_eq!(repo.read("AGENTS.md"), shipped, "{context}");
+        assert_eq!(
+            repo.read_json(BRIDGE),
+            separate_bridge(&json!({"exclude": ["standards.md"]})),
+            "{context}"
+        );
+        assert_refresh_is_settled(&repo, &home, &context);
+    }
+}
+
+#[test]
+fn separate_records_of_one_project_keep_each_opt_out_in_any_order() {
+    for (pi, antigravity) in &RECORD_NAMES[..2] {
+        let (home, repo, shipped) = separate_records(pi, antigravity);
+        fs::remove_file(repo.path().join(BRIDGE)).expect("remove the manifest");
+        refresh(home.path());
+        assert!(!repo.exists(BRIDGE), "{pi}");
+        assert_eq!(repo.read("AGENTS.md"), shipped, "{pi}");
+
+        let (home, repo, _) = separate_records(pi, antigravity);
+        repo.write("AGENTS.md", "# House rules\n");
+        refresh(home.path());
+        assert_eq!(repo.read("AGENTS.md"), "# House rules\n", "{pi}");
+        assert_eq!(repo.read_json(BRIDGE), separate_bridge(&json!({})), "{pi}");
+    }
+}
+
+#[test]
+fn an_unreadable_record_stops_a_refresh_before_any_other_record() {
+    for name in ["0.json", "zz.json"] {
+        let [home, repo] = [TempRepo::new(), TempRepo::new()];
+        succeed(DEFAULT, &home, &repo);
+        repo.write(RULE, OLD_RULE);
+        home.write(&format!("{REGISTRY}/{name}"), "{not-json}");
+        assert_refresh_aborts(&repo, &home, "invalid Pi installation", name);
+    }
+}

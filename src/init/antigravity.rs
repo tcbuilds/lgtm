@@ -407,9 +407,10 @@ fn absolute_directory(root: &Path, relative: &str) -> Result<String, InitError> 
     }
 }
 
-/// Compare spellings only: links and `..` are never resolved. Either spelling of
-/// an aliased root matches. A relative path is taken from the project root; a
-/// personal manifest has none, so only an absolute path names a directory there.
+/// Compare spellings: a rule path is never resolved. Either spelling of an
+/// aliased root matches. A relative path is taken from the project root; a
+/// personal manifest has none, so only an absolute path names a directory there,
+/// and it may spell HOME in a way that an earlier init was given.
 fn names_path(entry: &Value, roots: &[&Path], scope: BridgeScope, relative: &str) -> bool {
     let Some(path) = entry.get("path").and_then(Value::as_str) else {
         return false;
@@ -417,10 +418,29 @@ fn names_path(entry: &Value, roots: &[&Path], scope: BridgeScope, relative: &str
     if matches!(scope, BridgeScope::Global) && !Path::new(path).is_absolute() {
         return false;
     }
-    roots.iter().any(|root| {
+    let is_spelled_alike = roots.iter().any(|root| {
         let (named, wanted) = (root.join(path), root.join(relative));
         lexical_components(&named).eq(lexical_components(&wanted))
-    })
+    });
+    is_spelled_alike
+        || matches!(scope, BridgeScope::Global)
+            && roots
+                .first()
+                .is_some_and(|home| is_below_home_alias(Path::new(path), home, relative))
+}
+
+/// Whether `path` is `relative` below another spelling of the resolved `home`.
+/// Only what precedes that exact suffix is resolved, and not if it has a `..`,
+/// which can lead elsewhere once a link is followed.
+fn is_below_home_alias(path: &Path, home: &Path, relative: &str) -> bool {
+    let named: Vec<_> = lexical_components(path).collect();
+    let suffix: Vec<_> = lexical_components(Path::new(relative)).collect();
+    let Some(prefix) = named.strip_suffix(suffix.as_slice()) else {
+        return false;
+    };
+    !prefix.contains(&Component::ParentDir)
+        && std::fs::canonicalize(prefix.iter().collect::<PathBuf>())
+            .is_ok_and(|resolved| resolved == home)
 }
 
 fn lexical_components(path: &Path) -> impl Iterator<Item = Component<'_>> {

@@ -217,7 +217,9 @@ fn global_customizes(global: &Map<String, Value>, identity: &str) -> bool {
 
 // Reads the owner's global settings as Pi does: through links and past a BOM. A
 // missing file is empty. `None` means something is there that cannot be
-// inspected, which is not this project's error and must not fail its setup.
+// inspected, which is not this project's error and must not fail its setup. A
+// number too large for a native type is no such thing; only then do numbers in
+// the result stand for other values, and no caller reads one.
 fn global_settings(home: &Path) -> Option<Map<String, Value>> {
     let path = home.join(".pi/agent/settings.json");
     let target = match std::fs::canonicalize(&path) {
@@ -236,7 +238,11 @@ fn global_settings(home: &Path) -> Option<Map<String, Value>> {
     if contents.trim().is_empty() {
         return Some(Map::new());
     }
-    serde_json::from_str(contents).ok()
+    // The ordinary parser goes first because, like Pi, it accepts a repeated key.
+    match serde_json::from_str(contents).or_else(|_| index_json(contents, &mut Vec::new())) {
+        Ok(Value::Object(settings)) => Some(settings),
+        _ => None,
+    }
 }
 
 pub(super) fn render_codemode_settings(existing: ValidatedPiObject) -> Option<Vec<u8>> {

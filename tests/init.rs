@@ -4453,3 +4453,31 @@ fn the_installed_manifest_takes_no_place_among_the_agent_files_inspected() {
         assert_eq!(worker(&owned), Value::Null, "guided: {guided}");
     }
 }
+
+#[test]
+fn personal_package_choices_hold_beside_a_number_that_no_native_type_holds() {
+    const PACKAGE: &str = "npm:@the-forge-flow/pi-rules";
+    const PERSONAL: &str = ".pi/agent/settings.json";
+    let choices = [
+        format!(r#""{PACKAGE}@0.1.0""#),
+        format!(r#"{{"source":"{PACKAGE}","skills":[]}}"#),
+    ];
+    for choice in choices {
+        for owner in [
+            format!(r#"{{"custom":1e400,"packages":[{choice}]}}"#),
+            // Pi keeps the last of two equal keys, so its choice still counts.
+            format!(r#"{{"custom":1,"custom":2,"packages":[{choice}]}}"#),
+        ] {
+            let project = Project::new();
+            project.home.write(PERSONAL, &owner);
+
+            project.succeed(DEFAULT);
+
+            let settings = project.repo.read_json(PI_SETTINGS);
+            let packages = settings["packages"].as_array().expect("packages");
+            assert!(!packages.contains(&json!(PACKAGE)), "{owner}");
+            assert!(packages.contains(&json!("npm:pi-intercom")), "{owner}");
+            assert_eq!(project.home.read(PERSONAL), owner);
+        }
+    }
+}

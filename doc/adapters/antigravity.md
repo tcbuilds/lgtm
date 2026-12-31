@@ -58,10 +58,13 @@ the same standards, so loading both would repeat them. LGTM decides as follows:
 | Project | `standards.md` in the manifest |
 | --- | --- |
 | Default init, full or `--rules-only` | Excluded; `AGENTS.md` supplies the standards |
-| `--agent antigravity`, `AGENTS.md` already has the LGTM block | Excluded; `AGENTS.md` is not changed |
-| `--agent antigravity`, no LGTM block in `AGENTS.md` | Not excluded; the rule file is the only copy |
+| `--agent antigravity`, `AGENTS.md` has a complete LGTM standards block | Excluded; `AGENTS.md` is not changed |
+| `--agent antigravity`, any other `AGENTS.md`, or none | LGTM adds no exclusion; the rule file supplies the standards |
 
-An `AGENTS.md` with only your own text does not count as an LGTM block.
+A complete block is one whose text between the LGTM markers is exactly what LGTM
+ships. If you edited that text, or `AGENTS.md` holds only your own text, it does
+not count. LGTM never removes a `standards.md` exclusion that is already in the
+manifest, so check for one if the standards do not load.
 
 `lgtm init --agent pi`, full or `--rules-only`, installs the LGTM block but never
 changes `.agents/rules.json`. If an entry there would still load `standards.md`

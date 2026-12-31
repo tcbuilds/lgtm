@@ -428,6 +428,71 @@ fn global_init_through_an_aliased_home_uses_and_recognizes_both_spellings() {
     home.write(MANIFEST, &owner);
     succeed(cwd.path(), &alias, &["init", "-g"]);
     assert_eq!(home.read(MANIFEST), owner, "alias spellings are present");
+
+    // HOME may be spelled differently the next time.
+    for args in [&["init", "-g"][..], &["refresh"]] {
+        succeed(cwd.path(), &resolved, args);
+        assert_eq!(home.read(MANIFEST), owner, "{args:?} by the real path");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_standards_route_through_an_aliased_home_is_reported_by_the_real_path() {
+    let [home, cwd, links] = [TempRepo::new(), TempRepo::new(), TempRepo::new()];
+    let alias = links.path().join("home");
+    std::os::unix::fs::symlink(home.path(), &alias).expect("home alias");
+    let resolved = std::fs::canonicalize(home.path()).expect("resolved home");
+    let route = json!({"path": alias.join(".claude/rules/standards.md")});
+    home.write(MANIFEST, &json!({"entries": [route]}).to_string());
+    succeed(cwd.path(), &alias, &["init", "-g"]);
+    let installed = home.read(MANIFEST);
+
+    for args in [&["init", "-g"][..], &["refresh"]] {
+        let stdout = succeed(cwd.path(), &resolved, args);
+        assert!(
+            stdout.contains("entries[0] routes directly to standards.md"),
+            "{args:?}: {stdout}"
+        );
+        assert_eq!(home.read(MANIFEST), installed, "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_an_alias_of_home_itself_makes_an_owner_path_a_shipped_directory() {
+    let links = TempRepo::new();
+    let spellings = [
+        // A link to the rule directory, not to HOME.
+        "rules",
+        // `..` may mean another place once a link is followed.
+        "directory/../home/.claude/rules",
+        // The expected name below a directory that is not HOME.
+        "directory/.claude/rules",
+    ];
+    links.write("directory/file", "");
+    for spelling in spellings {
+        let [home, cwd] = [TempRepo::new(), TempRepo::new()];
+        for (link, target) in [
+            ("home", home.path().to_path_buf()),
+            ("rules", home.path().join(".claude/rules")),
+        ] {
+            let link = links.path().join(link);
+            // The link of the previous case, if there was one.
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, link).expect("link");
+        }
+        let owner = json!({"path": links.path().join(spelling), "include_only": ["rust.md"]});
+        home.write(MANIFEST, &json!({"entries": [owner]}).to_string());
+
+        succeed(cwd.path(), home.path(), &["init", "-g"]);
+
+        assert_eq!(
+            home.read_json(MANIFEST),
+            json!({"entries": [owner, top_entry(home.path()), patterns_entry(home.path())]}),
+            "{spelling}"
+        );
+    }
 }
 
 #[test]

@@ -583,7 +583,8 @@ fn refresh_others(
 }
 
 /// Refresh every registration except the current project's Pi installation,
-/// and report whether the global extension is registered.
+/// and report whether the global extension is registered. Every record is read
+/// before the first is refreshed, so an invalid one stops them all.
 fn refresh_registry(
     home: &Path,
     binary: &Path,
@@ -599,6 +600,7 @@ fn refresh_registry(
     };
     let deadline = Instant::now() + REFRESH_BUDGET;
     let mut global_registered = false;
+    let mut installations = Vec::new();
     for (index, entry) in entries.into_iter().flatten().enumerate() {
         if index >= MAX_INSTALLATIONS {
             return Err(registry_full_reason(&directory));
@@ -617,9 +619,28 @@ fn refresh_registry(
         if current == Some(installation.target.as_path()) && is_pi_extension(&installation) {
             continue;
         }
+        installations.push((path, installation));
+    }
+    // An Antigravity record only reads the entry block in AGENTS.md, which another
+    // record of the same project may restore, so it must come after that one.
+    installations.sort_by(|(left_path, left), (right_path, right)| {
+        (is_explicit_antigravity(left), left_path)
+            .cmp(&(is_explicit_antigravity(right), right_path))
+    });
+    for (_, installation) in installations {
+        if Instant::now() >= deadline {
+            return Err(registry_timeout_reason(&directory, "refresh"));
+        }
         refresh_record(installation, home, binary, tally)?;
     }
     Ok(global_registered)
+}
+
+fn is_explicit_antigravity(installation: &Installation) -> bool {
+    installation
+        .managed
+        .as_ref()
+        .is_some_and(|managed| managed.agent == "antigravity")
 }
 
 fn is_pi_extension(installation: &Installation) -> bool {
